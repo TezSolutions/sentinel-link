@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# TEZ-669 wire view inside the contract-test container: every UDP 5353 frame on its LAN NIC
+# (eth0), both directions, IPv4 and IPv6 (AF_PACKET as root in the container's own namespace).
+#   p1mdns-sniff <seconds> <name>
+set -euo pipefail
+ct=${P1MDNS_CT:-tez640-p1-mdns}
+secs=${1:?seconds}; name=${2:?name}
+d=/opt/tez640/p1mdns
+out="$TEZ640_ROOT/work/p1/p1-2/results"
+mkdir -p "$out"
+lxc exec "$ct" -- mkdir -p "$d/results"
+lxc exec "$ct" -- rm -f "$d/results/sniff-$name.jsonl"
+lxc exec "$ct" -- python3 -I "$d/tools/mdnswatch.py" sniff eth0 "$secs" "$d/results/sniff-$name.jsonl" "TEZ669 contract" "Sentinel"
+lxc exec "$ct" -- cat "$d/results/sniff-$name.jsonl" > "$out/sniff-$name.jsonl"
+echo "SNIFF saved $out/sniff-$name.jsonl ($(wc -l < "$out/sniff-$name.jsonl") rows)"

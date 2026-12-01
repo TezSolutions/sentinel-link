@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# TEZ-669 (P1-2) mDNS contract tests: phases inside the LXD test container only.
+#   p1mdns-run push                    copy the bundle (tools + custom_components from the branch) into the container
+#   p1mdns-run new <cfg>               fresh config dir with the zeroconf shim and sentinel_link ON DISK BEFORE
+#                                      HA's first start (removes an old <cfg> and its throwaway owner)
+#   p1mdns-run install <cfg>           refresh custom_components in an existing config dir from the bundle
+#   p1mdns-run shimcheck <cfg> <tag>   contract test 4 in the candidate image (no network)
+#   p1mdns-run first <cfg> <tag> <secs>  first start: onboard the throwaway owner, LAN clean-up, sentinel_link entry,
+#                                      then the same report as cap, for one capture window
+#   p1mdns-run cap <cfg> <tag> [secs]  (re)start HA for a capture window, then report HA's own view
+#   p1mdns-run stop                    stop HA (it sends its goodbyes)
+#   p1mdns-run down                    stop and remove the whole stack
+# <tag> is an HA version pinned below (ha-<tag>). The demo stack on the host is never touched.
+set -euo pipefail
+ct=${P1MDNS_CT:-tez640-p1-mdns}
+phase=${1:?phase}
+d=/opt/tez640/p1mdns
+bundle="$TEZ640_ROOT/work/p1/p1-2/bundle"
+pins="$bundle/pins.txt"
+cx() { lxc exec "$ct" -- "$@"; }
+pin() { awk -v k="$1" '$1 == k {print $2}' "$pins" | grep . || { echo "no pin for $1" >&2; exit 2; }; }
+MQ_IMAGE=$(pin mosquitto)
+compose() { lxc exec "$ct" --env HA_IMAGE="${HA_IMAGE:-unset}" --env HA_CONFIG="${HA_CONFIG:-config}" --env MQ_IMAGE="$MQ_IMAGE" -- \
+  docker compose --project-directory "$d" -f "$d/compose.yaml" "$@"; }
+ha() { cx docker run --rm --network host -v "$d:/k" -e HA_CRED="/k/state/owner-${CFG:-config}.json" -e OWN_MARKER=TEZ669 \
+  --entrypoint python3 "$HELPER" /k/tools/ha.py "$@"; }
+HELPER=$(pin ha-2026.11.3)
+
+report() {   # report <t0> <secs>
+  local t0=$1 secs=$2
+  ha components
+  echo "--- which zeroconf integration is loaded"
+  ha ws '{"type":"manifest/get","integration":"zeroconf"}' | grep -E '"(name|is_built_in|version)"' || true
+  echo "--- HA's own zeroconf view (browsing), 25 s"
+  ha zc 25
+  ha flows
+  rest=$(( t0 + secs - $(date +%s) ))
+  if [ "$rest" -gt 0 ]; then echo "--- holding until the capture window ends (${rest}s)"; sleep "$rest"; fi
+  echo "--- LAN clean-up (entries HA added by itself, pending discovery flows)"
+  ha lan-cleanup || true
+  echo "--- HA log: shim, own registration, sentinel discovery, errors"
+  cx docker logs p1m-homeassistant 2>&1 \
+    | grep -E "route A|route B|Starting Zeroconf broadcast|Sentinel Link discovery|custom integration zeroconf|Traceback|ERROR" \
+    | cut -c1-300 | head -60 || true
+  echo "--- TLS stand-in"
+  echo "EXPECTED_PIN $(cx cat $d/state/tls/pin.txt)"
+  echo "NODE_ADDR $(cx ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1 | head -1) $(cx ip -6 -o addr show eth0 scope link | awk '{print $4}' | cut -d/ -f1 | head -1)"
+  echo "INNER_BRIDGES $(cx ip -4 -o addr show | awk '$2 != "eth0" && $2 != "lo" {print $2"="$4}' | tr '\n' ' ')"
+}
+
+case "$phase" in
+push)
+  cx mkdir -p "$d/state" "$d/tools" "$d/src"
+  cx chmod 700 "$d/state"
+  cx rm -rf "$d/src/custom_components"
+  tar -C "$bundle" -cf - tools src compose.yaml mosquitto.conf configuration.yaml | lxc exec "$ct" -- tar -x -C "$d"
+  cx sh -c "cp $d/tools/mosquitto.conf $d/ 2>/dev/null || true; ls $d $d/tools $d/src/custom_components"
+  cx sh -c "cat $d/src/REV 2>/dev/null || true"
+  ;;
+new)
+  cfg=${2:?cfg}
+  case "$cfg" in *[!a-z0-9-]*) echo "bad cfg name"; exit 2 ;; esac
+  cx rm -rf "$d/$cfg" "$d/state/owner-$cfg.json"
+  cx mkdir -p "$d/$cfg/custom_components"
+  cx cp "$d/configuration.yaml" "$d/$cfg/configuration.yaml"
+  cx sh -c "cd $d/$cfg && echo '[]' > automations.yaml && echo '[]' > scenes.yaml && echo '{}' > scripts.yaml"
+  cx sh -c "cp -a $d/src/custom_components/zeroconf $d/src/custom_components/sentinel_link $d/$cfg/custom_components/"
+  cx sh -c "ls -la $d/$cfg $d/$cfg/custom_components; test -f $d/$cfg/custom_components/zeroconf/__init__.py && echo 'shim on disk before first start: yes'"
+  ;;
+install)
+  cfg=${2:?cfg}
+  cx sh -c "cd $d/$cfg/custom_components && rm -rf zeroconf sentinel_link && cp -a $d/src/custom_components/zeroconf $d/src/custom_components/sentinel_link ."
+  cx sh -c "ls $d/$cfg/custom_components"
+  ;;
+shimcheck)
+  cfg=${2:?cfg}; tag=${3:?tag}; img=$(pin "ha-$tag")
+  cx docker run --rm --network none -v "$d/$cfg:/config:ro" -v "$d/tools:/t:ro" --entrypoint python3 "$img" /t/shimcheck.py /config
+  ;;
+first|cap)
+  cfg=${2:?cfg}; tag=${3:?tag}; secs=${4:-200}
+  export CFG=$cfg HA_IMAGE; HA_IMAGE=$(pin "ha-$tag")
+  echo "=== $phase run: config=$cfg HA=$tag shim=$(cx test -d "$d/$cfg/custom_components/zeroconf" && echo yes || echo NO)"
+  compose up -d mosquitto tls
+  sleep 2
+  HA_CONFIG=$cfg compose up -d --force-recreate homeassistant
+  t0=$(date +%s)
+  echo "HA container started at $(date -u +%H:%M:%S) UTC (epoch $t0)"
+  if [ "$phase" = first ]; then
+    ha onboard
+    ha lan-cleanup || true
+    ha wait 300
+    ha flow-sentinel "$(cx hostname)"
+    ha lan-cleanup || true
+  fi
+  ha wait 300
+  echo "HA RUNNING $(( $(date +%s) - t0 ))s after container start (epoch $(date +%s))"
+  report "$t0" "$secs"
+  ;;
+stop)
+  HA_CONFIG=config compose stop homeassistant || true
+  ;;
+down)
+  compose down || true
+  ;;
+*)
+  echo "unknown phase $phase"; exit 2 ;;
+esac

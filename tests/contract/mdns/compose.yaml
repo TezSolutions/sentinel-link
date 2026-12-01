@@ -1,0 +1,33 @@
+# TEZ-669 mDNS contract tests. Runs only inside the LXD test container on tez-demo.
+# HA_IMAGE and HA_CONFIG are set by the p1mdns-run step (images pinned by digest).
+# No restart policy: nothing here starts by itself. Mosquitto and the TLS stand-in are for
+# sentinel_link only: Mosquitto listens on loopback; the TLS stand-in plays nginx on :443.
+name: p1mdns
+services:
+  homeassistant:
+    container_name: p1m-homeassistant
+    image: ${HA_IMAGE:?set HA_IMAGE}
+    network_mode: host
+    restart: "no"
+    environment:
+      TZ: Asia/Kolkata
+    volumes:
+      - ./${HA_CONFIG:-config}:/config
+      - /etc/localtime:/etc/localtime:ro
+
+  mosquitto:
+    container_name: p1m-mosquitto
+    image: ${MQ_IMAGE:?set MQ_IMAGE}
+    network_mode: host
+    restart: "no"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  tls:
+    container_name: p1m-tls
+    image: ${HA_IMAGE:?set HA_IMAGE}
+    network_mode: host
+    restart: "no"
+    entrypoint: ["python3", "/k/tools/tlsstub.py", "/k/state/tls", "443"]
+    volumes:
+      - .:/k
