@@ -18,7 +18,9 @@ txt = open(os.path.expanduser("~/.bashrc")).read()
 APASS = os.environ.get("HA_UI_PASS") or re.search(r'^\s*export\s+HA_UI_PASS=(["\']?)(.*?)\1\s*$', txt, re.M).group(2)
 TPASS = "Tmp-" + uuid.uuid4().hex[:14]
 BASE = f"{SCHEME}://{HOST}"
-HUB = f"http://{HOST}:8123"
+# The hub core listens on 127.0.0.1:8123 only (TEZ-640 P1-1): reach it through HUB_URL (run_all.sh opens an SSH tunnel and
+# sets it). Without HUB_URL this falls back to http://<host>:8123, which only nodes from before P1-1 still answer.
+HUB = os.environ.get("HUB_URL") or f"http://{HOST}:8123"
 API = BASE + "/api/sentinel_link/v1"
 CID, REDIR = "com.sentinel.e2ecloud", "com.sentinel.e2ecloud://callback"
 R = []

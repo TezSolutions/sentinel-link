@@ -48,7 +48,7 @@ async def main():
         ok("device_list hides service entries and secrets", not any("serial" in x or "identifiers" in x for x in devs))
 
         # a throwaway VIRTUAL switch (template helper) is the control target: the test never touches real hardware
-        hub = "http://" + HOST + ":8123"
+        hub = os.environ.get("HUB_URL") or "http://" + HOST + ":8123"   # loopback-only core: HUB_URL (P1-1)
         hc = hub + "/"
         async with aiohttp.ClientSession() as hs:
             r = await hs.post(hub + "/auth/login_flow", json={"client_id": hc, "handler": ["homeassistant", None], "redirect_uri": hc + "?auth_callback=1"}); fid = (await r.json())["flow_id"]
@@ -187,7 +187,7 @@ async def main():
                 st, d2 = await ws(adm, type="hub_mgmt/user_remove", user_id=u["id"]); print("cleanup", u.get("username"), d2.get("ok"))
     # remove the virtual test switch
     if fixture_entry and fixture_entry[0]:
-        hub = "http://" + HOST + ":8123"; hc = hub + "/"
+        hub = os.environ.get("HUB_URL") or "http://" + HOST + ":8123"; hc = hub + "/"
         async with aiohttp.ClientSession() as hs:
             r = await hs.post(hub + "/auth/login_flow", json={"client_id": hc, "handler": ["homeassistant", None], "redirect_uri": hc + "?auth_callback=1"}); fid = (await r.json())["flow_id"]
             r = await hs.post(f"{hub}/auth/login_flow/{fid}", json={"username": ADMIN, "password": P, "client_id": hc}); j = await r.json()

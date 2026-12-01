@@ -25,6 +25,7 @@ from .const import (
     CONF_COMMAND,
     CONF_DISK_MOUNTS,
     CONF_ENABLED,
+    CONF_GEOIP_LOOKUP,
     CONF_OFF_ARG,
     CONF_ON_ARG,
     CONF_PARSE_RULE,
@@ -35,6 +36,7 @@ from .const import (
     CONF_SYSTEM_METRICS,
     DATA_CLOUD_CLIENT,
     DEFAULT_DISK_MOUNTS,
+    DEFAULT_GEOIP_LOOKUP,
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
     GEOIP_API_KEY,
@@ -71,8 +73,11 @@ class SentinelCoordinator(DataUpdateCoordinator):
             update_interval=timedelta(seconds=poll_interval),
         )
 
-        # GeoIP cache — fetched once on first boot
+        # GeoIP cache — fetched once on first boot, and only with the owner's consent (CONF_GEOIP_LOOKUP)
         self._geoip_cache: dict[str, Any] | None = None
+        # With consent off, retained geoip/public-IP messages from an earlier run are withdrawn once
+        self._geoip_withdrawn = False
+        self._geoip_local_cleared = False
 
     # ------------------------------------------------------------------
     # Helpers
@@ -276,6 +281,35 @@ class SentinelCoordinator(DataUpdateCoordinator):
     # GeoIP / Geolocation
     # ------------------------------------------------------------------
 
+    @property
+    def geoip_enabled(self) -> bool:
+        """True only when the owner has turned the public IP / location lookup on."""
+        return bool(self._options.get(CONF_GEOIP_LOOKUP, DEFAULT_GEOIP_LOOKUP))
+
+    async def _async_withdraw_geoip(self) -> bool:
+        """Clear retained geoip and public-IP messages left by an earlier run (consent off).
+
+        Returns True once the cloud copy is cleared (or there is no cloud client), so the
+        caller stops retrying. The local broker is cleared on the first attempt only.
+        """
+        if not self._geoip_local_cleared:
+            self._geoip_local_cleared = True
+            for tpl in (TOPIC_LOCAL_GEOIP_STATE, TOPIC_LOCAL_PUBLIC_IP_STATE):
+                try:
+                    await mqtt.async_publish(
+                        self.hass, tpl.format(node_id=self._node_id), "", qos=0, retain=True
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("Sentinel Link: local geoip withdraw failed: %s", exc)
+        cloud = self._cloud_client
+        if cloud is None:
+            return True
+        try:
+            return bool(cloud.clear_geoip())
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Sentinel Link: cloud geoip withdraw failed: %s", exc)
+            return False
+
     def _fetch_geoip_if_needed(self) -> dict[str, Any] | None:
         """Fetch geolocation from ip2location.io once on first boot (or reload).
 
@@ -342,9 +376,15 @@ class SentinelCoordinator(DataUpdateCoordinator):
         }
 
         # -- GeoIP (once on boot, cached thereafter) --
-        geoip = await self.hass.async_add_executor_job(
-            self._fetch_geoip_if_needed
-        )
+        # Public IP + location go to ip2location.io and then to both brokers, so the lookup runs only with the
+        # owner's consent (TEZ-640 G1 decision 5). Off: no outbound call, and earlier retained values are withdrawn.
+        geoip: dict[str, Any] | None = None
+        if self.geoip_enabled:
+            geoip = await self.hass.async_add_executor_job(
+                self._fetch_geoip_if_needed
+            )
+        elif not self._geoip_withdrawn:
+            self._geoip_withdrawn = await self._async_withdraw_geoip()
         if geoip:
             combined["geoip"] = geoip
 

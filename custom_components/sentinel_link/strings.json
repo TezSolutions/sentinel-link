@@ -49,7 +49,8 @@
           "script_control": "Script Control",
           "metrics_interval": "Metrics Interval (seconds)",
           "disk_mounts": "Disk Mounts to Monitor",
-          "api_enabled": "Sentinel Link API"
+          "api_enabled": "Sentinel Link API",
+          "geoip_lookup": "Public IP and location lookup (owner consent)"
         },
         "data_description": {
           "availability_beacon": "Publish online/offline status to the cloud broker.",
@@ -58,7 +59,8 @@
           "script_control": "Create HA entities (switch, sensor, button) for each registered script.",
           "metrics_interval": "How often (in seconds) to collect and publish system metrics.",
           "disk_mounts": "Comma-separated list of mount points to monitor (e.g. /, /mnt/data).",
-          "api_enabled": "Serve the role-based REST/realtime API for third-party apps at /api/sentinel_link/v1 (docs at /api/sentinel_link/v1/docs). On by default; can also be switched in the node management portal."
+          "api_enabled": "Serve the role-based REST/realtime API for third-party apps at /api/sentinel_link/v1 (docs at /api/sentinel_link/v1/docs). On by default; can also be switched in the node management portal.",
+          "geoip_lookup": "Off by default. When on, the node looks up its public IP address and approximate location at ip2location.io once per start and publishes them to the local and cloud brokers. Turn on only with the home owner's consent."
         }
       }
     },
@@ -84,7 +86,8 @@
           "notification_forward": "Notification Forwarding",
           "script_control": "Script Control",
           "metrics_interval": "Metrics Interval (seconds)",
-          "disk_mounts": "Disk Mounts to Monitor"
+          "disk_mounts": "Disk Mounts to Monitor",
+          "geoip_lookup": "Public IP and location lookup (owner consent)"
         },
         "data_description": {
           "action": "Choose an action to perform on a script, or select 'Save Settings' to save feature changes below.",
@@ -93,7 +96,8 @@
           "notification_forward": "Forward Sentinel Hub persistent notifications to the cloud broker.",
           "script_control": "Create HA entities for each registered script.",
           "metrics_interval": "How often (in seconds) to collect and publish system metrics.",
-          "disk_mounts": "Comma-separated list of mount points to monitor."
+          "disk_mounts": "Comma-separated list of mount points to monitor.",
+          "geoip_lookup": "Off by default. When on, the node looks up its public IP address and approximate location at ip2location.io once per start and publishes them to the local and cloud brokers. Turn on only with the home owner's consent."
         }
       },
       "script_edit": {

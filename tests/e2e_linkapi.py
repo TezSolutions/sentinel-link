@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """E2E test for the Sentinel Link API + its own auth. usage: e2e_linkapi.py <host> <admin_user> [http|https]
-(HA_UI_PASS read from ~/.bashrc, never printed). API calls go to <scheme>://<host>; hub management (users, roles) goes to the hub on :8123."""
+(HA_UI_PASS read from ~/.bashrc, never printed). API calls go to <scheme>://<host>; hub management (users, roles) goes to the hub core (HUB_URL, see below)."""
 import asyncio, base64, hashlib, json, os, re, secrets, sys, time, uuid
 from urllib.parse import urlparse, parse_qs
 import aiohttp
@@ -12,7 +12,9 @@ APASS = (os.environ.get("HA_UI_PASS") or re.search(r'^\s*export\s+HA_UI_PASS=(["
 TPASS = "Tmp-" + uuid.uuid4().hex[:14]
 BASE = f"{SCHEME}://{HOST}"
 # like a real third-party app: its own https client id (HA refuses a bare-IP https client id)
-HUB = f"http://{HOST}:8123"          # management only (the hub login is deliberately NOT routed on 80/443)
+# The hub core listens on 127.0.0.1:8123 only (TEZ-640 P1-1): reach it through HUB_URL (run_all.sh opens an SSH tunnel and
+# sets it). Without HUB_URL this falls back to http://<host>:8123, which only nodes from before P1-1 still answer.
+HUB = os.environ.get("HUB_URL") or f"http://{HOST}:8123"   # management only (the hub login is deliberately NOT routed on 80/443)
 CID = "com.sentinel.e2e"             # the registered OAuth app
 REDIR = "com.sentinel.e2e://callback"
 API = BASE + "/api/sentinel_link/v1"
