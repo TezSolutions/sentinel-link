@@ -640,8 +640,8 @@ class MockRelay:
 
     async def handle(self, request: web.Request) -> web.Response:
         body = await request.read()
-        self.got.append({"t": time.monotonic(), "path": request.path, "auth": request.headers.get("Authorization"),
-                         "body": body})
+        self.got.append({"t": time.monotonic(), "path": request.path, "qs": request.query_string,
+                         "auth": request.headers.get("Authorization"), "body": body})
         self.event.set()
         if self.delay:
             await asyncio.sleep(self.delay)
@@ -733,9 +733,16 @@ async def cmd_mobile() -> None:
         st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "update_registration", "data": {
             "app_version": "0.2", "app_data": {"push_url": "https://evil.example/x", "push_token": "t"}}})
         check("update_registration to a non-Tez push_url refused", st == 400, st)
-        st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "update_registration", "data": {
-            "app_version": "0.2", "app_data": {"push_url": relay_url + "?v=2", "push_token": "tok-p1gw-2"}}})
-        check("update_registration with a Tez relay URL passes (still via the hook)", st == 200, st)
+        # HA 2026.11.3 requires app_version, device_name, manufacturer and model here; it answers an update without
+        # them with 200 "{}" and keeps the old registration. The gateway must then keep the old relay URL too.
+        upd = {"app_version": "0.2", "device_name": reg["device_name"], "manufacturer": reg["manufacturer"],
+               "model": reg["model"], "os_version": reg["os_version"]}
+        st, ub = await rest(s, "POST", wh, lt["adult"], {"type": "update_registration", "data": {
+            **upd, "app_data": {"push_url": relay_url + "?v=2", "push_token": "tok-p1gw-2"}}})
+        check("update_registration with a Tez relay URL passes (still via the hook)", st == 200 and bool(ub), st)
+        st, ub = await rest(s, "POST", wh, lt["adult"], {"type": "update_registration", "data": {
+            "app_version": "0.3", "app_data": {"push_url": relay_url + "?v=ignored", "push_token": "tok-p1gw-x"}}})
+        check("incomplete update_registration: HA ignores it ({}), so does the gateway", st == 200 and ub == {}, (st, ub))
         await asyncio.sleep(1)
         # remote push, sealed
         svc_name = "mobile_app_p1gw_phone"
@@ -750,7 +757,8 @@ async def cmd_mobile() -> None:
             g = relay.got[-1]
             d = json.loads(g["body"])
             check("relay request carries the node credential", g["auth"] == f"Bearer {cred}")
-            check("relay request goes to the device's registered relay URL", g["path"] == "/push/v1/send")
+            check("relay request goes to the device's registered relay URL (the accepted update's)",
+                  g["path"] == "/push/v1/send" and g["qs"] == "v=2", (g["path"], g["qs"]))
             check("relay sees ciphertext only", "enc" in d and b"Front door" not in g["body"] and b"Door" not in g["body"])
             check("push_token and webhook id kept for routing", d.get("push_token") == "tok-p1gw-2"
                   and d.get("registration_info", {}).get("webhook_id") == wid,
