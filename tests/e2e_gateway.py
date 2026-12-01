@@ -575,18 +575,18 @@ async def cmd_rules() -> None:
         emid = r["_id"]
         check("R5 child may subscribe to entity_registry_updated (filtered)", r.get("success"), code(r))
         ho = await owner_ha(s)
-        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "lock.front_door", "name": "GW Front"}])
+        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "cover.garage_door", "name": "GW Garage"}])
         await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "light.bed_light", "name": "GW Bed"}])
         evs = await child.drain(emid, 3)
         named = [((e.get("data") or {}).get("entity_id")) for e in evs]
-        check("R5 child gets the in-scope registry event and not the lock's", "light.bed_light" in named and "lock.front_door" not in named, named)
-        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "lock.front_door", "name": None},
+        check("R5 child gets the in-scope registry event and not the garage door's", "light.bed_light" in named and "cover.garage_door" not in named, named)
+        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "cover.garage_door", "name": None},
                                   {"type": "config/entity_registry/update", "entity_id": "light.bed_light", "name": None}])
         o = await owner.call({"type": "subscribe_events", "event_type": "entity_registry_updated"})
-        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "lock.front_door", "name": "GW Front2"}])
+        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "cover.garage_door", "name": "GW Garage2"}])
         oev = await owner.drain(o["_id"], 2)
-        check("R5 owner gets every registry event", any((e.get("data") or {}).get("entity_id") == "lock.front_door" for e in oev))
-        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "lock.front_door", "name": None}])
+        check("R5 owner gets every registry event", any((e.get("data") or {}).get("entity_id") == "cover.garage_door" for e in oev))
+        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "cover.garage_door", "name": None}])
         # unsubscribe of a filtered (child-connection) subscription
         r = await child.call({"type": "unsubscribe_events", "subscription": emid})
         check("unsubscribe of a filtered subscription works", r.get("success"), code(r))
