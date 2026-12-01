@@ -1,0 +1,132 @@
+"""The five S3 gateway rules (TEZ-640 S3 findings F2, F3, F4, F6, F9), as pure functions.
+
+Each has a contract test (tests/test_gateway_rules.py, and against real HA in tests/e2e_gateway.py).
+
+R1 (F2) check call targets only against the service's own domain
+R2 (F3) never forward an empty entity filter (HA reads an empty filter as "everything")
+R3 (F4) filter the logbook and history streams per event
+R4 (F6) resubscribe a scoped subscription when a registry changes  (diff here; the action is in session.py)
+R5 (F9) allow subscribe_events only for named event types          (policy.Allowlist.event_type_allowed)
+"""
+from __future__ import annotations
+
+from typing import Any, Callable, Iterable
+
+#: Substituted for an empty scoped filter. Never a real entity (HA object ids cannot contain "-").
+NONE_ENTITY = "sensor.sentinel-gateway-none"
+TARGET_KEYS = ("entity_id", "device_id", "area_id", "floor_id", "label_id")
+_CONTEXT_KEYS = ("context_entity_id", "context_entity_id_name", "context_name", "context_message", "context_state",
+                 "context_domain", "context_service", "context_event_type", "context_user_id", "context_source")
+
+
+# ---------------------------------------------------------------- R1
+def service_targets(domain: str, resolved: Iterable[str]) -> set[str]:
+    """R1: the entities HA will actually act on. light.turn_on on an area touches its lights, not its thermostat;
+    generic homeassistant.* services keep every domain."""
+    ents = set(resolved)
+    if domain == "homeassistant":
+        return ents
+    return {e for e in ents if e.split(".", 1)[0] == domain}
+
+
+def collect_target(msg: dict[str, Any]) -> dict[str, Any]:
+    """Target keys from `target` and from `service_data` (HA honours both)."""
+    target: dict[str, Any] = dict(msg.get("target") or {}) if isinstance(msg.get("target"), dict) else {}
+    sd = msg.get("service_data")
+    if isinstance(sd, dict):
+        for k in TARGET_KEYS:
+            if k in sd:
+                prev = target.get(k)
+                if prev is None:
+                    target[k] = sd[k]
+                else:   # both given: HA merges them, so check the union
+                    a = [prev] if isinstance(prev, str) else list(prev or [])
+                    b = [sd[k]] if isinstance(sd[k], str) else list(sd[k] or [])
+                    target[k] = a + b
+    return target
+
+
+def target_is_all(target: dict[str, Any]) -> bool:
+    """No target at all, or an explicit "all" (entity_id: all / none, area_id: all)."""
+    if not any(target.get(k) for k in TARGET_KEYS):
+        return True
+    for k in TARGET_KEYS:
+        v = target.get(k)
+        vals = [v] if isinstance(v, str) else (v if isinstance(v, list) else [])
+        if any(isinstance(x, str) and x.lower() in ("all", "none") for x in vals):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- R2
+def scoped_entity_filter(requested: Iterable[str] | None, allowed: Iterable[str]) -> list[str]:
+    """R2: the entity filter to forward for a scoped subscription. Never empty: an out-of-scope-only or empty
+    request becomes the placeholder, so HA answers with nothing instead of everything."""
+    allowed_set = set(allowed)
+    if requested:
+        ids = sorted({e for e in requested if e in allowed_set})
+    else:
+        ids = sorted(allowed_set)
+    return ids or [NONE_ENTITY]
+
+
+def is_empty_filter(v: Any) -> bool:
+    """An entity filter key that is present but empty ([] or "")."""
+    return v is not None and not v
+
+
+# ---------------------------------------------------------------- R3
+def filter_logbook_event(event: dict[str, Any], ok: Callable[[str], bool]) -> dict[str, Any]:
+    """R3: drop logbook rows about out-of-scope entities; strip the context of rows caused by one.
+    Rows with no entity (e.g. "Home Assistant started") stay."""
+    rows = event.get("events")
+    if not isinstance(rows, list):
+        return event
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        eid = r.get("entity_id")
+        if isinstance(eid, str) and not ok(eid):
+            continue
+        ceid = r.get("context_entity_id")
+        if isinstance(ceid, str) and not ok(ceid):
+            r = {k: v for k, v in r.items() if k not in _CONTEXT_KEYS}
+        out.append(r)
+    return {**event, "events": out}
+
+
+def filter_history_event(event: dict[str, Any], ok: Callable[[str], bool]) -> dict[str, Any]:
+    """R3: drop history series of out-of-scope entities (compressed stream: {"states": {entity_id: [...]}})."""
+    states = event.get("states")
+    if not isinstance(states, dict):
+        return event
+    return {**event, "states": {k: v for k, v in states.items() if ok(k)}}
+
+
+def filter_statistics_result(result: Any, ok: Callable[[str], bool]) -> Any:
+    """recorder/statistics_during_period result {statistic_id: [...]}: drop out-of-scope series."""
+    if not isinstance(result, dict):
+        return result
+    return {k: v for k, v in result.items() if ok(k)}
+
+
+# ---------------------------------------------------------------- R4
+def resubscribe_diff(current: Iterable[str], new: Iterable[str]) -> tuple[bool, list[str]]:
+    """R4: (changed, removed ids). The caller resubscribes with the new filter and tells the client which ids left."""
+    cur, nxt = set(current) - {NONE_ENTITY}, set(new) - {NONE_ENTITY}
+    return cur != nxt, sorted(cur - nxt)
+
+
+# ---------------------------------------------------------------- R5 (filtering half)
+def registry_event_visible(event_type: str, data: dict[str, Any], entity_ok: Callable[[str], bool],
+                           device_ok: Callable[[str], bool]) -> bool:
+    """R5: a registry event passes to a scoped member only if it names something in their scope."""
+    if event_type == "entity_registry_updated":
+        ids = [data.get("entity_id"), data.get("old_entity_id")]
+        ids = [i for i in ids if isinstance(i, str)]
+        return bool(ids) and all(entity_ok(i) for i in ids)
+    if event_type == "device_registry_updated":
+        did = data.get("device_id")
+        return isinstance(did, str) and device_ok(did)
+    return True
