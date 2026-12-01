@@ -154,6 +154,13 @@ class ApiState:
         role = self.rbac().resolve_role(user.id, is_admin, getattr(user, "group_ids", ()) or ())
         return tok.effective_role(role, cap)
 
+    def may_hold_tokens(self, user: Any) -> bool:
+        """A Link token may be issued to a user with a Link v1 role or a gateway v2 household role."""
+        if self.role_for(user) is not None:
+            return True
+        gs = self.hass.data.get("sentinel_link_gateway")
+        return gs is not None and gs.member_for(user) is not None
+
     # ------------------------------------------------------------------ Link credentials
     async def authenticate(self, token: str) -> tuple[Any, dict[str, Any], str | None] | None:
         """Validate a Link bearer token -> (hub user, token record, effective role). Users and roles are read
