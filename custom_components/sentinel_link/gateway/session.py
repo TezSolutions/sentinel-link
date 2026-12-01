@@ -130,6 +130,9 @@ class GatewaySession:
         self.hass: HomeAssistant = gs.hass
         self.request = request
         self.remote = request.remote
+        # nginx (host network) reaches the core on loopback and passes the real address in this header only
+        self.client_ip = (request.headers.get("X-Sentinel-Client-IP") if request.remote in ("127.0.0.1", "::1") else None) \
+            or request.remote
         self.ws = web.WebSocketResponse(heartbeat=30, max_msg_size=4 * 1024 * 1024)
         self.queue: asyncio.Queue[bytes | str | None] = asyncio.Queue()
         self.sid = secrets.token_hex(4)
@@ -254,7 +257,7 @@ class GatewaySession:
         self.send({"type": "auth_ok", "ha_version": HA_VERSION, "gateway": "sentinel-v2", "role": member.role,
                    "allowlist": self.gs.allowlist.version})
         if member.role in P.AUDIT_ALL_ROLES:
-            self._log("session/open", "started", kind="session", detail={"remote": self.remote or "",
+            self._log("session/open", "started", kind="session", detail={"remote": self.client_ip or "",
                                                                          "client": rec.get("client_id") or ""})
         return True
 

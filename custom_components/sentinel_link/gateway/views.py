@@ -44,6 +44,18 @@ def _err(status: int, code: str, message: str) -> web.Response:
     return web.json_response({"error": {"code": code, "message": message}}, status=status, headers=_H)
 
 
+async def _read(request: web.Request, limit: int) -> bytes | None:
+    """The whole body, or None when it is larger than `limit`."""
+    if request.content_length is not None and request.content_length > limit:
+        return None
+    buf = bytearray()
+    async for chunk in request.content.iter_chunked(16384):
+        buf += chunk
+        if len(buf) > limit:
+            return None
+    return bytes(buf)
+
+
 def _gs(hass: HomeAssistant) -> tuple[ApiState, GatewayState] | None:
     st: ApiState | None = hass.data.get(API_DATA)
     gs: GatewayState | None = hass.data.get(GW_DATA)
@@ -140,8 +152,11 @@ class RegistrationsView(_GwBase):
         hass, gs, user, member, rec = c
         if "mobile_app" not in hass.config.components:
             return _err(503, "mobile_app_not_loaded", "mobile_app is not loaded on this node")
+        raw = await _read(request, MAX_BODY)
+        if raw is None:
+            return _err(413, "too_large", "Body too large")
         try:
-            body = json.loads(await request.content.read(MAX_BODY + 1) or b"null")
+            body = json.loads(raw or b"null")
         except ValueError:
             return _err(400, "invalid_body", "Body must be JSON")
         if not isinstance(body, dict):
@@ -192,8 +207,8 @@ class WebhookProxyView(_GwBase):
             gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="deny", command="mobile_app/webhook",
                    result="denied:not_bound", detail={"webhook": webhook_id[:8]})
             return _err(404, "not_found", "Not found")
-        raw = await request.content.read(MAX_BODY + 1)
-        if len(raw) > MAX_BODY:
+        raw = await _read(request, MAX_BODY)
+        if raw is None:
             return _err(413, "too_large", "Webhook body too large")
         try:
             body = json.loads(raw)
@@ -219,7 +234,10 @@ class WebhookProxyView(_GwBase):
 
 
 class PushHookView(HomeAssistantView):
-    """HA's mobile_app posts here (the rewritten push_url). Answers at once; the relay POST is queued."""
+    """HA's mobile_app posts here (the rewritten push_url). Answers at once; the relay POST is queued.
+
+    The guard is the hook id itself (192 random bits, one per device, never shown to the app). nginx never routes
+    this path (TEZ-671 nginx rule); the loopback check only matters where nothing proxies to the core."""
 
     url = f"{GW}/push/{{hook}}"
     name = "api:sentinel_link:gateway:push"
@@ -234,9 +252,9 @@ class PushHookView(HomeAssistantView):
         if gs is None or dev is None or request.remote not in ("127.0.0.1", "::1"):
             return web.json_response({"message": "Not found"}, status=404)
         gs.metrics["push_in"] += 1
-        raw = await request.content.read(MAX_PUSH_BODY + 1)
+        raw = await _read(request, MAX_PUSH_BODY)
         try:
-            ha_body = json.loads(raw) if len(raw) <= MAX_PUSH_BODY else None
+            ha_body = json.loads(raw) if raw is not None else None
         except ValueError:
             ha_body = None
         if not isinstance(ha_body, dict):
