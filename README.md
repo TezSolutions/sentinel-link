@@ -62,6 +62,33 @@ All published under `sentinel-link/<node_id>/`:
 | `system/temp` | `{sensors: [{label, current, high, critical}], ts}` | Every 30s |
 | `notify` | `{title, message, ts, node_id}` | On HA notification |
 
+## Sentinel Gateway v2 (household roles)
+
+`/api/sentinel_link/v1/gateway/websocket` speaks the hub core's own WebSocket protocol. Sign in with a Sentinel Link
+token (OAuth2 + PKCE, or a long-lived token). Each command is checked against allowlist v1
+(`gateway/allowlist_v1.json`: 82 commands, 3 plumbing, 3 refused) and the caller's household role, then handed
+in-process to the core's own handler.
+
+- **Roles:** Owner, Adult, Child, Guest, Tez Support and Agent. Default deny.
+  - The hub owner and administrators are Owner unless assigned otherwise.
+  - Child and Guest see only the areas assigned to them.
+  - Any member can be narrowed further by area, by entity and by command.
+- **Managing roles:** `GET/PUT/DELETE .../gateway/members[/{user_id}]` (Owner only).
+- **Settings:** `.../gateway/settings`. `maps_enabled` is off by default. `push_seal` is on by default.
+- **Allowlist versioning:** the allowlist names the core versions it was checked against. On any other version, only
+  plumbing passes.
+- **Phones:** `POST .../gateway/mobile_app/registrations` uses the core's own `mobile_app` registration. The device's
+  webhook (`.../gateway/mobile_app/webhook/{id}`) is bound to the session that registered it.
+- **Remote push:** the gateway rewrites `push_url` to a loopback hook. The core gets its answer at once. The payload is
+  sealed with the device key (AES-256-GCM, AAD = the webhook id), and the node's relay credential is added before the
+  push goes to the Tez relay.
+- **Audit:** `.../gateway/audit`. It covers admin commands, Tez Support sessions, Agent actions, denials and pushes,
+  with no values.
+- **Contract tests:**
+  - `tests/test_gateway_*.py` (unit)
+  - `tests/e2e_gateway.py` (against a throwaway core: RBAC matrix, the five S3 rules, `mobile_app` and the notify
+    path, audit, latency)
+
 ## Part of TezSentinel
 
 This integration is part of the [TezSentinel](https://github.com/TezSolutions/TezSentinel) smart home surveillance platform by [TezSolutions](https://tezsolutions.in).
