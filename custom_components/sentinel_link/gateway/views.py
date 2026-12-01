@@ -56,6 +56,18 @@ async def _read(request: web.Request, limit: int) -> bytes | None:
     return bytes(buf)
 
 
+def _json_object(resp: web.StreamResponse) -> bool:
+    """True when an HA webhook answer is a non-empty JSON object (HA's "{}" means it ignored the request)."""
+    body = getattr(resp, "body", None)
+    if not isinstance(body, (bytes, bytearray)):
+        return False
+    try:
+        v = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(v, dict) and bool(v)
+
+
 def _gs(hass: HomeAssistant) -> tuple[ApiState, GatewayState] | None:
     st: ApiState | None = hass.data.get(API_DATA)
     gs: GatewayState | None = hass.data.get(GW_DATA)
@@ -220,16 +232,22 @@ class WebhookProxyView(_GwBase):
         if body.get("encrypted") or typ in ("enable_encryption",):
             return _err(400, "encryption_not_supported",
                         "HA webhook encryption is not used through the gateway (TLS protects this hop)")
+        pending: dict[str, Any] | None = None
         if typ == "update_registration" and isinstance(body.get("data"), dict) and "app_data" in body["data"]:
-            app_data, why = _rewrite_app_data(gs, body["data"]["app_data"], dev)
+            pending = dict(dev)
+            app_data, why = _rewrite_app_data(gs, body["data"]["app_data"], pending)
             if why:
                 return _err(400, "push_url_refused", why)
             body = {**body, "data": {**body["data"], "app_data": app_data}}
-            gs.save()
             raw = json.dumps(body).encode()
         from homeassistant.components import webhook as ha_webhook
         resp = await ha_webhook.async_handle_webhook(
             hass, webhook_id, MockRequest(raw, mock_source="sentinel_gateway", method="POST", remote=request.remote))
+        # HA answers an update_registration that fails its schema with 200 "{}" and keeps the old registration, so
+        # the relay URL changes only once HA has taken the update (its answer is the registration, never "{}").
+        if pending is not None and resp.status == HTTPStatus.OK and _json_object(resp) and pending["relay_url"] != dev.get("relay_url"):
+            dev["relay_url"] = pending["relay_url"]
+            gs.save()
         return resp
 
 
