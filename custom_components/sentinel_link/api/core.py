@@ -69,6 +69,7 @@ class ApiState:
         self.throttle = tok.Throttle()        # sign-in failure lockout
         self.pending: dict[str, dict[str, Any]] = {}   # second-factor tickets (memory only)
         self._unsub_sweep: Callable[[], None] | None = None
+        self.token_listeners: list[Callable[[list[str]], None]] = []   # gateway v2: revoked sessions end its sockets
         from .cloud import CloudChannel
         self.cloud = CloudChannel(self)       # optional pairing with a cloud platform (outbound channel)
 
@@ -178,6 +179,11 @@ class ApiState:
         ids = set(token_ids)
         if not ids:
             return
+        for listener in list(self.token_listeners):
+            try:
+                listener(list(ids))
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("token listener failed")
         for sid, sub in list(self.subscribers.items()):
             if sub.get("token_id") in ids:
                 try:
