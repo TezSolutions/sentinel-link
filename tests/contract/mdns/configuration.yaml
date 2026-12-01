@@ -1,0 +1,21 @@
+# TEZ-669 mDNS contract test HA: Sentinel baseline shape (default_config, frontend), with a unique
+# location name so this instance can be told apart on the LAN. custom_components holds the
+# zeroconf shim and sentinel_link before the very first start.
+homeassistant:
+  name: TEZ669 contract
+
+default_config:
+
+frontend:
+
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml
+
+logger:
+  default: warning
+  logs:
+    homeassistant.components.zeroconf: debug
+    homeassistant.bootstrap: info
+    custom_components.zeroconf: debug
+    custom_components.sentinel_link.api.discovery: info

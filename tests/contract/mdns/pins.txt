@@ -1,0 +1,4 @@
+# TEZ-669 contract-test pins (by digest). ha-<tag> <ref> ; HA tags as published on ghcr.io.
+ha-2026.11.3 ghcr.io/home-assistant/home-assistant@sha256:24e541ddae5818bf8eb27898b9ba00d0c344a655aa5097e9e9bd4b19356be847
+ha-2026.12.0b3 ghcr.io/home-assistant/home-assistant@sha256:7d5731d198b726f8b3b96f02d0d46a0c70aa94b79ad57857b9c5a8a0058d2c63
+mosquitto eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4

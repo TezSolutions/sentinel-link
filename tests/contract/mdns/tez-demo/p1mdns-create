@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# TEZ-669 (P1-2): the mDNS contract-test container on tez-demo, made like the spike
+# (lxd-spike-create: Ubuntu 26.04, one macvlan NIC on the LAN, Docker from the Ubuntu archive,
+# dir pool, no managed network, no autostart), then capped to CPUs 0-3 and 4 GiB so it stays
+# clear of benches on the other cores. Then loads the HA images (from a tarball streamed by
+# the control host, or pulled by digest) and the Mosquitto image.
+#   p1mdns-create [name]
+set -euo pipefail
+name=${1:-tez640-p1-mdns}
+"$TEZ640_ROOT/steps/lxd-spike-create" "$name"
+lxc config set "$name" limits.cpu=0-3 limits.memory=4GiB user.tez640.role=p1-mdns
+lxc exec "$name" -- systemctl restart docker      # dockerd keeps the CPU list it started with (runbook, S6 close-out)
+lxc config show "$name" | grep -E 'limits\.|boot\.autostart|role'
+lxc exec "$name" -- ip -4 -br addr show eth0
+lxc exec "$name" -- ip -6 -br addr show eth0

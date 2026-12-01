@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# TEZ-669: pull images by digest inside the contract-test container (retries; the office link is slow).
+#   p1mdns-pull <ref@sha256:...> [...]
+set -euo pipefail
+ct=${P1MDNS_CT:-tez640-p1-mdns}
+for ref in "$@"; do
+  case "$ref" in *@sha256:*) ;; *) echo "refusing unpinned ref $ref"; exit 2 ;; esac
+  for try in 1 2 3 4 5; do
+    lxc exec "$ct" -- docker pull -q "$ref" && break
+    echo "pull $ref failed (try $try)"; sleep 15
+    [ "$try" = 5 ] && exit 1
+  done
+  lxc exec "$ct" -- docker image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.version"}}' "$ref"
+done

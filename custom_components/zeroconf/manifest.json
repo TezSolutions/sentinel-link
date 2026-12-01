@@ -1,0 +1,12 @@
+{
+  "domain": "zeroconf",
+  "name": "Zero-configuration networking (zeroconf), Sentinel shim",
+  "codeowners": ["@VignanTej"],
+  "dependencies": ["network", "api"],
+  "documentation": "https://github.com/TezSolutions/sentinel-link",
+  "integration_type": "system",
+  "iot_class": "local_push",
+  "loggers": ["zeroconf"],
+  "requirements": [],
+  "version": "1.0.0"
+}
