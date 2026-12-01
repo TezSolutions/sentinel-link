@@ -753,7 +753,8 @@ async def cmd_mobile() -> None:
             check("relay request goes to the device's registered relay URL", g["path"] == "/push/v1/send")
             check("relay sees ciphertext only", "enc" in d and b"Front door" not in g["body"] and b"Door" not in g["body"])
             check("push_token and webhook id kept for routing", d.get("push_token") == "tok-p1gw-2"
-                  and d.get("registration_info", {}).get("webhook_id") == wid)
+                  and d.get("registration_info", {}).get("webhook_id") == wid,
+                  f"push_token={d.get('push_token')!r} webhook_match={d.get('registration_info', {}).get('webhook_id') == wid}")
             sealed = b64u_dec(d["enc"])
             plain = json.loads(AESGCM(key).decrypt(sealed[:12], sealed[12:], wid.encode()))
             check("phone key opens it: message, title, data intact", plain.get("message") == "Front door opened"
