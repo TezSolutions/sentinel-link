@@ -124,8 +124,8 @@ async def ws_token_create(hass: HomeAssistant, connection: Any, msg: dict[str, A
     if st is None or user is None or not user.is_active or user.system_generated:
         connection.send_error(msg["id"], "not_found", "User not found or disabled")
         return
-    if st.role_for(user) is None:
-        connection.send_error(msg["id"], "no_role", "That user has no API role; assign one in Hub Mgmt first")
+    if not st.may_hold_tokens(user):
+        connection.send_error(msg["id"], "no_role", "That user has no API or gateway role; assign one first")
         return
     rec, secret = st.book.create_long_lived(user.id, msg["name"], expires_in_days=msg.get("expires_in_days"),
                                             max_role=msg.get("max_role"), created_by=connection.user.id, scopes=msg.get("scopes"))

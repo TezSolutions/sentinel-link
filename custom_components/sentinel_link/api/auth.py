@@ -501,7 +501,7 @@ class NewTokenView(HomeAssistantView):
         st.throttle.ok(ukey)
         await _record(hass, request, "link_token", "success", user=user)
         role = st.role_for(user)
-        if role is None:
+        if not st.may_hold_tokens(user):
             return _page("New token", self._form_html("This account has no API access."), 403)
         rec, secret = st.book.create_long_lived(user.id, f.get("name", ""), created_by=user.id)
         if rec is None:
