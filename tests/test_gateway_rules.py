@@ -52,8 +52,11 @@ def test_r2_never_forward_an_empty_filter():
     assert R.scoped_entity_filter([], SCOPE) == sorted(SCOPE)     # empty request = everything *in scope*
 
 
-def test_r2_placeholder_is_not_a_valid_object_id():
-    assert "-" in R.NONE_ENTITY.split(".", 1)[1]
+def test_r2_placeholder_is_well_formed_but_never_real():
+    import re
+    # HA's valid_entity_id pattern (homeassistant/core.py): HA must accept it, or the client gets an error, not nothing
+    assert re.fullmatch(r"(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)", R.NONE_ENTITY)
+    assert R.NONE_ENTITY.split(".", 1)[0] not in {"sensor", "binary_sensor", "light", "switch", "lock", "cover"}
 
 
 def test_r2_empty_filter_detection():
