@@ -98,14 +98,15 @@ async def async_setup_entry(
             entities.append(
                 SentinelTempSensor(coordinator, node_id, label, entry.entry_id)
             )
-        # Geolocation sensor (ip2location.io — fetched once on boot)
-        entities.append(
-            SentinelGeoipSensor(coordinator, node_id, entry.entry_id)
-        )
-        # Public IP sensor (from same ip2location lookup)
-        entities.append(
-            SentinelPublicIpSensor(coordinator, node_id, entry.entry_id)
-        )
+        # Geolocation and public IP sensors (ip2location.io, fetched once on boot): only with the owner's
+        # consent (CONF_GEOIP_LOOKUP, off by default; TEZ-640 G1 decision 5). The options flow reloads the entry.
+        if coordinator.geoip_enabled:
+            entities.append(
+                SentinelGeoipSensor(coordinator, node_id, entry.entry_id)
+            )
+            entities.append(
+                SentinelPublicIpSensor(coordinator, node_id, entry.entry_id)
+            )
         # Next scheduled reboot sensor
         entities.append(
             SentinelNextRebootSensor(coordinator, cfg, node_id, entry.entry_id)

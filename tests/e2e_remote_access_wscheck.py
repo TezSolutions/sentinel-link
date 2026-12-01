@@ -1,7 +1,7 @@
 """Live check of hub_mgmt/remote_access_* over the HA websocket with throwaway users.  Never prints tokens or passwords.
 Used from execute_code:  import wscheck; asyncio.run(wscheck.run(ip, admin_user_candidates, admin_pw, tamper=None))
 `tamper` is an optional (async) object with .break_it()/.restore() used to prove the integrity indicator flips."""
-import asyncio, json, secrets, time
+import asyncio, json, os, secrets, time
 import aiohttp
 
 R = []
@@ -12,15 +12,20 @@ def ok(name, cond, extra=""):
     print(("PASS " if cond else "FAIL ") + name + (f"  [{str(extra)[:200]}]" if extra and not cond else ""))
 
 
+def hub(ip):
+    """The hub core is loopback-only since TEZ-640 P1-1: HUB_URL (an SSH tunnel) or, on older nodes, http://<ip>:8123."""
+    return os.environ.get("HUB_URL") or f"http://{ip}:8123"
+
+
 async def login(s, ip, user, pw):
-    cid = f"http://{ip}:8123/"
-    r = await s.post(f"http://{ip}:8123/auth/login_flow", json={"client_id": cid, "handler": ["homeassistant", None], "redirect_uri": cid + "?auth_callback=1"})
+    cid = hub(ip) + "/"
+    r = await s.post(f"{hub(ip)}/auth/login_flow", json={"client_id": cid, "handler": ["homeassistant", None], "redirect_uri": cid + "?auth_callback=1"})
     fid = (await r.json())["flow_id"]
-    r = await s.post(f"http://{ip}:8123/auth/login_flow/{fid}", json={"username": user, "password": pw, "client_id": cid})
+    r = await s.post(f"{hub(ip)}/auth/login_flow/{fid}", json={"username": user, "password": pw, "client_id": cid})
     d = await r.json()
     if d.get("type") != "create_entry":
         return None
-    r = await s.post(f"http://{ip}:8123/auth/token", data={"grant_type": "authorization_code", "code": d["result"], "client_id": cid})
+    r = await s.post(f"{hub(ip)}/auth/token", data={"grant_type": "authorization_code", "code": d["result"], "client_id": cid})
     return (await r.json()).get("access_token")
 
 
@@ -29,7 +34,7 @@ class WS:
         self.s, self.ip, self.tok, self.i = s, ip, tok, 0
 
     async def __aenter__(self):
-        self.w = await self.s.ws_connect(f"ws://{self.ip}:8123/api/websocket", max_msg_size=0)
+        self.w = await self.s.ws_connect(hub(self.ip).replace("http", "ws", 1) + "/api/websocket", max_msg_size=0)
         await self.w.receive_json()
         await self.w.send_json({"type": "auth", "access_token": self.tok})
         m = await self.w.receive_json()

@@ -467,6 +467,20 @@ class SentinelCloudClient:
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("Sentinel Link: availability publish failed: %s", exc)
 
+    def clear_geoip(self) -> bool:
+        """Remove the retained geoip message from the cloud broker (owner consent off).
+
+        Returns True when the empty retained message was handed to the client.
+        """
+        if not self._connected:
+            return False
+        try:
+            self._client.publish(self._topic_geoip, payload=b"", qos=0, retain=True)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Sentinel Link: geoip clear failed: %s", exc)
+            return False
+
     def publish_geoip(self, geoip_data: dict[str, Any]) -> None:
         """Publish geolocation data to the cloud broker.
 

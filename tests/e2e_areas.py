@@ -9,7 +9,9 @@ HOST, ADMIN = sys.argv[1], sys.argv[2]
 P = (os.environ.get("HA_UI_PASS") or re.search(r'^\s*export\s+HA_UI_PASS=(["\']?)(.*?)\1\s*$', open(os.path.expanduser("~/.bashrc")).read(), re.M).group(2))
 TP = "Tmp-" + uuid.uuid4().hex[:14]
 B = f"https://{HOST}"
-HUB = f"http://{HOST}:8123"
+# The hub core listens on 127.0.0.1:8123 only (TEZ-640 P1-1): reach it through HUB_URL (run_all.sh opens an SSH tunnel and
+# sets it). Without HUB_URL this falls back to http://<host>:8123, which only nodes from before P1-1 still answer.
+HUB = os.environ.get("HUB_URL") or f"http://{HOST}:8123"
 R = []
 H = {"X-Requested-With": "portal", "Content-Type": "application/json"}
 

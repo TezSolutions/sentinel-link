@@ -58,6 +58,7 @@ from .const import (
     CONF_SCRIPTS,
     CONF_STATUS_ARG,
     CONF_SYSTEM_METRICS,
+    CONF_GEOIP_LOOKUP,
     DEFAULT_AVAILABILITY_BEACON,
     DEFAULT_CLOUD_HOST,
     DEFAULT_CLOUD_PASSWORD,
@@ -80,6 +81,7 @@ from .const import (
     DEFAULT_SCRIPT_CONTROL,
     DEFAULT_STATUS_ARG,
     DEFAULT_SYSTEM_METRICS,
+    DEFAULT_GEOIP_LOOKUP,
     DOMAIN,
     SCRIPT_TYPES,
     SCRIPT_TYPE_SWITCH,
@@ -285,6 +287,9 @@ class SentinelLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_SYSTEM_METRICS, default=DEFAULT_SYSTEM_METRICS
                 ): bool,
                 vol.Optional(
+                    CONF_GEOIP_LOOKUP, default=DEFAULT_GEOIP_LOOKUP
+                ): bool,
+                vol.Optional(
                     CONF_NOTIFICATION_FORWARD, default=DEFAULT_NOTIFICATION_FORWARD
                 ): bool,
                 vol.Optional(
@@ -414,6 +419,9 @@ class SentinelLinkOptionsFlow(config_entries.OptionsFlow):
                     CONF_SYSTEM_METRICS: user_input.get(
                         CONF_SYSTEM_METRICS, DEFAULT_SYSTEM_METRICS
                     ),
+                    CONF_GEOIP_LOOKUP: user_input.get(
+                        CONF_GEOIP_LOOKUP, DEFAULT_GEOIP_LOOKUP
+                    ),
                     CONF_NOTIFICATION_FORWARD: user_input.get(
                         CONF_NOTIFICATION_FORWARD, DEFAULT_NOTIFICATION_FORWARD
                     ),
@@ -442,6 +450,10 @@ class SentinelLinkOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(
                     CONF_SYSTEM_METRICS,
                     default=self._options.get(CONF_SYSTEM_METRICS, DEFAULT_SYSTEM_METRICS),
+                ): bool,
+                vol.Optional(
+                    CONF_GEOIP_LOOKUP,
+                    default=self._options.get(CONF_GEOIP_LOOKUP, DEFAULT_GEOIP_LOOKUP),
                 ): bool,
                 vol.Optional(
                     CONF_NOTIFICATION_FORWARD,

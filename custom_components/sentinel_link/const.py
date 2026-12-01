@@ -27,6 +27,9 @@ CONF_NODE_ID = "node_id"
 # Features flags
 CONF_AVAILABILITY_BEACON = "availability_beacon"
 CONF_SYSTEM_METRICS = "system_metrics"
+# Public IP + location lookup (ip2location.io), published locally and to the cloud broker.
+# OFF by default: on only with the owner's consent (TEZ-640 G1 decision 5).
+CONF_GEOIP_LOOKUP = "geoip_lookup"
 CONF_NOTIFICATION_FORWARD = "notification_forward"
 CONF_SCRIPT_CONTROL = "script_control"
 CONF_METRICS_INTERVAL = "metrics_interval"
@@ -78,6 +81,7 @@ CLOUD_STATUS_NOT_CONFIGURED = "off: no cloud username provisioned"
 
 DEFAULT_AVAILABILITY_BEACON = True
 DEFAULT_SYSTEM_METRICS = True
+DEFAULT_GEOIP_LOOKUP = False  # owner consent only (TEZ-640 G1 decision 5)
 DEFAULT_NOTIFICATION_FORWARD = True
 DEFAULT_SCRIPT_CONTROL = True
 DEFAULT_METRICS_INTERVAL = 30  # seconds
