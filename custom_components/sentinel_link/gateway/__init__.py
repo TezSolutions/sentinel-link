@@ -46,11 +46,11 @@ SETTING_TYPES = {"maps_enabled": bool, "icons_proxy": bool, "push_seal": bool, "
 
 
 class GatewayState:
-    def __init__(self, hass: HomeAssistant, api: "ApiState") -> None:
+    def __init__(self, hass: HomeAssistant, api: "ApiState", allowlist: policy.Allowlist) -> None:
         self.hass = hass
         self.api = api
         self.store: Store = Store(hass, 1, STORE_KEY, private=True)
-        self.allowlist = policy.Allowlist.load().for_ha(HA_VERSION)
+        self.allowlist = allowlist.for_ha(HA_VERSION)
         self.members: dict[str, dict[str, Any]] = {}
         self.settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.devices: dict[str, dict[str, Any]] = {}      # webhook_id -> binding (user, session, hook, key, relay)
@@ -62,6 +62,7 @@ class GatewayState:
         self.relay_credential: str | None = None
         self.push_queue: asyncio.Queue[tuple[str, bytes, bool, float]] = asyncio.Queue(PUSH_QUEUE_MAX)
         self._workers: list[asyncio.Task[None]] = []
+        self._relay_failing = False
         self.metrics: dict[str, Any] = {"push_in": 0, "push_sent": 0, "push_failed": 0, "push_dropped": 0,
                                         "push_last_status": None, "push_last_ms": None, "denied": 0, "passed": 0}
 
@@ -204,9 +205,19 @@ class GatewayState:
                         status = r.status
                         await r.read()
             except (TimeoutError, aiohttp.ClientError) as err:
-                _LOGGER.debug("relay push failed: %s", type(err).__name__)
+                failure = type(err).__name__
+            else:
+                failure = f"HTTP {status}"
             ms = round((time.monotonic() - t0) * 1000, 1)
             ok = status is not None and 200 <= status < 300
+            # A failing relay must be visible in HA's log, once per outage (not per push): no push content, no URL
+            if not ok and not self._relay_failing:
+                _LOGGER.warning("Sentinel gateway: push relay delivery failing (%s); further failures at debug", failure)
+            elif not ok:
+                _LOGGER.debug("relay push failed: %s", failure)
+            elif self._relay_failing:
+                _LOGGER.warning("Sentinel gateway: push relay delivery recovered")
+            self._relay_failing = not ok
             self.metrics["push_sent" if ok else "push_failed"] += 1
             self.metrics["push_last_status"], self.metrics["push_last_ms"] = status, ms
             self.log(actor_id=dev.get("user_id"), actor=None, role=None, kind="push", command="notify/relay",
@@ -227,7 +238,8 @@ async def async_setup_gateway(hass: HomeAssistant, api: "ApiState") -> GatewaySt
     old: GatewayState | None = hass.data.get(GW_DATA)
     if old is not None:
         await old.async_stop()
-    gs = GatewayState(hass, api)
+    # the allowlist file is read in the executor: no blocking I/O on the event loop (HA flags it)
+    gs = GatewayState(hass, api, await hass.async_add_executor_job(policy.Allowlist.load))
     await gs.async_load()
     hass.data[GW_DATA] = gs
     gs.start()

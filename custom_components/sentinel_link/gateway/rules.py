@@ -12,8 +12,10 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterable
 
-#: Substituted for an empty scoped filter. Never a real entity (HA object ids cannot contain "-").
-NONE_ENTITY = "sensor.sentinel-gateway-none"
+#: Substituted for an empty scoped filter. It must pass HA's entity-id validation (subscribe_entities, history and
+#: logbook answer a malformed id with an error, not an empty result: TEZ-671 e2e), yet never name a real entity,
+#: so its domain is one no integration provides.
+NONE_ENTITY = "sentinel_gateway_none.none"
 TARGET_KEYS = ("entity_id", "device_id", "area_id", "floor_id", "label_id")
 _CONTEXT_KEYS = ("context_entity_id", "context_entity_id_name", "context_name", "context_message", "context_state",
                  "context_domain", "context_service", "context_event_type", "context_user_id", "context_source")

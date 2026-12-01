@@ -768,16 +768,26 @@ async def cmd_mobile() -> None:
         check("...and the push still reaches the relay", await relay.wait(n0 + 1, 10))
         relay.delay = 0
         RESULTS["notify"] = {"call_ms": round(call_ms, 1), "call_ms_slow_relay": round(slow_ms, 1)}
-        # too large for FCM once sealed: HA gets an error, the relay gets nothing
-        n0 = len(relay.got)
+        # HA 2026.11.3's mobile_app notify logs a push_url error and still answers the service call with success
+        # (notify.py catches HomeAssistantError), so the hook's refusal shows as: relay gets nothing, drop counted.
+        async def dropped() -> int:
+            _, b = await rest(s, "GET", "/status", lt["owner"])
+            return int(((b or {}).get("metrics") or {}).get("push_dropped", -1))
+
+        # too large for FCM once sealed: the hook refuses it (413), the relay gets nothing
+        n0, d0 = len(relay.got), await dropped()
         r = await ow.call({"type": "call_service", "domain": "notify", "service": svc_name, "service_data": {"message": "x" * 3600}})
         await asyncio.sleep(1)
-        check("too large to seal under FCM's 4 KB: HA's call fails, nothing sent", not r.get("success") and len(relay.got) == n0, code(r))
-        # no relay credential: HA's call fails, nothing sent
+        d1 = await dropped()
+        check("too large to seal under FCM's 4 KB: refused by the hook, nothing sent", d1 == d0 + 1 and len(relay.got) == n0,
+              f"dropped {d0}->{d1}, relay {n0}->{len(relay.got)}")
+        # no relay credential: the hook refuses (503), nothing sent
         await rest(s, "DELETE", "/relay_credential", lt["owner"])
         r = await ow.call({"type": "call_service", "domain": "notify", "service": svc_name, "service_data": {"message": "nocred"}})
         await asyncio.sleep(1)
-        check("no relay credential: HA's call fails, nothing sent", not r.get("success") and len(relay.got) == n0, code(r))
+        d2 = await dropped()
+        check("no relay credential: refused by the hook, nothing sent", d2 == d1 + 1 and len(relay.got) == n0,
+              f"dropped {d1}->{d2}, relay {n0}->{len(relay.got)}")
         await rest(s, "PUT", "/relay_credential", lt["owner"], {"credential": cred})
         # push hook is loopback + secret path only
         st, _ = await rest(s, "POST", f"{BASE}/api/sentinel_link/v1/gateway/push/not-a-hook", None, {"message": "x"})
