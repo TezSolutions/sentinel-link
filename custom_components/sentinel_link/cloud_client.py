@@ -23,6 +23,7 @@ from .const import (
     CLOUD_STATUS_CONNECTED,
     CLOUD_STATUS_CONNECTING,
     CLOUD_STATUS_DISCONNECTED,
+    CLOUD_STATUS_NOT_CONFIGURED,
     CLOUD_STATUS_TLS_ERROR,
     TOPIC_CLOUD_CPU,
     TOPIC_CLOUD_GEOIP,
@@ -296,8 +297,22 @@ class SentinelCloudClient:
     # Public API — all thread-safe, can be called from HA event loop
     # ------------------------------------------------------------------
 
+    @property
+    def is_configured(self) -> bool:
+        """True when a cloud username (flespi token) has been provisioned for this node."""
+        return bool(self._username)
+
     def start(self) -> None:
-        """Start the background MQTT thread."""
+        """Start the background MQTT thread (not started when no cloud username is provisioned)."""
+        if not self.is_configured:
+            self._status = CLOUD_STATUS_NOT_CONFIGURED
+            _LOGGER.warning(
+                "Sentinel Link: no cloud username provisioned for node %s; the cloud link "
+                "stays off. Local operation is unaffected. Provision the node's cloud "
+                "credential (FLESPI_TOKEN) and reload the integration to enable it.",
+                self._node_id,
+            )
+            return
         self._thread = threading.Thread(
             target=self._run,
             name=f"sentinel_link_cloud_{self._node_id}",

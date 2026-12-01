@@ -33,7 +33,7 @@
         "data_description": {
           "cloud_host": "Flespi broker hostname (default: mqtt.flespi.io).",
           "cloud_port": "TCP port. Default 8883 (TLS). 1883 is unencrypted and not recommended.",
-          "cloud_username": "Flespi access token used as the MQTT username.",
+          "cloud_username": "Flespi access token used as the MQTT username. Provisioned per node; leave blank to keep the cloud link off.",
           "cloud_password": "Leave blank for Flespi token-based auth.",
           "cloud_tls": "Encrypt the cloud connection (certificate and hostname are verified). Leave on; turning it off sends data in plaintext.",
           "node_id": "Unique identifier for this node (used in MQTT topic paths). Defaults to hostname."

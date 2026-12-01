@@ -1,6 +1,7 @@
 """Config flow for Sentinel Link integration."""
 from __future__ import annotations
 
+import logging
 import socket
 import ssl
 import threading
@@ -86,6 +87,8 @@ from .const import (
 
 _TIMEOUT = 10  # seconds for broker validation
 
+
+_LOGGER = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Synchronous broker validation (runs in executor)
@@ -218,14 +221,23 @@ class SentinelLinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            error = await self.hass.async_add_executor_job(
-                _test_mqtt_connection,
-                user_input[CONF_CLOUD_HOST],
-                user_input[CONF_CLOUD_PORT],
-                user_input[CONF_CLOUD_USERNAME],
-                user_input[CONF_CLOUD_PASSWORD],
-                user_input[CONF_CLOUD_TLS],
-            )
+            user_input.setdefault(CONF_CLOUD_USERNAME, "")
+            user_input.setdefault(CONF_CLOUD_PASSWORD, DEFAULT_CLOUD_PASSWORD)
+            error = None
+            if user_input[CONF_CLOUD_USERNAME]:
+                error = await self.hass.async_add_executor_job(
+                    _test_mqtt_connection,
+                    user_input[CONF_CLOUD_HOST],
+                    user_input[CONF_CLOUD_PORT],
+                    user_input[CONF_CLOUD_USERNAME],
+                    user_input[CONF_CLOUD_PASSWORD],
+                    user_input[CONF_CLOUD_TLS],
+                )
+            else:
+                # No credential in code (TEZ-667): a blank username keeps the cloud link off.
+                _LOGGER.warning(
+                    "Sentinel Link: no cloud username given; the cloud link will stay off"
+                )
             if error:
                 errors["base"] = error
             else:
