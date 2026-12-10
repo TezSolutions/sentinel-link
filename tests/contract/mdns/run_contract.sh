@@ -6,6 +6,9 @@
 #        cap:   a restart of an existing config dir on <tag> (an upgrade when <tag> is newer than the last run)
 #   run_contract.sh eval <name>
 # Steps run on tez-demo through herdr (space p1, tab p1-2: run pane, log pane). Results: ./results/<name>.
+# The LAN roles (listen, fake devices, phone-style browse) need a host on the node's LAN. By default that is this
+# host. When the runner is off the LAN (e.g. a cloud control host), set P1MDNS_LAN_PEER=<lxd container on tez-demo
+# with a NIC on the same macvlan> (e.g. tez640-p1-cred) and they run there instead, over ssh.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
@@ -22,6 +25,11 @@ job() {  # job <pane> <space-pane> <id> <timeout ms> <step> [args]  -> prints th
   H pane read "$pane" --source recent-unwrapped --lines 400 | grep -o "TEZ640 DONE job=$id exit=[0-9]* log=[^ ]*" | tail -1 | sed 's/.*log=//'
 }
 fetch() { ssh -o BatchMode=yes "$HOST" "cat '$1'"; }
+PEER=${P1MDNS_LAN_PEER:-}
+lanpy() {  # lanpy <mdnswatch args...>: run mdnswatch.py on the LAN host (this host, or the peer container)
+  if [ -z "$PEER" ]; then python3 -I "$here/mdnswatch.py" "$@"; return; fi
+  ssh -n -o BatchMode=yes "$HOST" "lxc exec $PEER --env MDNS_NODE_V4=$MDNS_NODE_V4 --env MDNS_NODE_V6=$MDNS_NODE_V6 --env MDNS_IFACE=$MDNS_IFACE -- python3 -I /root/mdnswatch.py $(printf '%q ' "$@")"
+}
 stamp() { date -u +%Y%m%dT%H%M%S; }
 
 case "${1:-}" in
@@ -49,7 +57,13 @@ run)
   v4=$(ssh -o BatchMode=yes "$HOST" "lxc exec $CT -- ip -4 -o addr show eth0" | awk '{print $4}' | cut -d/ -f1 | head -1)
   v6=$(ssh -o BatchMode=yes "$HOST" "lxc exec $CT -- ip -6 -o addr show eth0 scope link" | awk '{print $4}' | cut -d/ -f1 | head -1)
   export MDNS_NODE_V4=$v4 MDNS_NODE_V6=$v6 MDNS_IFACE=${MDNS_IFACE:-eth0}
-  echo "RUN START $name cfg=$cfg tag=$tag mode=$mode node=$v4 $(date -u +%T)"
+  echo "RUN START $name cfg=$cfg tag=$tag mode=$mode node=$v4 lan=${PEER:-this host} $(date -u +%T)"
+  if [ -n "$PEER" ]; then
+    ssh -o BatchMode=yes "$HOST" "lxc exec $PEER -- sh -c 'cat > /root/mdnswatch.py'" < "$here/mdnswatch.py"
+    lj=/root/listen-$name.jsonl
+  else
+    lj=$out/listen-$name.jsonl
+  fi
   l=$(job "$RUNP" p1-2 "p1m-stop-$name-$(stamp)" 180000 p1mdns-run stop); fetch "$l" > "$out/stop-$name.txt"
   if [ "$mode" = first ]; then
     l=$(job "$RUNP" p1-2 "p1m-new-$name-$(stamp)" 120000 p1mdns-run new "$cfg"); fetch "$l" > "$out/new-$name.txt"
@@ -58,9 +72,9 @@ run)
   grep SHIMCHECK "$out/shim-$name.txt" || true
   sid="p1m-sniff-$name-$(stamp)"
   H pane run "$LOGP" "TEZ640_JOB=$sid ~/tez-640/bin/run p1 p1-2log p1mdns-sniff $((secs + 120)) $name" >/dev/null
-  python3 -I "$here/mdnswatch.py" listen "$((secs + 100))" "$out/listen-$name.jsonl" "TEZ669 contract" "Sentinel" > "$out/listenlog-$name.txt" 2>&1 &
+  lanpy listen "$((secs + 100))" "$lj" "TEZ669 contract" "Sentinel" > "$out/listenlog-$name.txt" 2>&1 &
   lp=$!
-  python3 -I "$here/mdnswatch.py" fake "$v4" "$((secs + 60))" > "$out/fake-$name.txt" 2>&1 &
+  lanpy fake "$v4" "$((secs + 60))" > "$out/fake-$name.txt" 2>&1 &
   fp=$!
   sleep 3
   rid="p1m-$mode-$name-$(stamp)"
@@ -68,13 +82,14 @@ run)
   # phone-style browses while HA runs: after about 90 s, 150 s and at the end of the window
   for at in 90 150; do
     sleep $(( at - ${prev:-0} )); prev=$at
-    python3 -I "$here/mdnswatch.py" browse "TEZ669 contract" "Sentinel $(ssh -o BatchMode=yes "$HOST" "lxc exec $CT -- hostname")" 4 > "$out/browse-$name-$at.txt" 2>&1
+    lanpy browse "TEZ669 contract" "Sentinel $(ssh -o BatchMode=yes "$HOST" "lxc exec $CT -- hostname")" 4 > "$out/browse-$name-$at.txt" 2>&1
   done
   H pane wait-output "$RUNP" --match "TEZ640 DONE job=$rid " --timeout 900000 >/dev/null
-  python3 -I "$here/mdnswatch.py" browse "TEZ669 contract" "Sentinel $(ssh -o BatchMode=yes "$HOST" "lxc exec $CT -- hostname")" 4 > "$out/browse-$name-end.txt" 2>&1
+  lanpy browse "TEZ669 contract" "Sentinel $(ssh -o BatchMode=yes "$HOST" "lxc exec $CT -- hostname")" 4 > "$out/browse-$name-end.txt" 2>&1
   l=$(H pane read "$RUNP" --source recent-unwrapped --lines 400 | grep -o "TEZ640 DONE job=$rid exit=[0-9]* log=[^ ]*" | tail -1 | sed 's/.*log=//')
   fetch "$l" > "$out/run-$name.txt"
   wait $lp $fp
+  [ -n "$PEER" ] && ssh -o BatchMode=yes "$HOST" "lxc exec $PEER -- cat $lj" > "$out/listen-$name.jsonl"
   H pane wait-output "$LOGP" --match "TEZ640 DONE job=$sid " --timeout 600000 >/dev/null
   ssh -o BatchMode=yes "$HOST" "cat ~/tez-640/work/p1/p1-2/results/sniff-$name.jsonl" > "$out/sniff-$name.jsonl"
   python3 -I "$here/contract.py" "$out" "$name" | tee "$out/contract-$name.txt"
