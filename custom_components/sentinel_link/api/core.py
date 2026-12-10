@@ -69,6 +69,7 @@ class ApiState:
         self.throttle = tok.Throttle()        # sign-in failure lockout
         self.pending: dict[str, dict[str, Any]] = {}   # second-factor tickets (memory only)
         self._unsub_sweep: Callable[[], None] | None = None
+        self.token_listeners: list[Callable[[list[str]], None]] = []   # gateway v2: revoked sessions end its sockets
         from .cloud import CloudChannel
         self.cloud = CloudChannel(self)       # optional pairing with a cloud platform (outbound channel)
 
@@ -153,6 +154,13 @@ class ApiState:
         role = self.rbac().resolve_role(user.id, is_admin, getattr(user, "group_ids", ()) or ())
         return tok.effective_role(role, cap)
 
+    def may_hold_tokens(self, user: Any) -> bool:
+        """A Link token may be issued to a user with a Link v1 role or a gateway v2 household role."""
+        if self.role_for(user) is not None:
+            return True
+        gs = self.hass.data.get("sentinel_link_gateway")
+        return gs is not None and gs.member_for(user) is not None
+
     # ------------------------------------------------------------------ Link credentials
     async def authenticate(self, token: str) -> tuple[Any, dict[str, Any], str | None] | None:
         """Validate a Link bearer token -> (hub user, token record, effective role). Users and roles are read
@@ -178,6 +186,11 @@ class ApiState:
         ids = set(token_ids)
         if not ids:
             return
+        for listener in list(self.token_listeners):
+            try:
+                listener(list(ids))
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("token listener failed")
         for sid, sub in list(self.subscribers.items()):
             if sub.get("token_id") in ids:
                 try:

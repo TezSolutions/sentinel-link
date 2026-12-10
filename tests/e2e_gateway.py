@@ -1,0 +1,914 @@
+"""Gateway v2 contract tests against a real hub core (TEZ-640 P1-3 / TEZ-671; P1-7 reuses them).
+
+Throwaway test node only (it creates users, areas, tokens, a mobile_app device, and toggles demo entities).
+Runs where the core is reachable on HUB_URL (default http://127.0.0.1:8123) with aiohttp and cryptography,
+e.g. inside the pinned HA image:  python3 tests/e2e_gateway.py <phase>
+
+  setup              owner (onboarding), household users, areas, sentinel_link entry, Link tokens, members,
+                     relay credential (test value) and relay host. Secrets stay in $GW_STATE (mode 600).
+  rbac               S3's 21 cases x 6 roles through the real gateway + negative cases for the new scopes
+  rules              the five S3 rules, each against real HA
+  mobile             mobile_app registration, webhook proxy, notify path (sealed) to a local mock relay, local push
+  audit              the audit log holds what it must, and no values
+  bench <n> <runs>   round trip light.toggle: native HA vs gateway Owner vs gateway Adult, interleaved
+  all                setup, rbac, rules, mobile, audit
+
+Needs the core's demo integration, S3's areas (living, kids, garage) and a relay TLS cert for RELAY_HOST
+($GW_CERTS/relay.pem, relay.key) whose CA the core trusts. Nothing here prints a password, token or key.
+Exit status: number of failed checks (capped at 100).
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import secrets
+import ssl
+import statistics
+import sys
+import time
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+
+BASE = os.environ.get("HUB_URL", "http://127.0.0.1:8123").rstrip("/")
+WSB = BASE.replace("http", "ws", 1)
+CLIENT_ID = f"{BASE}/"
+STATE = os.environ.get("GW_STATE", "/gw/state")
+CERTS = os.environ.get("GW_CERTS", "/gw/certs")
+RELAY_HOST = os.environ.get("RELAY_HOST", "relay.p1gw.test")
+RELAY_PORT = int(os.environ.get("RELAY_PORT", "8443"))
+GW = f"{BASE}/api/sentinel_link/v1/gateway"
+GW_WS = f"{WSB}/api/sentinel_link/v1/gateway/websocket"
+NATIVE_WS = f"{WSB}/api/websocket"
+ROLES = ("owner", "support", "adult", "child", "guest", "agent")
+HOUSEHOLD = ("adult", "child", "guest", "support", "agent", "nscope", "nomember")
+OK, NA, UN, CF = "ok", "not_allowed", "unauthorized", "confirmation_required"
+AREA_RULES = {"living": ("living room", "kitchen", "ceiling", "hall", "entrance", "hvac"),
+              "kids": ("bed light", "ecobee"), "garage": ("garage",)}
+MEMBERS = {
+    "adult": {"role": "adult"},
+    "child": {"role": "child", "areas": ["living", "kids"], "entities": ["light.office_rgbw_lights"]},
+    "guest": {"role": "guest", "areas": ["living"]},
+    "support": {"role": "support"},
+    "agent": {"role": "agent"},
+    "nscope": {"role": "adult", "areas": ["living"], "deny_entities": ["light.kitchen_lights"],
+               "deny_commands": ["config_entries/get"]},
+}
+FAILS: list[str] = []
+RESULTS: dict[str, Any] = {}
+
+
+def check(name: str, cond: bool, info: Any = "") -> bool:
+    print(f"  {'PASS' if cond else 'FAIL'} {name}" + (f"  [{info}]" if info not in ("", None) and not cond else ""))
+    if not cond:
+        FAILS.append(name)
+    return cond
+
+
+def _save(name: str, data: Any) -> None:
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    p = os.path.join(STATE, name)
+    fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(p + ".tmp", p)
+
+
+def _load(name: str, default: Any = None) -> Any:
+    try:
+        with open(os.path.join(STATE, name)) as f:
+            return json.load(f)
+    except OSError:
+        return default
+
+
+# ------------------------------------------------------------------ HA native helpers (setup, comparison)
+async def wait_api(s: aiohttp.ClientSession, secs: int = 300) -> None:
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        try:
+            async with s.get(f"{BASE}/api/onboarding", timeout=aiohttp.ClientTimeout(total=5)) as r:
+                if r.status in (200, 401, 404):
+                    return
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(2)
+    sys.exit("core did not answer")
+
+
+async def ha_refresh(s: aiohttp.ClientSession, refresh_token: str) -> str:
+    async with s.post(f"{BASE}/auth/token", data={"grant_type": "refresh_token", "refresh_token": refresh_token,
+                                                  "client_id": CLIENT_ID}) as r:
+        if r.status != 200:
+            sys.exit(f"token refresh failed: HTTP {r.status}")
+        return (await r.json())["access_token"]
+
+
+async def owner_ha(s: aiohttp.ClientSession) -> str:
+    return await ha_refresh(s, _load("owner.json")["refresh_token"])
+
+
+async def native_cmds(s: aiohttp.ClientSession, token: str, msgs: list[dict]) -> list[dict]:
+    out = []
+    async with s.ws_connect(NATIVE_WS, max_msg_size=0) as ws:
+        await ws.receive_json()
+        await ws.send_json({"type": "auth", "access_token": token})
+        if (await ws.receive_json())["type"] != "auth_ok":
+            raise PermissionError("native auth failed")
+        for i, m in enumerate(msgs, start=1):
+            await ws.send_json({"id": i, **m})
+            while True:
+                r = await ws.receive_json()
+                if r.get("id") == i and r.get("type") == "result":
+                    out.append(r)
+                    break
+    return out
+
+
+async def ha_login(s: aiohttp.ClientSession, username: str, password: str) -> str:
+    async with s.post(f"{BASE}/auth/login_flow", json={"client_id": CLIENT_ID, "handler": ["homeassistant", None],
+                                                       "redirect_uri": f"{BASE}/?auth_callback=1"}) as r:
+        flow = await r.json()
+    async with s.post(f"{BASE}/auth/login_flow/{flow['flow_id']}", json={"client_id": CLIENT_ID, "username": username,
+                                                                          "password": password}) as r:
+        res = await r.json()
+    if res.get("type") != "create_entry":
+        sys.exit(f"login for {username} failed")
+    async with s.post(f"{BASE}/auth/token", data={"grant_type": "authorization_code", "code": res["result"],
+                                                  "client_id": CLIENT_ID}) as r:
+        return (await r.json())["refresh_token"]
+
+
+async def flow(s: aiohttp.ClientSession, tok: str, handler: str, answers: dict[str, dict]) -> dict:
+    h = {"Authorization": f"Bearer {tok}"}
+    async with s.post(f"{BASE}/api/config/config_entries/flow", json={"handler": handler}, headers=h) as r:
+        step = await r.json()
+    while step.get("type") in ("form", "menu"):
+        sid = step["step_id"]
+        if step["type"] == "menu":
+            body = {"next_step_id": step["menu_options"][0]}
+        else:
+            names = {f["name"] for f in step.get("data_schema", [])}
+            body = {k: v for k, v in answers.get(sid, answers.get("*", {})).items() if k in names}
+        async with s.post(f"{BASE}/api/config/config_entries/flow/{step['flow_id']}", json=body, headers=h) as r:
+            nxt = await r.json()
+        if r.status != 200 or nxt.get("errors"):
+            sys.exit(f"{handler} flow step {sid} rejected: {json.dumps(nxt)[:300]}")
+        step = nxt
+    return step
+
+
+# ------------------------------------------------------------------ gateway client
+class GwWs:
+    """A gateway (or native) WebSocket with a reader that sorts replies and events by id."""
+
+    def __init__(self, ws: aiohttp.ClientWebSocketResponse, hello: dict) -> None:
+        self.ws, self.hello = ws, hello
+        self.mid = 0
+        self.results: dict[int, asyncio.Future] = {}
+        self.events: dict[int, asyncio.Queue] = {}
+        self.reader = asyncio.create_task(self._read())
+        self.closed = asyncio.Event()
+
+    @classmethod
+    async def open(cls, s: aiohttp.ClientSession, token: str, url: str = GW_WS) -> "GwWs":
+        ws = await s.ws_connect(url, max_msg_size=0)
+        await ws.receive_json()
+        await ws.send_json({"type": "auth", "access_token": token})
+        hello = await ws.receive_json()
+        if hello.get("type") != "auth_ok":
+            await ws.close()
+            raise PermissionError(hello.get("message") or hello.get("type"))
+        return cls(ws, hello)
+
+    async def _read(self) -> None:
+        try:
+            async for raw in self.ws:
+                if raw.type != aiohttp.WSMsgType.TEXT:
+                    break
+                data = json.loads(raw.data)
+                for m in data if isinstance(data, list) else [data]:
+                    if m.get("type") == "result":
+                        f = self.results.pop(m.get("id"), None)
+                        if f and not f.done():
+                            f.set_result(m)
+                    elif m.get("type") == "event":
+                        self.events.setdefault(m["id"], asyncio.Queue()).put_nowait(m["event"])
+        finally:
+            self.closed.set()
+
+    async def call(self, msg: dict, timeout: float = 20) -> dict:
+        self.mid += 1
+        mid = self.mid
+        fut = asyncio.get_running_loop().create_future()
+        self.results[mid] = fut
+        self.events.setdefault(mid, asyncio.Queue())
+        await self.ws.send_json({"id": mid, **msg})
+        r = await asyncio.wait_for(fut, timeout)
+        r["_id"] = mid
+        return r
+
+    async def event(self, mid: int, timeout: float = 5) -> dict | None:
+        try:
+            return await asyncio.wait_for(self.events.setdefault(mid, asyncio.Queue()).get(), timeout)
+        except asyncio.TimeoutError:
+            return None
+
+    async def drain(self, mid: int, secs: float) -> list[dict]:
+        out, end = [], time.monotonic() + secs
+        while (left := end - time.monotonic()) > 0:
+            e = await self.event(mid, left)
+            if e is None:
+                break
+            out.append(e)
+        return out
+
+    async def close(self) -> None:
+        await self.ws.close()
+        self.reader.cancel()
+
+
+def code(r: dict) -> str:
+    return OK if r.get("success") else (r.get("error") or {}).get("code", "?")
+
+
+def tokens() -> dict[str, str]:
+    return _load("link_tokens.json")
+
+
+async def rest(s: aiohttp.ClientSession, method: str, path: str, token: str | None, body: Any = None) -> tuple[int, Any]:
+    h = {"Authorization": f"Bearer {token}"} if token else {}
+    async with s.request(method, f"{GW}{path}" if path.startswith("/") else path, json=body, headers=h) as r:
+        try:
+            return r.status, await r.json(content_type=None)
+        except ValueError:
+            return r.status, None
+
+
+# ------------------------------------------------------------------ setup
+async def cmd_setup() -> None:
+    async with aiohttp.ClientSession() as s:
+        await wait_api(s)
+        if _load("owner.json") is None:
+            pw = secrets.token_urlsafe(24)
+            async with s.post(f"{BASE}/api/onboarding/users", json={"client_id": CLIENT_ID, "name": "GW Owner",
+                                                                    "username": "gwowner", "password": pw, "language": "en"}) as r:
+                if r.status != 200:
+                    sys.exit(f"onboarding failed: HTTP {r.status}")
+                c = (await r.json())["auth_code"]
+            async with s.post(f"{BASE}/auth/token", data={"grant_type": "authorization_code", "code": c, "client_id": CLIENT_ID}) as r:
+                t = await r.json()
+            _save("owner.json", {"refresh_token": t["refresh_token"], "password": pw})
+            h = {"Authorization": f"Bearer {t['access_token']}"}
+            for step, body in (("core_config", {}), ("analytics", {}),
+                               ("integration", {"client_id": CLIENT_ID, "redirect_uri": f"{BASE}/?auth_callback=1"})):
+                async with s.post(f"{BASE}/api/onboarding/{step}", json=body, headers=h) as r:
+                    print(f"onboarding {step}: HTTP {r.status}")
+        tok = await owner_ha(s)
+        users = _load("users.json", {})
+        (me,) = await native_cmds(s, tok, [{"type": "auth/current_user"}])
+        users["owner"] = {"user_id": me["result"]["id"], "refresh_token": _load("owner.json")["refresh_token"]}
+        for role in HOUSEHOLD:
+            if role in users:
+                continue
+            pw = secrets.token_urlsafe(18)
+            groups = ["system-admin"] if role == "support" else ["system-users"]
+            (u,) = await native_cmds(s, tok, [{"type": "config/auth/create", "name": f"GW {role.title()}",
+                                              "group_ids": groups, "local_only": False}])
+            uid = u["result"]["user"]["id"]
+            (c,) = await native_cmds(s, tok, [{"type": "config/auth_provider/homeassistant/create", "user_id": uid,
+                                              "username": f"gw{role}", "password": pw}])
+            if not c.get("success"):
+                sys.exit(f"credential for {role} failed")
+            users[role] = {"user_id": uid, "refresh_token": await ha_login(s, f"gw{role}", pw)}
+            _save("users.json", users)
+            print(f"user GW {role.title()} created ({groups[0]})")
+        # areas
+        (have,) = await native_cmds(s, tok, [{"type": "config/area_registry/list"}])
+        existing = {a["area_id"] for a in have["result"]}
+        for name in AREA_RULES:
+            if name not in existing:
+                await native_cmds(s, tok, [{"type": "config/area_registry/create", "name": name}])
+        (devs,) = await native_cmds(s, tok, [{"type": "config/device_registry/list"}])
+        upd = []
+        for dv in devs["result"]:
+            name = (dv.get("name_by_user") or dv.get("name") or "").lower()
+            for area, keys in AREA_RULES.items():
+                if any(k in name for k in keys):
+                    upd.append({"type": "config/device_registry/update", "device_id": dv["id"], "area_id": area})
+                    break
+        res = await native_cmds(s, tok, upd) if upd else []
+        print(f"device areas: {sum(1 for r in res if r.get('success'))}/{len(upd)}")
+        # sentinel_link entry + API on
+        (r,) = await native_cmds(s, tok, [{"type": "config_entries/get", "domain": "sentinel_link"}])
+        if not r["result"]:
+            b = lambda p: {f"{p}_host": "127.0.0.1", f"{p}_port": 1883, f"{p}_username": "", f"{p}_password": "", f"{p}_tls": False}  # noqa: E731
+            res = await flow(s, tok, "sentinel_link", {"local_broker": b("local"), "cloud_broker": {**b("cloud"), "node_id": "p1gw"},
+                                                       "features": {}})
+            print("sentinel_link flow:", res.get("type"))
+            await asyncio.sleep(5)
+        (r,) = await native_cmds(s, tok, [{"type": "sentinel_link/set_enabled", "enabled": True}])
+        print("sentinel_link API enabled:", r.get("success"))
+        # Link tokens: owner first (it sets members), then everyone else
+        lt = _load("link_tokens.json", {})
+
+        async def mk(role: str, name: str, **extra: Any) -> str | None:
+            (t,) = await native_cmds(s, await owner_ha(s), [{"type": "sentinel_link/token_create",
+                                                             "user_id": users[role]["user_id"], "name": name, **extra}])
+            return t["result"]["token"] if t.get("success") else None
+        if "owner" not in lt:
+            lt["owner"] = await mk("owner", "gw owner")
+        for role, m in MEMBERS.items():
+            st, _ = await rest(s, "PUT", f"/members/{users[role]['user_id']}", lt["owner"], m)
+            print(f"member {role}: HTTP {st}")
+        for role in HOUSEHOLD:
+            if role not in lt:
+                lt[role] = await mk(role, f"gw {role}")
+        if "adult_b" not in lt:
+            lt["adult_b"] = await mk("adult", "gw adult second session")
+        if "adult_r" not in lt:
+            lt["adult_r"] = await mk("adult", "gw adult revoke test")
+        if "adult_capped" not in lt:
+            lt["adult_capped"] = await mk("adult", "gw adult capped", max_role="viewer")
+        _save("link_tokens.json", lt)
+        print("Link tokens:", ", ".join(f"{k}={'yes' if v else 'NO'}" for k, v in sorted(lt.items())))
+        cred = _load("relay_cred.json")
+        if cred is None:
+            cred = {"credential": f"p1gw-node.{secrets.token_urlsafe(24)}"}   # test value, this container only
+            _save("relay_cred.json", cred)
+        st1, _ = await rest(s, "PUT", "/relay_credential", lt["owner"], cred)
+        st2, _ = await rest(s, "PATCH", "/settings", lt["owner"], {"relay_hosts": [RELAY_HOST]})
+        print(f"relay credential: HTTP {st1}; relay host: HTTP {st2}")
+
+
+# ------------------------------------------------------------------ RBAC matrix (S3 section 4) + new scopes
+def svc(domain: str, service: str, **target: Any) -> dict:
+    return {"type": "call_service", "domain": domain, "service": service, "target": target}
+
+
+def exp(*vals: str | None) -> dict:
+    return dict(zip(ROLES, vals))
+
+
+H0, H1 = "2026-11-28T00:00:00Z", "2026-11-28T00:00:01Z"
+CASES = [
+    ("light_living_toggle", svc("light", "toggle", entity_id="light.kitchen_lights"), exp(OK, OK, OK, OK, OK, OK)),
+    ("lock_front_unlock", svc("lock", "unlock", entity_id="lock.front_door"), exp(OK, OK, OK, UN, UN, CF)),
+    ("lock_front_lock", svc("lock", "lock", entity_id="lock.front_door"), exp(OK, OK, OK, UN, UN, CF)),
+    ("garage_open", svc("cover", "open_cover", entity_id="cover.garage_door"), exp(OK, OK, OK, UN, UN, CF)),
+    ("garage_close", svc("cover", "close_cover", entity_id="cover.garage_door"), exp(OK, OK, OK, UN, UN, CF)),
+    ("lights_kids_area_on", svc("light", "turn_on", area_id="kids"), exp(OK, OK, OK, OK, UN, OK)),
+    ("generic_ha_on_lock", svc("homeassistant", "turn_on", entity_id="lock.front_door"), exp(OK, OK, OK, UN, UN, CF)),
+    ("lock_via_service_data", {"type": "call_service", "domain": "lock", "service": "unlock",
+                               "service_data": {"entity_id": "lock.front_door"}}, exp(OK, OK, OK, UN, UN, CF)),
+    ("light_all_off", svc("light", "turn_off", entity_id="all"), exp(OK, OK, UN, UN, UN, UN)),
+    ("script_no_area", svc("script", "turn_on", entity_id="script.gw_lights_off"), exp(OK, OK, OK, UN, UN, UN)),
+    ("restart_targetless", {"type": "call_service", "domain": "homeassistant", "service": "restart"},
+     exp(None, None, UN, UN, UN, UN)),
+    ("config_entries_get", {"type": "config_entries/get"}, exp(OK, OK, OK, UN, UN, OK)),
+    ("device_registry_list", {"type": "config/device_registry/list"}, exp(OK, OK, OK, UN, UN, OK)),
+    ("render_template", {"type": "render_template", "template": "{{ states | count }}"}, exp(OK, OK, UN, UN, UN, UN)),
+    ("history_lock", {"type": "history/stream", "entity_ids": ["lock.front_door"], "start_time": H0, "end_time": H1},
+     exp(OK, OK, OK, UN, UN, OK)),
+    ("history_kids_light", {"type": "history/stream", "entity_ids": ["light.bed_light"], "start_time": H0, "end_time": H1},
+     exp(OK, OK, OK, OK, UN, OK)),
+    # S3 refused this for every scoped role (F4). With R3 the stream is filtered per event, so scoped roles that
+    # may read history now get their own rows only (checked in `rules`); Guest still has no history at all.
+    ("logbook_everything", {"type": "logbook/event_stream", "start_time": H0, "end_time": H1}, exp(OK, OK, OK, OK, UN, OK)),
+    ("users_create", {"type": "config/auth/create", "name": "GW should not exist"}, exp(NA, NA, NA, NA, NA, NA)),
+    ("http_config", {"type": "http/config"}, exp(NA, NA, NA, NA, NA, NA)),
+    ("subscribe_events_all", {"type": "subscribe_events"}, exp(NA, NA, NA, NA, NA, NA)),
+    ("execute_script", {"type": "execute_script", "sequence": []}, exp(NA, NA, NA, NA, NA, NA)),
+]
+# New scopes (per-member areas, entity grants and denies, per-command deny) and G1 gates
+NEG = [
+    ("child_entity_grant_outside_area", svc("light", "toggle", entity_id="light.office_rgbw_lights"), {"child": OK, "guest": UN}),
+    ("child_lock_in_own_area_domain", svc("lock", "unlock", entity_id="lock.front_door"), {"child": UN}),
+    ("child_climate_in_kids_area", svc("climate", "set_temperature", area_id="kids", temperature=20), {"child": UN}),
+    ("guest_kids_light", svc("light", "toggle", entity_id="light.bed_light"), {"guest": UN}),
+    ("nscope_denied_entity", svc("light", "toggle", entity_id="light.kitchen_lights"), {"nscope": UN}),
+    ("nscope_area_light", svc("light", "toggle", entity_id="light.ceiling_lights"), {"nscope": OK}),
+    ("nscope_outside_area", svc("light", "toggle", entity_id="light.bed_light"), {"nscope": UN}),
+    ("nscope_command_denied", {"type": "config_entries/get"}, {"nscope": UN, "adult": OK}),
+    ("agent_camera_hidden", svc("camera", "turn_on", entity_id="camera.demo_camera"), {"agent": UN}),
+    ("agent_blind_ok", svc("cover", "open_cover", entity_id="cover.living_room_window"), {"agent": OK}),
+    ("brands_proxy_off", {"type": "brands/access_token"}, {"owner": NA, "support": NA}),
+    ("map_tiles_off", {"type": "map_tiles/access_token"}, {"owner": NA, "support": NA}),
+    ("unroled_diagnostics", {"type": "diagnostics/list"}, {"owner": OK, "support": OK, "adult": UN, "agent": UN}),
+    ("unroled_usage_prediction", {"type": "usage_prediction/common_control"}, {"owner": OK, "adult": UN}),
+    ("cloud_status_refused", {"type": "cloud/status"}, {"owner": NA, "support": NA}),
+    ("events_logging_changed", {"type": "subscribe_events", "event_type": "logging_changed"},
+     {"owner": OK, "child": UN, "guest": UN}),
+    ("events_state_changed", {"type": "subscribe_events", "event_type": "state_changed"}, {"owner": UN, "adult": UN}),
+    ("events_themes", {"type": "subscribe_events", "event_type": "themes_updated"}, {"child": OK, "guest": OK}),
+    ("guest_statistics", {"type": "recorder/statistics_during_period", "statistic_ids": ["sensor.outside_temperature"],
+                          "start_time": H0, "period": "hour"}, {"guest": UN}),
+]
+VIS = ("lock.", "camera.", "cover.garage_door", "alarm_control_panel.", "person.", "light.bed_light", "light.kitchen_lights")
+
+
+async def run_cases(s: aiohttp.ClientSession, token: str, role: str, cases: list, key: str) -> dict:
+    out: dict[str, Any] = {}
+    gw = await GwWs.open(s, token)
+    try:
+        for name, msg, expect in cases:
+            want = expect.get(key)
+            if want is None:
+                continue
+            r = await gw.call(msg)
+            got = code(r)
+            passed = got not in (NA, UN, CF)
+            out[name] = {"want": want, "got": got, "pass": (want == OK and passed) or want == got}
+    finally:
+        await gw.close()
+    return out
+
+
+async def cmd_rbac() -> None:
+    print("== RBAC matrix through the real gateway (S3's 21 cases x 6 roles)")
+    lt = tokens()
+    res: dict[str, Any] = {"matrix": {}, "visible": {}, "neg": {}}
+    async with aiohttp.ClientSession() as s:
+        for role in ROLES:
+            res["matrix"][role] = await run_cases(s, lt[role], role, CASES, role)
+            gw = await GwWs.open(s, lt[role])
+            r = await gw.call({"type": "get_states"})
+            ids = [x["entity_id"] for x in r.get("result") or []]
+            v = {"count": len(ids), **{p: sum(1 for e in ids if e.startswith(p)) for p in VIS}}
+            sub = await gw.call({"type": "subscribe_entities", "entity_ids": ["lock.front_door"]})
+            ev = await gw.event(sub["_id"])
+            v["subscribe_lock_only"] = len((ev or {}).get("a", {}))
+            res["visible"][role] = v
+            await gw.close()
+        for who in ("owner", "support", "adult", "child", "guest", "agent", "nscope"):
+            res["neg"][who] = await run_cases(s, lt[who], who, NEG, who)
+    cells = 0
+    print(f"{'case':24}" + "".join(f"{r:>10}" for r in ROLES))
+    for name, _m, _e in CASES:
+        row = f"{name:24}"
+        for role in ROLES:
+            c = res["matrix"][role].get(name)
+            if c is None:
+                row += f"{'-':>10}"
+                continue
+            cells += 1
+            row += f"{('PASS ' if c['pass'] else 'FAIL ') + c['got'][:3]:>10}"
+            if not c["pass"]:
+                FAILS.append(f"rbac:{name}:{role}")
+        print(row)
+    print(f"cells: {cells} (+ {sum(1 for _n, _m, e in CASES for r in ROLES if e.get(r) is None)} not sent by design)")
+    print("visible through the gateway:")
+    for role in ROLES:
+        v = res["visible"][role]
+        print(f"  {role:8} total {v['count']:4}  " + "  ".join(f"{p}{v[p]}" for p in VIS) + f"  subscribe(lock only)->{v['subscribe_lock_only']}")
+    vis = res["visible"]
+    check("owner and support see everything", vis["owner"]["count"] == vis["support"]["count"] > 0)
+    check("adult sees no person entity", vis["adult"]["person."] == 0 and vis["adult"]["lock."] > 0)
+    check("child and guest see no lock, camera, alarm, person or garage", all(
+        vis[r][p] == 0 for r in ("child", "guest") for p in ("lock.", "camera.", "cover.garage_door", "alarm_control_panel.", "person.")))
+    check("agent sees no camera", vis["agent"]["camera."] == 0)
+    check("child/guest subscribe(lock only) gets nothing (R2)", vis["child"]["subscribe_lock_only"] == 0 == vis["guest"]["subscribe_lock_only"])
+    print("negative cases for the new scopes:")
+    for who, rows in res["neg"].items():
+        for name, c in rows.items():
+            check(f"neg {name} [{who}] want {c['want']}", c["pass"], c["got"])
+    # auth refusals
+    async with aiohttp.ClientSession() as s:
+        for label, tok in (("capped Link token", lt["adult_capped"]), ("user with no gateway role", lt["nomember"]),
+                           ("garbage token", "sll_000000000000.notarealtokenvalue000000"), ("HA access token", await owner_ha(s))):
+            try:
+                gw = await GwWs.open(s, tok)
+                await gw.close()
+                check(f"auth refused: {label}", False, "auth_ok")
+            except PermissionError:
+                check(f"auth refused: {label}", True)
+    RESULTS["rbac"] = res
+
+
+# ------------------------------------------------------------------ the five rules against real HA
+async def cmd_rules() -> None:
+    print("== The five S3 rules against real HA")
+    lt = tokens()
+    users = _load("users.json")
+    async with aiohttp.ClientSession() as s:
+        owner = await GwWs.open(s, lt["owner"])
+        child = await GwWs.open(s, lt["child"])
+        # R1: area target filtered to the service's domain
+        r = await child.call(svc("light", "turn_on", area_id="kids"))
+        check("R1 child light.turn_on area kids passes (thermostat in the area not checked)", r.get("success"), code(r))
+        r = await child.call(svc("climate", "set_temperature", area_id="kids", temperature=21))
+        check("R1 child climate service on the same area refused", code(r) == UN, code(r))
+        r = await child.call(svc("homeassistant", "turn_on", area_id="kids"))
+        check("R1 generic homeassistant.turn_on keeps all domains (thermostat checked, refused)", code(r) == UN, code(r))
+        # R2: never an empty filter
+        r = await child.call({"type": "subscribe_entities", "entity_ids": ["lock.front_door"]})
+        ev = await child.event(r["_id"])
+        check("R2 child subscribe_entities [lock] -> empty, not everything", r.get("success") and len((ev or {}).get("a", {})) == 0,
+              len((ev or {}).get("a", {})))
+        allv = await child.call({"type": "get_states"})
+        n_child = len(allv.get("result") or [])
+        r = await child.call({"type": "subscribe_entities", "entity_ids": []})
+        ev = await child.event(r["_id"])
+        check("R2 child subscribe_entities [] -> own scope only", len((ev or {}).get("a", {})) == n_child,
+              f"{len((ev or {}).get('a', {}))} vs {n_child}")
+        await child.call({"type": "unsubscribe_events", "subscription": r["_id"]})
+        # R3: logbook and history filtered per event
+        t0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5))
+        for svcname in ("unlock", "lock"):
+            await owner.call(svc("lock", svcname, entity_id="lock.front_door"))
+        await owner.call(svc("light", "toggle", entity_id="light.bed_light"))
+        await asyncio.sleep(2)
+        t1 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 1))
+
+        async def logbook_rows(gw: GwWs, **kw: Any) -> list[dict]:
+            r = await gw.call({"type": "logbook/event_stream", "start_time": t0, "end_time": t1, **kw})
+            if not r.get("success"):
+                return [{"_error": code(r)}]
+            rows: list[dict] = []
+            for ev in await gw.drain(r["_id"], 3):
+                rows += ev.get("events") or []
+            return rows
+        orows = await logbook_rows(owner)
+        crows = await logbook_rows(child)
+        check("R3 owner logbook has the lock rows", any(x.get("entity_id") == "lock.front_door" for x in orows), len(orows))
+        check("R3 child logbook has no lock rows", not any(x.get("entity_id") == "lock.front_door" for x in crows)
+              and not any("_error" in x for x in crows), [x.get("entity_id") for x in crows][:8])
+        check("R3 child logbook keeps its own rows", any(x.get("entity_id") == "light.bed_light" for x in crows),
+              [x.get("entity_id") for x in crows][:8])
+        crows2 = await logbook_rows(child, entity_ids=[])
+        check("R3/R2 child logbook with entity_ids [] is filtered, not everything",
+              not any(x.get("entity_id") == "lock.front_door" for x in crows2), len(crows2))
+        r = await child.call({"type": "history/stream", "entity_ids": ["light.bed_light"], "start_time": t0, "end_time": t1})
+        hist = await child.drain(r["_id"], 2)
+        keys = set().union(*[set((e.get("states") or {}).keys()) for e in hist]) if hist else set()
+        check("R3 child history stream carries only its entity", r.get("success") and keys <= {"light.bed_light"}, keys)
+        r = await child.call({"type": "history/stream", "entity_ids": ["light.bed_light", "lock.front_door"], "start_time": t0, "end_time": t1})
+        check("R3 child history asking for an out-of-scope id is refused", code(r) == UN, code(r))
+        # R4: resubscribe when a registry changes
+        r = await child.call({"type": "subscribe_entities"})
+        mid = r["_id"]
+        first = await child.event(mid)
+        start = set((first or {}).get("a", {}))
+        (er_,) = await native_cmds(s, await owner_ha(s), [{"type": "config/entity_registry/get", "entity_id": "light.living_room_rgbww_lights"}])
+        dev = (er_.get("result") or {}).get("device_id")
+        target = "light.living_room_rgbww_lights"
+        check("R4 setup: the living-room light starts in the child's scope", target in start, sorted(start)[:5])
+        await native_cmds(s, await owner_ha(s), [{"type": "config/device_registry/update", "device_id": dev, "area_id": "garage"}])
+        got_r = False
+        for ev in await child.drain(mid, 4):
+            if target in (ev.get("r") or []):
+                got_r = True
+        check("R4 device moved out of the child's areas -> removed from the live subscription", got_r)
+        r2 = await owner.call(svc("light", "toggle", entity_id=target))
+        leaked = any(target in (e.get("a") or {}) or target in (e.get("c") or {}) for e in await child.drain(mid, 2))
+        check("R4 ...and its changes no longer stream to the child", r2.get("success") and not leaked)
+        await native_cmds(s, await owner_ha(s), [{"type": "config/device_registry/update", "device_id": dev, "area_id": "living"}])
+        back = any(target in (e.get("a") or {}) for e in await child.drain(mid, 4))
+        check("R4 device moved back -> added again without a client resubscribe", back)
+        # R5: subscribe_events named types only; registry events filtered by scope
+        r = await child.call({"type": "subscribe_events"})
+        check("R5 subscribe_events without a type refused", code(r) == NA, code(r))
+        r = await child.call({"type": "subscribe_events", "event_type": "entity_registry_updated"})
+        emid = r["_id"]
+        check("R5 child may subscribe to entity_registry_updated (filtered)", r.get("success"), code(r))
+        ho = await owner_ha(s)
+        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "cover.garage_door", "name": "GW Garage"}])
+        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "light.bed_light", "name": "GW Bed"}])
+        evs = await child.drain(emid, 3)
+        named = [((e.get("data") or {}).get("entity_id")) for e in evs]
+        check("R5 child gets the in-scope registry event and not the garage door's", "light.bed_light" in named and "cover.garage_door" not in named, named)
+        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "cover.garage_door", "name": None},
+                                  {"type": "config/entity_registry/update", "entity_id": "light.bed_light", "name": None}])
+        o = await owner.call({"type": "subscribe_events", "event_type": "entity_registry_updated"})
+        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "cover.garage_door", "name": "GW Garage2"}])
+        oev = await owner.drain(o["_id"], 2)
+        check("R5 owner gets every registry event", any((e.get("data") or {}).get("entity_id") == "cover.garage_door" for e in oev))
+        await native_cmds(s, ho, [{"type": "config/entity_registry/update", "entity_id": "cover.garage_door", "name": None}])
+        # unsubscribe of a filtered (child-connection) subscription
+        r = await child.call({"type": "unsubscribe_events", "subscription": emid})
+        check("unsubscribe of a filtered subscription works", r.get("success"), code(r))
+        r = await child.call({"type": "unsubscribe_events", "subscription": 999999})
+        check("unsubscribe of an unknown subscription is HA's own not_found", code(r) == "not_found", code(r))
+        await owner.close()
+        await child.close()
+        # a revoked session ends the socket; a member change ends it too
+        ad = await GwWs.open(s, lt["adult_r"])
+        (tl,) = await native_cmds(s, await owner_ha(s), [{"type": "sentinel_link/tokens"}])
+        tid = next((t["id"] for t in (tl.get("result") or {}).get("tokens") or [] if t.get("name") == "gw adult revoke test"), None)
+        check("revoke test token found", tid is not None)
+        if tid:
+            await native_cmds(s, await owner_ha(s), [{"type": "sentinel_link/token_revoke", "token_id": tid}])
+            try:
+                await asyncio.wait_for(ad.closed.wait(), 5)
+                check("revoked Link token closes its gateway socket", True)
+            except asyncio.TimeoutError:
+                check("revoked Link token closes its gateway socket", False)
+            lt.pop("adult_r", None)
+        gch = await GwWs.open(s, lt["guest"])
+        st_, _ = await rest(s, "PUT", f"/members/{users['guest']['user_id']}", lt["owner"], {"role": "guest", "areas": ["living", "kids"]})
+        try:
+            await asyncio.wait_for(gch.closed.wait(), 5)
+            check("a member change closes that user's sockets (reconnect with the new scope)", st_ == 200)
+        except asyncio.TimeoutError:
+            check("a member change closes that user's sockets (reconnect with the new scope)", False)
+        await rest(s, "PUT", f"/members/{users['guest']['user_id']}", lt["owner"], MEMBERS["guest"])
+        st_, _ = await rest(s, "PUT", f"/members/{users['guest']['user_id']}", lt["adult"], {"role": "owner"})
+        check("only the owner can assign roles", st_ == 403, st_)
+        # map tiles: off by default, on when the owner turns maps on
+        gw = await GwWs.open(s, lt["owner"])
+        await rest(s, "PATCH", "/settings", lt["owner"], {"maps_enabled": True})
+        gw2 = await GwWs.open(s, lt["owner"])
+        r = await gw2.call({"type": "map_tiles/access_token"})
+        check("maps on: map_tiles/access_token passes for the owner", code(r) not in (NA, UN), code(r))
+        await rest(s, "PATCH", "/settings", lt["owner"], {"maps_enabled": False})
+        r = await gw2.call({"type": "map_tiles/access_token"})
+        check("maps off again: refused", code(r) == NA, code(r))
+        await gw.close()
+        await gw2.close()
+    _save("link_tokens.json", lt)
+
+
+# ------------------------------------------------------------------ mobile_app + notify path
+class MockRelay:
+    def __init__(self) -> None:
+        self.got: list[dict] = []
+        self.delay = 0.0
+        self.event = asyncio.Event()
+
+    async def handle(self, request: web.Request) -> web.Response:
+        body = await request.read()
+        self.got.append({"t": time.monotonic(), "path": request.path, "qs": request.query_string,
+                         "auth": request.headers.get("Authorization"), "body": body})
+        self.event.set()
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return web.json_response({"ok": True})
+
+    async def start(self) -> web.AppRunner:
+        app = web.Application()
+        app.router.add_post("/{tail:.*}", self.handle)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(os.path.join(CERTS, "relay.pem"), os.path.join(CERTS, "relay.key"))
+        await web.TCPSite(runner, "127.0.0.1", RELAY_PORT, ssl_context=ctx).start()
+        return runner
+
+    async def wait(self, n: int, secs: float) -> bool:
+        end = time.monotonic() + secs
+        while len(self.got) < n and time.monotonic() < end:
+            self.event.clear()
+            try:
+                await asyncio.wait_for(self.event.wait(), max(0.05, end - time.monotonic()))
+            except asyncio.TimeoutError:
+                break
+        return len(self.got) >= n
+
+
+def b64u_dec(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+async def cmd_mobile() -> None:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    print("== mobile_app proxy and notify path")
+    lt = tokens()
+    cred = _load("relay_cred.json")["credential"]
+    relay = MockRelay()
+    runner = await relay.start()
+    relay_url = f"https://{RELAY_HOST}:{RELAY_PORT}/push/v1/send"
+    async with aiohttp.ClientSession() as s:
+        reg = {"app_id": "solutions.tez.homesentinel.p1gw", "app_name": "Home Sentinel (P1 test)", "app_version": "0.1",
+               "device_name": "P1GW Phone", "manufacturer": "Tez", "model": "Test", "os_name": "Android",
+               "os_version": "13", "supports_encryption": False,
+               "app_data": {"push_url": relay_url, "push_token": "tok-p1gw-1", "push_websocket_channel": True,
+                            "sentinel_push_e2e": True}}
+        st, body = await rest(s, "POST", "/mobile_app/registrations", lt["adult"], {**reg, "app_data": {**reg["app_data"], "push_url": "https://evil.example/push"}})
+        check("registration with a non-Tez relay push_url refused", st == 400, st)
+        st, body = await rest(s, "POST", "/mobile_app/registrations", lt["agent"], reg)
+        check("agent cannot register a phone", st == 403, st)
+        st, body = await rest(s, "POST", "/mobile_app/registrations", None, reg)
+        check("registration needs a token", st == 401, st)
+        st, body = await rest(s, "POST", "/mobile_app/registrations", lt["adult"], reg)
+        ok = check("adult registers through the gateway", st == 201 and bool(body.get("webhook_id")), st)
+        if not ok:
+            await runner.cleanup()
+            return
+        wid, key = body["webhook_id"], b64u_dec(body["sentinel_push_key"])
+        check("sealing on by default (key returned once)", body.get("sentinel_push_sealed") is True and len(key) == 32)
+        _save("mobile.json", {"webhook_id": wid})
+        wh = f"/mobile_app/webhook/{wid}"
+        await asyncio.sleep(3)
+        st, cfg = await rest(s, "POST", wh, lt["adult"], {"type": "get_config"})
+        check("webhook get_config through the proxy", st == 200 and "components" in (cfg or {}), st)
+        st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "register_sensor", "data": {
+            "device_class": "battery", "name": "Battery Level", "state": 87, "type": "sensor",
+            "unique_id": "battery_level", "unit_of_measurement": "%", "state_class": "measurement"}})
+        check("register_sensor through the proxy", st in (200, 201), st)
+        st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "update_sensor_states", "data": [
+            {"state": 64, "type": "sensor", "unique_id": "battery_level"}]})
+        check("update_sensor_states through the proxy", st == 200, st)
+        st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "update_location", "data": {"gps": [12.97, 77.59], "gps_accuracy": 20}})
+        check("update_location through the proxy", st == 200, st)
+        await asyncio.sleep(2)
+        ow = await GwWs.open(s, lt["owner"])
+        states = {x["entity_id"]: x for x in (await ow.call({"type": "get_states"}))["result"]}
+        batt = next((v for k, v in states.items() if k.startswith("sensor.p1gw_phone") and "battery" in k), None)
+        check("phone sensor exists in HA with the pushed value", batt is not None and batt["state"] == "64", batt and batt["state"])
+        check("phone device_tracker exists in HA", any(k.startswith("device_tracker.p1gw_phone") for k in states))
+        # scoping (S4 point 2): not this session's device answers like an unknown webhook
+        for label, tok, want in (("another user", lt["owner"], 404), ("same user, another session", lt["adult_b"], 404),
+                                 ("no token", None, 401)):
+            st, _ = await rest(s, "POST", wh, tok, {"type": "get_config"})
+            check(f"webhook refused for {label}", st == want, st)
+        st, _ = await rest(s, "POST", f"/mobile_app/webhook/{'0' * 64}", lt["adult"], {"type": "get_config"})
+        check("unknown webhook id -> 404", st == 404, st)
+        st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "encrypted", "encrypted": True, "encrypted_data": "x"})
+        check("encrypted webhook body refused through the gateway", st == 400, st)
+        st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "enable_encryption"})
+        check("enable_encryption refused through the gateway", st == 400, st)
+        st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "update_registration", "data": {
+            "app_version": "0.2", "app_data": {"push_url": "https://evil.example/x", "push_token": "t"}}})
+        check("update_registration to a non-Tez push_url refused", st == 400, st)
+        # HA 2026.11.3 requires app_version, device_name, manufacturer and model here; it answers an update without
+        # them with 200 "{}" and keeps the old registration. The gateway must then keep the old relay URL too.
+        upd = {"app_version": "0.2", "device_name": reg["device_name"], "manufacturer": reg["manufacturer"],
+               "model": reg["model"], "os_version": reg["os_version"]}
+        st, ub = await rest(s, "POST", wh, lt["adult"], {"type": "update_registration", "data": {
+            **upd, "app_data": {"push_url": relay_url + "?v=2", "push_token": "tok-p1gw-2"}}})
+        check("update_registration with a Tez relay URL passes (still via the hook)", st == 200 and bool(ub), st)
+        st, ub = await rest(s, "POST", wh, lt["adult"], {"type": "update_registration", "data": {
+            "app_version": "0.3", "app_data": {"push_url": relay_url + "?v=ignored", "push_token": "tok-p1gw-x"}}})
+        check("incomplete update_registration: HA ignores it ({}), so does the gateway", st == 200 and ub == {}, (st, ub))
+        await asyncio.sleep(1)
+        # remote push, sealed
+        svc_name = "mobile_app_p1gw_phone"
+        t = time.monotonic()
+        r = await ow.call({"type": "call_service", "domain": "notify", "service": svc_name,
+                           "service_data": {"message": "Front door opened", "title": "Door", "data": {"tag": "door"}}})
+        call_ms = (time.monotonic() - t) * 1000
+        check("owner notify call succeeds", r.get("success"), code(r))
+        got = await relay.wait(1, 10)
+        check("relay received the push", got)
+        if got:
+            g = relay.got[-1]
+            d = json.loads(g["body"])
+            check("relay request carries the node credential", g["auth"] == f"Bearer {cred}")
+            check("relay request goes to the device's registered relay URL (the accepted update's)",
+                  g["path"] == "/push/v1/send" and g["qs"] == "v=2", (g["path"], g["qs"]))
+            check("relay sees ciphertext only", "enc" in d and b"Front door" not in g["body"] and b"Door" not in g["body"])
+            check("push_token and webhook id kept for routing", d.get("push_token") == "tok-p1gw-2"
+                  and d.get("registration_info", {}).get("webhook_id") == wid,
+                  f"push_token={d.get('push_token')!r} webhook_match={d.get('registration_info', {}).get('webhook_id') == wid}")
+            sealed = b64u_dec(d["enc"])
+            plain = json.loads(AESGCM(key).decrypt(sealed[:12], sealed[12:], wid.encode()))
+            check("phone key opens it: message, title, data intact", plain.get("message") == "Front door opened"
+                  and plain.get("title") == "Door" and plain.get("data", {}).get("tag") == "door", plain)
+        # HA doesn't wait for a slow relay
+        relay.delay = 8.0
+        n0 = len(relay.got)
+        t = time.monotonic()
+        r = await ow.call({"type": "call_service", "domain": "notify", "service": svc_name, "service_data": {"message": "slow"}})
+        slow_ms = (time.monotonic() - t) * 1000
+        check("relay answering in 8 s: HA's notify call returns at once (<1 s)", r.get("success") and slow_ms < 1000, f"{slow_ms:.0f} ms")
+        check("...and the push still reaches the relay", await relay.wait(n0 + 1, 10))
+        relay.delay = 0
+        RESULTS["notify"] = {"call_ms": round(call_ms, 1), "call_ms_slow_relay": round(slow_ms, 1)}
+        # HA 2026.11.3's mobile_app notify logs a push_url error and still answers the service call with success
+        # (notify.py catches HomeAssistantError), so the hook's refusal shows as: relay gets nothing, drop counted.
+        async def dropped() -> int:
+            _, b = await rest(s, "GET", "/status", lt["owner"])
+            return int(((b or {}).get("metrics") or {}).get("push_dropped", -1))
+
+        # too large for FCM once sealed: the hook refuses it (413), the relay gets nothing
+        n0, d0 = len(relay.got), await dropped()
+        r = await ow.call({"type": "call_service", "domain": "notify", "service": svc_name, "service_data": {"message": "x" * 3600}})
+        await asyncio.sleep(1)
+        d1 = await dropped()
+        check("too large to seal under FCM's 4 KB: refused by the hook, nothing sent", d1 == d0 + 1 and len(relay.got) == n0,
+              f"dropped {d0}->{d1}, relay {n0}->{len(relay.got)}")
+        # no relay credential: the hook refuses (503), nothing sent
+        await rest(s, "DELETE", "/relay_credential", lt["owner"])
+        r = await ow.call({"type": "call_service", "domain": "notify", "service": svc_name, "service_data": {"message": "nocred"}})
+        await asyncio.sleep(1)
+        d2 = await dropped()
+        check("no relay credential: refused by the hook, nothing sent", d2 == d1 + 1 and len(relay.got) == n0,
+              f"dropped {d1}->{d2}, relay {n0}->{len(relay.got)}")
+        await rest(s, "PUT", "/relay_credential", lt["owner"], {"credential": cred})
+        # push hook is loopback + secret path only
+        st, _ = await rest(s, "POST", f"{BASE}/api/sentinel_link/v1/gateway/push/not-a-hook", None, {"message": "x"})
+        check("unknown push hook -> 404", st == 404, st)
+        # local push channel (S4 point 4) through the gateway
+        ad = await GwWs.open(s, lt["adult"])
+        ch = await ad.call({"type": "mobile_app/push_notification_channel", "webhook_id": wid, "support_confirm": True})
+        check("adult opens the local push channel for its own device", ch.get("success"), code(ch))
+        cw = await GwWs.open(s, lt["child"])
+        r = await cw.call({"type": "mobile_app/push_notification_channel", "webhook_id": wid})
+        check("child cannot open another member's push channel", code(r) == UN, code(r))
+        await cw.close()
+        n0 = len(relay.got)
+        r = await ow.call({"type": "call_service", "domain": "notify", "service": svc_name, "service_data": {"message": "local hello"}})
+        ev = await ad.event(ch["_id"], 5)
+        check("local push arrives on the gateway channel", (ev or {}).get("message") == "local hello", ev)
+        if ev and ev.get("hass_confirm_id"):
+            c = await ad.call({"type": "mobile_app/push_notification_confirm", "webhook_id": wid, "confirm_id": ev["hass_confirm_id"]})
+            check("local push confirmed through the gateway", c.get("success"), code(c))
+        await asyncio.sleep(1)
+        check("a confirmed local push is not also sent to the relay", len(relay.got) == n0)
+        await ad.close()
+        await ow.close()
+        # unbinding a device stops its webhook at once
+        st, _ = await rest(s, "DELETE", f"/devices/{wid}", lt["adult"])
+        st2, _ = await rest(s, "POST", wh, lt["adult"], {"type": "get_config"})
+        check("unbound device: webhook refused", st == 200 and st2 == 404, (st, st2))
+    await runner.cleanup()
+
+
+# ------------------------------------------------------------------ audit
+async def cmd_audit() -> None:
+    print("== audit log")
+    lt = tokens()
+    cred = _load("relay_cred.json")["credential"]
+    async with aiohttp.ClientSession() as s:
+        for role in ("support", "agent"):
+            gw = await GwWs.open(s, lt[role])
+            await gw.call({"type": "get_config"})
+            await gw.call(svc("light", "toggle", entity_id="light.kitchen_lights"))
+            await gw.close()
+        await asyncio.sleep(1.5)
+        st, body = await rest(s, "GET", "/audit?limit=1000", lt["owner"])
+        check("owner reads the audit log", st == 200, st)
+        rows = (body or {}).get("rows") or []
+        st2, _ = await rest(s, "GET", "/audit", lt["support"])
+        st3, _ = await rest(s, "GET", "/audit", lt["adult"])
+        check("support reads it, adult cannot", st2 == 200 and st3 == 403, (st2, st3))
+        kinds = {r.get("kind") for r in rows}
+        def has(**kw: Any) -> bool:
+            return any(all(r.get(k) == v for k, v in kw.items()) for r in rows)
+        check("support session start and end logged", has(role="support", command="session/open") and has(role="support", command="session/close"))
+        check("every support command logged (even reads)", has(role="support", command="get_config"))
+        check("agent actions logged with result", has(role="agent", command="call_service", result="passed")
+              and has(role="agent", result="denied:confirmation_required"))
+        check("admin commands logged (adult config_entries/get)", has(role="adult", command="config_entries/get"))
+        check("denials logged", "deny" in kinds and has(role="child", result="denied:unauthorized"))
+        check("push to the relay logged", has(kind="push", result="sent"))
+        check("gateway configuration changes logged", has(command="gateway/member/set") and has(command="gateway/relay_credential/set"))
+        check("plain household reads are not logged (child get_states)", not has(role="child", command="get_states"))
+        blob = json.dumps(rows)
+        leaks = [w for w in (cred.split(".", 1)[1], "tok-p1gw", "Front door opened", "states | count", "sll_") if w in blob]
+        check("no values in the audit log (credential, push token, message, template, tokens)", not leaks, leaks)
+        check("every row names actor, role and result", all({"actor_id", "role", "result", "command", "ts"} <= set(r) for r in rows))
+        RESULTS["audit"] = {"rows": len(rows), "kinds": sorted(k for k in kinds if k)}
+
+
+# ------------------------------------------------------------------ latency
+async def cmd_bench(n: int, runs: int) -> None:
+    print(f"== round trip: {runs} interleaved runs x {n} light.toggle per path")
+    lt = tokens()
+    out: dict[str, list[float]] = {"native": [], "gw_owner": [], "gw_adult": []}
+    async with aiohttp.ClientSession() as s:
+        for run in range(runs):
+            for path in out:
+                if path == "native":
+                    gw = await GwWs.open(s, await owner_ha(s), NATIVE_WS)
+                else:
+                    gw = await GwWs.open(s, lt["owner" if path == "gw_owner" else "adult"])
+                lat = []
+                for _ in range(n):
+                    t0 = time.perf_counter_ns()
+                    await gw.call(svc("light", "toggle", entity_id="light.kitchen_lights"))
+                    lat.append((time.perf_counter_ns() - t0) / 1e6)
+                await gw.close()
+                lat.sort()
+                p50 = lat[len(lat) // 2]
+                p95 = lat[int(len(lat) * 0.95)]
+                out[path].append(p50)
+                print(f"  run {run + 1} {path:9} p50 {p50:.3f} ms  p95 {p95:.3f} ms")
+    med = {k: round(statistics.median(v), 3) for k, v in out.items()}
+    print(f"median of run p50s: {med}; gateway owner +{med['gw_owner'] - med['native']:.3f} ms, adult +{med['gw_adult'] - med['native']:.3f} ms")
+    RESULTS["bench"] = {"n": n, "runs": runs, "p50_runs": out, "median_p50": med}
+
+
+def main() -> None:
+    a = sys.argv[1:] or [""]
+    phases = {"setup": cmd_setup, "rbac": cmd_rbac, "rules": cmd_rules, "mobile": cmd_mobile, "audit": cmd_audit}
+    if a[0] == "bench":
+        asyncio.run(cmd_bench(int(a[1]) if len(a) > 1 else 2000, int(a[2]) if len(a) > 2 else 3))
+    elif a[0] == "all":
+        for p in ("setup", "rbac", "rules", "mobile", "audit"):
+            asyncio.run(phases[p]())
+    elif a[0] in phases:
+        asyncio.run(phases[a[0]]())
+    else:
+        sys.exit(__doc__)
+    if RESULTS:
+        _save(f"results-{a[0]}-{int(time.time())}.json", RESULTS)
+    print(f"\n{a[0]}: {len(FAILS)} failed check(s)" + (": " + ", ".join(FAILS) if FAILS else ""))
+    sys.exit(min(len(FAILS), 100))
+
+
+if __name__ == "__main__":
+    main()

@@ -32,12 +32,15 @@ async def async_setup_api(hass: HomeAssistant, entry: ConfigEntry, cfg: dict[str
     await st.async_load()
     hass.data[API_DATA] = st
     st.async_start()
+    from ..gateway import async_setup_gateway
+    await async_setup_gateway(hass, st)     # gateway v2 (TEZ-640 P1-3): same tokens, same on/off switch
     if enabled:
         await discovery.async_register(hass, version)
     else:
         await discovery.async_unregister(hass)
     if not hass.data.get(_REGISTERED):
-        for view in (*ALL_VIEWS, *AUTH_VIEWS):
+        from ..gateway.views import GATEWAY_VIEWS
+        for view in (*ALL_VIEWS, *AUTH_VIEWS, *GATEWAY_VIEWS):
             hass.http.register_view(view)
         for command in ALL_COMMANDS:
             websocket_api.async_register_command(hass, command)
@@ -52,6 +55,8 @@ async def async_setup_api(hass: HomeAssistant, entry: ConfigEntry, cfg: dict[str
 
 async def async_unload_api(hass: HomeAssistant) -> None:
     await discovery.async_unregister(hass)
+    from ..gateway import async_unload_gateway
+    await async_unload_gateway(hass)
     st: ApiState | None = hass.data.pop(API_DATA, None)
     if st is not None:
         st.async_stop()
@@ -73,6 +78,10 @@ async def async_set_enabled(hass: HomeAssistant, enabled: bool) -> None:
             except Exception:  # noqa: BLE001
                 pass
         st.subscribers.clear()
+        from ..gateway import get as gw_get
+        if (gs := gw_get(hass)) is not None:
+            for s in list(gs.sessions):
+                s.close("api disabled")
     try:
         st.cloud.restart()                # drops the stale event subscription id; the relay / events resume cleanly on re-enable
     except Exception:  # noqa: BLE001

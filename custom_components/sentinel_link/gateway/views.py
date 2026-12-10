@@ -1,0 +1,492 @@
+"""Gateway v2 HTTP views (TEZ-640 P1-3).
+
+  GET  /api/sentinel_link/v1/gateway/websocket                     HA WebSocket protocol, allowlist v1 + role
+  POST /api/sentinel_link/v1/gateway/mobile_app/registrations      HA's own registration, push_url -> notify hook
+  POST /api/sentinel_link/v1/gateway/mobile_app/webhook/{id}       HA's own webhook handler, bound to the device
+  POST /api/sentinel_link/v1/gateway/push/{hook}                   loopback notify hook (HA's push_url)
+  GET  /api/sentinel_link/v1/gateway/status                        owner, support
+  GET/PUT/DELETE  .../gateway/members[/{user_id}]                  owner (support: read)
+  GET/PATCH       .../gateway/settings                             owner (support: read)
+  PUT/DELETE      .../gateway/relay_credential                     owner, support (never returned)
+  GET  /api/sentinel_link/v1/gateway/audit                         owner, support
+  GET/DELETE      .../gateway/devices[/{webhook_id}]               own devices; owner: all
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from http import HTTPStatus
+from typing import Any
+
+from aiohttp import web
+
+from homeassistant.components.http import KEY_HASS, HomeAssistantView
+from homeassistant.core import HomeAssistant
+from homeassistant.util.aiohttp import MockRequest
+
+from ..api.core import API_DATA, ApiState
+from . import GW_DATA, GatewayState
+from . import policy as P
+from . import push
+from .session import GatewaySession
+
+_LOGGER = logging.getLogger(__name__)
+GW = "/api/sentinel_link/v1/gateway"
+_H = {"Cache-Control": "no-store"}
+MOBILE_ROLES = frozenset({P.OWNER, P.ADULT, P.CHILD, P.GUEST})
+_APP_DATA_KEYS = ("push_token", "push_url", "push_websocket_channel")
+MAX_BODY = 256 * 1024
+MAX_PUSH_BODY = 64 * 1024
+
+
+def _err(status: int, code: str, message: str) -> web.Response:
+    return web.json_response({"error": {"code": code, "message": message}}, status=status, headers=_H)
+
+
+async def _read(request: web.Request, limit: int) -> bytes | None:
+    """The whole body, or None when it is larger than `limit`."""
+    if request.content_length is not None and request.content_length > limit:
+        return None
+    buf = bytearray()
+    async for chunk in request.content.iter_chunked(16384):
+        buf += chunk
+        if len(buf) > limit:
+            return None
+    return bytes(buf)
+
+
+def _json_object(resp: web.StreamResponse) -> bool:
+    """True when an HA webhook answer is a non-empty JSON object (HA's "{}" means it ignored the request)."""
+    body = getattr(resp, "body", None)
+    if not isinstance(body, (bytes, bytearray)):
+        return False
+    try:
+        v = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(v, dict) and bool(v)
+
+
+def _gs(hass: HomeAssistant) -> tuple[ApiState, GatewayState] | None:
+    st: ApiState | None = hass.data.get(API_DATA)
+    gs: GatewayState | None = hass.data.get(GW_DATA)
+    if st is None or not st.enabled or gs is None:
+        return None
+    return st, gs
+
+
+class _GwBase(HomeAssistantView):
+    requires_auth = False       # Sentinel Link tokens, not hub tokens (see api/views.py)
+    cors_allowed = False
+
+    async def _ctx(self, request: web.Request, roles: frozenset[str] | None = None):
+        """(hass, gs, user, member, token record) or an error Response."""
+        hass: HomeAssistant = request.app[KEY_HASS]
+        g = _gs(hass)
+        if g is None:
+            return _err(404, "api_disabled", "Sentinel Link API is disabled on this node")
+        st, gs = g
+        h = request.headers.get("Authorization", "")
+        token = h[7:].strip() if h[:7].lower() == "bearer " else None
+        auth = await st.authenticate(token) if token else None
+        if auth is None:
+            return _err(401, "unauthorized", "Missing, invalid, expired or revoked Sentinel Link token")
+        user, rec, _ = auth
+        member = None if rec.get("max_role") or "cloud" in (rec.get("scopes") or []) else gs.member_for(user)
+        if member is None:
+            return _err(403, "no_role", "No gateway role is assigned to this user")
+        if roles is not None and member.role not in roles:
+            gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="deny", command=f"http:{self.name}",
+                   result="denied:unauthorized")
+            return _err(403, "unauthorized", f"Role {member.role} may not use this endpoint")
+        return hass, gs, user, member, rec
+
+
+# ------------------------------------------------------------------ WebSocket
+class GatewayWebSocketView(HomeAssistantView):
+    url = f"{GW}/websocket"
+    name = "api:sentinel_link:gateway:websocket"
+    requires_auth = False
+
+    async def get(self, request: web.Request) -> web.StreamResponse:
+        g = _gs(request.app[KEY_HASS])
+        if g is None:
+            return _err(404, "api_disabled", "Sentinel Link API is disabled on this node")
+        return await GatewaySession(g[1], request).run()
+
+
+# ------------------------------------------------------------------ mobile_app
+class _RegRequest(MockRequest):
+    """HA's RegistrationsView reads request.json(), request.app[KEY_HASS] and request["hass_user"]."""
+
+    def __init__(self, content: bytes, hass: HomeAssistant, user: Any, remote: str | None) -> None:
+        super().__init__(content, mock_source="sentinel_gateway", method="POST", remote=remote)
+        self.app = {KEY_HASS: hass}
+        self._items = {"hass_user": user}
+
+    def __getitem__(self, k: str) -> Any:
+        return self._items[k]
+
+    def get(self, k: str, default: Any = None) -> Any:
+        return self._items.get(k, default)
+
+
+def _hook_url(hass: HomeAssistant, hook: str) -> str:
+    port = getattr(hass.http, "server_port", None) or 8123
+    return f"http://127.0.0.1:{port}{GW}/push/{hook}"
+
+
+def _rewrite_app_data(gs: GatewayState, app_data: Any, dev: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """Keep only HA's app_data keys; a relay push_url is checked, remembered and replaced by the device's hook."""
+    if app_data is None:
+        return {}, None
+    if not isinstance(app_data, dict):
+        return None, "app_data must be an object"
+    out = {k: app_data[k] for k in _APP_DATA_KEYS if k in app_data}
+    if "push_url" in out:
+        why = push.relay_url_ok(out["push_url"], gs.settings.get("relay_hosts") or [])
+        if why:
+            return None, why
+        dev["relay_url"] = out["push_url"]
+        out["push_url"] = _hook_url(gs.hass, dev["hook"])
+    return out, None
+
+
+class RegistrationsView(_GwBase):
+    url = f"{GW}/mobile_app/registrations"
+    name = "api:sentinel_link:gateway:mobile_app:registrations"
+
+    async def post(self, request: web.Request) -> web.Response:
+        c = await self._ctx(request, MOBILE_ROLES)
+        if isinstance(c, web.Response):
+            return c
+        hass, gs, user, member, rec = c
+        if "mobile_app" not in hass.config.components:
+            return _err(503, "mobile_app_not_loaded", "mobile_app is not loaded on this node")
+        raw = await _read(request, MAX_BODY)
+        if raw is None:
+            return _err(413, "too_large", "Body too large")
+        try:
+            body = json.loads(raw or b"null")
+        except ValueError:
+            return _err(400, "invalid_body", "Body must be JSON")
+        if not isinstance(body, dict):
+            return _err(400, "invalid_body", "Body must be an object")
+        dev: dict[str, Any] = {"user_id": user.id, "session": rec.get("refresh_id") or rec["id"],
+                               "hook": push.new_hook_id(), "created": time.time(), "relay_url": None}
+        app_data, why = _rewrite_app_data(gs, body.get("app_data"), dev)
+        if why:
+            return _err(400, "push_url_refused", why)
+        body = {**body, "app_data": app_data,
+                # HA's own webhook encryption is not used through the gateway: TLS protects the hop, and the
+                # gateway must read update_registration to keep push_url on the notify hook.
+                "supports_encryption": False}
+        from homeassistant.components.mobile_app.http_api import RegistrationsView as HaRegistrationsView
+        resp = await HaRegistrationsView().post(_RegRequest(json.dumps(body).encode(), hass, user, request.remote))
+        if resp.status != HTTPStatus.CREATED:
+            return resp
+        out = json.loads(resp.body)
+        wid = out["webhook_id"]
+        seal_on = bool(gs.settings.get("push_seal", True))
+        key = push.new_key() if seal_on else None
+        dev.update(name=str(body.get("device_name") or "")[:60], key=push.b64u(key) if key else None)
+        gs.devices[wid] = dev
+        gs.hooks[dev["hook"]] = wid
+        gs.save()
+        gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="mobile_app/register",
+               result="ok", detail={"webhook": wid[:8], "sealed": seal_on})
+        out["sentinel_push_sealed"] = seal_on
+        if key:
+            out["sentinel_push_key"] = push.b64u(key)     # shown once, to the registering app only
+        out["sentinel_webhook_url"] = f"{GW}/mobile_app/webhook/{wid}"
+        return web.json_response(out, status=201, headers=_H)
+
+
+class WebhookProxyView(_GwBase):
+    url = f"{GW}/mobile_app/webhook/{{webhook_id}}"
+    name = "api:sentinel_link:gateway:mobile_app:webhook"
+
+    async def post(self, request: web.Request, webhook_id: str) -> web.Response:
+        c = await self._ctx(request)
+        if isinstance(c, web.Response):
+            return c
+        hass, gs, user, member, rec = c
+        dev = gs.devices.get(webhook_id)
+        session = rec.get("refresh_id") or rec["id"]
+        # Not this session's device: answer exactly like an unknown webhook, so ids can't be probed (S4).
+        if dev is None or dev.get("user_id") != user.id or dev.get("session") != session:
+            gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="deny", command="mobile_app/webhook",
+                   result="denied:not_bound", detail={"webhook": webhook_id[:8]})
+            return _err(404, "not_found", "Not found")
+        raw = await _read(request, MAX_BODY)
+        if raw is None:
+            return _err(413, "too_large", "Webhook body too large")
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return _err(400, "invalid_body", "Body must be JSON")
+        if not isinstance(body, dict):
+            return _err(400, "invalid_body", "Body must be an object")
+        typ = body.get("type")
+        if body.get("encrypted") or typ in ("enable_encryption",):
+            return _err(400, "encryption_not_supported",
+                        "HA webhook encryption is not used through the gateway (TLS protects this hop)")
+        pending: dict[str, Any] | None = None
+        if typ == "update_registration" and isinstance(body.get("data"), dict) and "app_data" in body["data"]:
+            pending = dict(dev)
+            app_data, why = _rewrite_app_data(gs, body["data"]["app_data"], pending)
+            if why:
+                return _err(400, "push_url_refused", why)
+            body = {**body, "data": {**body["data"], "app_data": app_data}}
+            raw = json.dumps(body).encode()
+        from homeassistant.components import webhook as ha_webhook
+        resp = await ha_webhook.async_handle_webhook(
+            hass, webhook_id, MockRequest(raw, mock_source="sentinel_gateway", method="POST", remote=request.remote))
+        # HA answers an update_registration that fails its schema with 200 "{}" and keeps the old registration, so
+        # the relay URL changes only once HA has taken the update (its answer is the registration, never "{}").
+        if pending is not None and resp.status == HTTPStatus.OK and _json_object(resp) and pending["relay_url"] != dev.get("relay_url"):
+            dev["relay_url"] = pending["relay_url"]
+            gs.save()
+        return resp
+
+
+class PushHookView(HomeAssistantView):
+    """HA's mobile_app posts here (the rewritten push_url). Answers at once; the relay POST is queued.
+
+    The guard is the hook id itself (192 random bits, one per device, never shown to the app). nginx never routes
+    this path (TEZ-671 nginx rule); the loopback check only matters where nothing proxies to the core."""
+
+    url = f"{GW}/push/{{hook}}"
+    name = "api:sentinel_link:gateway:push"
+    requires_auth = False
+    cors_allowed = False
+
+    async def post(self, request: web.Request, hook: str) -> web.Response:
+        hass: HomeAssistant = request.app[KEY_HASS]
+        gs: GatewayState | None = hass.data.get(GW_DATA)
+        wid = gs.hooks.get(hook) if gs is not None else None
+        dev = gs.devices.get(wid) if gs is not None and wid else None
+        if gs is None or dev is None or request.remote not in ("127.0.0.1", "::1"):
+            return web.json_response({"message": "Not found"}, status=404)
+        gs.metrics["push_in"] += 1
+        raw = await _read(request, MAX_PUSH_BODY)
+        try:
+            ha_body = json.loads(raw) if raw is not None else None
+        except ValueError:
+            ha_body = None
+        if not isinstance(ha_body, dict):
+            return web.json_response({"message": "Invalid notification"}, status=400)
+        if not dev.get("relay_url"):
+            return web.json_response({"message": "Device has no relay"}, status=400)
+        if not gs.relay_credential:
+            gs.metrics["push_dropped"] += 1
+            return web.json_response({"message": "This node has no push relay credential yet"}, status=503)
+        key = push.b64u_dec(dev["key"]) if dev.get("key") else None
+        body, sealed = push.build_relay_body(ha_body, wid, key, bool(gs.settings.get("push_seal", True)) and key is not None)
+        if len(body) > push.FCM_DATA_LIMIT:
+            gs.metrics["push_dropped"] += 1
+            gs.log(actor_id=dev.get("user_id"), actor=None, role=None, kind="push", command="notify/relay",
+                   result="too_large", detail={"webhook": wid[:8], "bytes": len(body), "sealed": sealed})
+            return web.json_response({"message": "Notification too large for push (about 2.9 KB of text when sealed)"},
+                                     status=413)
+        try:
+            gs.push_queue.put_nowait((wid, body, sealed, time.monotonic()))
+        except Exception:  # noqa: BLE001 - QueueFull
+            gs.metrics["push_dropped"] += 1
+            return web.json_response({"message": "Push queue full"}, status=429)
+        return web.json_response({}, status=201)
+
+
+# ------------------------------------------------------------------ owner / support administration
+_ADMIN = frozenset({P.OWNER, P.SUPPORT})
+_OWNER = frozenset({P.OWNER})
+
+
+class StatusView(_GwBase):
+    url = f"{GW}/status"
+    name = "api:sentinel_link:gateway:status"
+
+    async def get(self, request: web.Request) -> web.Response:
+        c = await self._ctx(request, _ADMIN)
+        if isinstance(c, web.Response):
+            return c
+        return web.json_response(c[1].status(), headers=_H)
+
+
+class MembersView(_GwBase):
+    url = f"{GW}/members"
+    name = "api:sentinel_link:gateway:members"
+
+    async def get(self, request: web.Request) -> web.Response:
+        c = await self._ctx(request, _ADMIN)
+        if isinstance(c, web.Response):
+            return c
+        hass, gs, *_ = c
+        users = {u.id: u for u in await hass.auth.async_get_users() if not u.system_generated}
+        rows = []
+        for uid, u in users.items():
+            m = gs.member_for(u)
+            rows.append({"user_id": uid, "name": u.name, "explicit": uid in gs.members,
+                         "member": m.to_dict() if m else None})
+        return web.json_response({"members": rows, "roles": list(P.ROLES)}, headers=_H)
+
+
+class MemberView(_GwBase):
+    url = f"{GW}/members/{{user_id}}"
+    name = "api:sentinel_link:gateway:member"
+
+    async def put(self, request: web.Request, user_id: str) -> web.Response:
+        c = await self._ctx(request, _OWNER)
+        if isinstance(c, web.Response):
+            return c
+        hass, gs, user, member, _ = c
+        target = await hass.auth.async_get_user(user_id)
+        if target is None or target.system_generated:
+            return _err(404, "not_found", "No such user")
+        try:
+            body = await request.json()
+        except ValueError:
+            return _err(400, "invalid_body", "Body must be JSON")
+        errs = P.validate_member(body)
+        if errs:
+            return _err(400, "validation_failed", "; ".join(errs))
+        if user_id == user.id and body.get("role") != P.OWNER:
+            return _err(409, "self_demotion", "Owners cannot change their own role here")
+        gs.set_member(user_id, body)
+        gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="gateway/member/set",
+               result="ok", detail={"reason": body.get("role")})
+        return web.json_response(gs.members[user_id], headers=_H)
+
+    async def delete(self, request: web.Request, user_id: str) -> web.Response:
+        c = await self._ctx(request, _OWNER)
+        if isinstance(c, web.Response):
+            return c
+        _hass, gs, user, member, _ = c
+        if user_id == user.id:
+            return _err(409, "self_demotion", "Owners cannot remove their own role here")
+        gs.set_member(user_id, None)
+        gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="gateway/member/remove",
+               result="ok")
+        return web.json_response({}, headers=_H)
+
+
+class SettingsView(_GwBase):
+    url = f"{GW}/settings"
+    name = "api:sentinel_link:gateway:settings"
+
+    async def get(self, request: web.Request) -> web.Response:
+        c = await self._ctx(request, _ADMIN)
+        if isinstance(c, web.Response):
+            return c
+        return web.json_response(c[1].settings, headers=_H)
+
+    async def patch(self, request: web.Request) -> web.Response:
+        c = await self._ctx(request, _OWNER)
+        if isinstance(c, web.Response):
+            return c
+        _hass, gs, user, member, _ = c
+        try:
+            body = await request.json()
+        except ValueError:
+            return _err(400, "invalid_body", "Body must be JSON")
+        if not isinstance(body, dict):
+            return _err(400, "invalid_body", "Body must be an object")
+        errs = gs.update_settings(body)
+        if errs:
+            return _err(400, "validation_failed", "; ".join(errs))
+        for k in sorted(body):
+            gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command=f"gateway/settings/{k}",
+                   result="ok", detail={"reason": str(body[k])[:60]})
+        return web.json_response(gs.settings, headers=_H)
+
+
+class RelayCredentialView(_GwBase):
+    url = f"{GW}/relay_credential"
+    name = "api:sentinel_link:gateway:relay_credential"
+
+    async def put(self, request: web.Request) -> web.Response:
+        c = await self._ctx(request, _ADMIN)
+        if isinstance(c, web.Response):
+            return c
+        _hass, gs, user, member, _ = c
+        try:
+            body = await request.json()
+        except ValueError:
+            return _err(400, "invalid_body", "Body must be JSON")
+        value = body.get("credential") if isinstance(body, dict) else None
+        if not push.credential_ok(value):
+            return _err(400, "validation_failed", "credential must be the full '<node id>.<secret>' value")
+        await gs.set_credential(value)
+        gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="gateway/relay_credential/set",
+               result="ok")
+        return web.json_response({"relay_credential": True}, headers=_H)
+
+    async def delete(self, request: web.Request) -> web.Response:
+        c = await self._ctx(request, _ADMIN)
+        if isinstance(c, web.Response):
+            return c
+        _hass, gs, user, member, _ = c
+        await gs.set_credential(None)
+        gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin",
+               command="gateway/relay_credential/remove", result="ok")
+        return web.json_response({"relay_credential": False}, headers=_H)
+
+
+class AuditView(_GwBase):
+    url = f"{GW}/audit"
+    name = "api:sentinel_link:gateway:audit"
+
+    async def get(self, request: web.Request) -> web.Response:
+        c = await self._ctx(request, _ADMIN)
+        if isinstance(c, web.Response):
+            return c
+        hass, gs, *_ = c
+        try:
+            limit = max(1, min(1000, int(request.query.get("limit", "200"))))
+        except ValueError:
+            limit = 200
+        gs.flush_audit()
+        rows = await hass.async_add_executor_job(gs.audit.read, limit, request.query.get("kind") or None,
+                                                 request.query.get("actor_id") or None)
+        return web.json_response({"rows": rows}, headers=_H)
+
+
+class DevicesView(_GwBase):
+    url = f"{GW}/devices"
+    name = "api:sentinel_link:gateway:devices"
+
+    async def get(self, request: web.Request) -> web.Response:
+        c = await self._ctx(request)
+        if isinstance(c, web.Response):
+            return c
+        _hass, gs, user, member, _ = c
+        rows = [{"webhook_id": wid, "user_id": d["user_id"], "name": d.get("name"), "created": d.get("created"),
+                 "relay": bool(d.get("relay_url")), "sealed": bool(d.get("key"))}
+                for wid, d in gs.devices.items() if member.role == P.OWNER or d["user_id"] == user.id]
+        return web.json_response({"devices": rows}, headers=_H)
+
+
+class DeviceView(_GwBase):
+    url = f"{GW}/devices/{{webhook_id}}"
+    name = "api:sentinel_link:gateway:device"
+
+    async def delete(self, request: web.Request, webhook_id: str) -> web.Response:
+        """Unbind a device from the gateway (its webhook and push hook stop working at once)."""
+        c = await self._ctx(request)
+        if isinstance(c, web.Response):
+            return c
+        _hass, gs, user, member, _ = c
+        d = gs.devices.get(webhook_id)
+        if d is None or (member.role != P.OWNER and d["user_id"] != user.id):
+            return _err(404, "not_found", "Not found")
+        gs.devices.pop(webhook_id, None)
+        gs.hooks.pop(d.get("hook"), None)
+        gs.save()
+        gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="gateway/device/remove",
+               result="ok", detail={"webhook": webhook_id[:8]})
+        return web.json_response({}, headers=_H)
+
+
+GATEWAY_VIEWS = (GatewayWebSocketView, RegistrationsView, WebhookProxyView, PushHookView, StatusView, MembersView,
+                 MemberView, SettingsView, RelayCredentialView, AuditView, DevicesView, DeviceView)

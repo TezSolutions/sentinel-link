@@ -1,0 +1,1207 @@
+{
+ "version": "1.0",
+ "ha_versions": [
+  "2026.11.3",
+  "2026.12.1"
+ ],
+ "source": "TEZ-640 S3 capture (17 scenarios, 83 commands) + v0; G1 decisions 3 and 4 (1 Dec 2026)",
+ "counts": {
+  "commands": 82,
+  "plumbing": 3,
+  "app": 2,
+  "refused": 3
+ },
+ "refused": {
+  "cloud/status": "Cloud (excluded)",
+  "cloud/subscribe_events": "Cloud (excluded)",
+  "http/config": "Unmapped"
+ },
+ "refused_prefixes": [
+  "cloud/",
+  "http/config",
+  "supervisor/",
+  "hassio/",
+  "auth/delete_all_refresh_tokens"
+ ],
+ "event_types": {
+  "owner": [
+   "area_registry_updated",
+   "category_registry_updated",
+   "component_loaded",
+   "core_config_updated",
+   "device_registry_updated",
+   "entity_registry_updated",
+   "floor_registry_updated",
+   "label_registry_updated",
+   "logging_changed",
+   "lovelace_updated",
+   "panels_updated",
+   "repairs_issue_registry_updated",
+   "service_registered",
+   "service_removed",
+   "themes_updated"
+  ],
+  "support": [
+   "area_registry_updated",
+   "category_registry_updated",
+   "component_loaded",
+   "core_config_updated",
+   "device_registry_updated",
+   "entity_registry_updated",
+   "floor_registry_updated",
+   "label_registry_updated",
+   "logging_changed",
+   "lovelace_updated",
+   "panels_updated",
+   "repairs_issue_registry_updated",
+   "service_registered",
+   "service_removed",
+   "themes_updated"
+  ],
+  "adult": [
+   "area_registry_updated",
+   "category_registry_updated",
+   "component_loaded",
+   "core_config_updated",
+   "device_registry_updated",
+   "entity_registry_updated",
+   "floor_registry_updated",
+   "label_registry_updated",
+   "logging_changed",
+   "lovelace_updated",
+   "panels_updated",
+   "repairs_issue_registry_updated",
+   "service_registered",
+   "service_removed",
+   "themes_updated"
+  ],
+  "agent": [
+   "area_registry_updated",
+   "category_registry_updated",
+   "component_loaded",
+   "core_config_updated",
+   "device_registry_updated",
+   "entity_registry_updated",
+   "floor_registry_updated",
+   "label_registry_updated",
+   "logging_changed",
+   "lovelace_updated",
+   "panels_updated",
+   "repairs_issue_registry_updated",
+   "service_registered",
+   "service_removed",
+   "themes_updated"
+  ],
+  "child": [
+   "area_registry_updated",
+   "category_registry_updated",
+   "component_loaded",
+   "core_config_updated",
+   "device_registry_updated",
+   "entity_registry_updated",
+   "floor_registry_updated",
+   "label_registry_updated",
+   "lovelace_updated",
+   "panels_updated",
+   "service_registered",
+   "service_removed",
+   "themes_updated"
+  ],
+  "guest": [
+   "area_registry_updated",
+   "category_registry_updated",
+   "component_loaded",
+   "core_config_updated",
+   "device_registry_updated",
+   "entity_registry_updated",
+   "floor_registry_updated",
+   "label_registry_updated",
+   "lovelace_updated",
+   "panels_updated",
+   "service_registered",
+   "service_removed",
+   "themes_updated"
+  ]
+ },
+ "scoped_event_types": [
+  "entity_registry_updated",
+  "device_registry_updated"
+ ],
+ "commands": {
+  "assist_pipeline/pipeline/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P5",
+   "row": "Voice assistants",
+   "source": "s3-capture"
+  },
+  "auth/current_user": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "auth/refresh_tokens": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "backup/agents/info": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Backups",
+   "source": "s3-capture"
+  },
+  "backup/config/info": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Backups",
+   "source": "s3-capture"
+  },
+  "backup/info": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Backups",
+   "source": "s3-capture"
+  },
+  "backup/subscribe_events": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Backups",
+   "source": "s3-capture"
+  },
+  "blueprint/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P3",
+   "row": "Blueprints",
+   "source": "s3-capture"
+  },
+  "brands/access_token": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture",
+   "gate": "icons_proxy"
+  },
+  "calendar/event/subscribe": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Calendar, todo, map",
+   "source": "s3-capture"
+  },
+  "call_service": {
+   "class": "control",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Devices and entities",
+   "source": "s3-v0"
+  },
+  "condition_platforms/subscribe": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture"
+  },
+  "config/area_registry/list": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Areas, floors, labels, categories",
+   "source": "s3-capture"
+  },
+  "config/auth/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Users, persons, zones",
+   "source": "s3-capture"
+  },
+  "config/category_registry/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Areas, floors, labels, categories",
+   "source": "s3-capture"
+  },
+  "config/device_registry/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Devices and entities",
+   "source": "s3-capture"
+  },
+  "config/entity_registry/get_entries": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Devices and entities",
+   "source": "s3-capture"
+  },
+  "config/entity_registry/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Devices and entities",
+   "source": "s3-capture"
+  },
+  "config/entity_registry/list_for_display": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Devices and entities",
+   "source": "s3-capture"
+  },
+  "config/floor_registry/list": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Areas, floors, labels, categories",
+   "source": "s3-capture"
+  },
+  "config/label_registry/list": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Areas, floors, labels, categories",
+   "source": "s3-capture"
+  },
+  "config_entries/flow/progress": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Integrations and discovery",
+   "source": "s3-v0"
+  },
+  "config_entries/flow/subscribe": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Integrations and discovery",
+   "source": "s3-capture"
+  },
+  "config_entries/get": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Integrations and discovery",
+   "source": "s3-capture"
+  },
+  "config_entries/subscribe": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Integrations and discovery",
+   "source": "s3-capture"
+  },
+  "diagnostics/get": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture"
+  },
+  "diagnostics/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture"
+  },
+  "energy/get_prefs": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "energy/info": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "energy/validate": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "entity/source": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "frontend/get_icons": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "frontend/get_system_data": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "frontend/get_themes": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "frontend/get_translations": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "frontend/subscribe_system_data": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "frontend/subscribe_user_data": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "get_config": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "get_panels": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "get_services": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "get_states": {
+   "class": "read_states",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-v0"
+  },
+  "hardware/info": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "System",
+   "source": "s3-capture"
+  },
+  "hardware/subscribe_system_status": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "System",
+   "source": "s3-capture"
+  },
+  "history/stream": {
+   "class": "read_entities",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "homeassistant/expose_entity/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P5",
+   "row": "Voice assistants",
+   "source": "s3-capture"
+  },
+  "homeassistant/expose_new_entities/get": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture"
+  },
+  "labs/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "System",
+   "source": "s3-capture"
+  },
+  "labs/subscribe": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "System",
+   "source": "s3-capture"
+  },
+  "logbook/event_stream": {
+   "class": "read_entities",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "logger/log_info": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "System",
+   "source": "s3-capture"
+  },
+  "lovelace/config": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Home and dashboards",
+   "source": "s3-capture"
+  },
+  "lovelace/info": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Home and dashboards",
+   "source": "s3-capture"
+  },
+  "lovelace/resources": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Home and dashboards",
+   "source": "s3-capture"
+  },
+  "manifest/get": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "manifest/list": {
+   "class": "read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "map_tiles/access_token": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture",
+   "gate": "maps_enabled"
+  },
+  "media_source/browse_media": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Media",
+   "source": "s3-capture"
+  },
+  "mobile_app/push_notification_channel": {
+   "class": "app_push",
+   "roles": [
+    "owner",
+    "adult",
+    "child",
+    "guest"
+   ],
+   "phase": "P4",
+   "row": "Notifications (app)",
+   "source": "s4"
+  },
+  "mobile_app/push_notification_confirm": {
+   "class": "app_push",
+   "roles": [
+    "owner",
+    "adult",
+    "child",
+    "guest"
+   ],
+   "phase": "P4",
+   "row": "Notifications (app)",
+   "source": "s4"
+  },
+  "network": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture"
+  },
+  "network/url": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "System",
+   "source": "s3-capture"
+  },
+  "persistent_notification/subscribe": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture"
+  },
+  "person/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Users, persons, zones",
+   "source": "s3-capture"
+  },
+  "ping": {
+   "class": "plumb",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-v0"
+  },
+  "recorder/get_statistics_metadata": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "recorder/info": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "recorder/list_statistic_ids": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "recorder/statistics_during_period": {
+   "class": "read_entities",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "recorder/update_statistics_issues": {
+   "class": "admin_write",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "recorder/validate_statistics": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "History, logbook, energy",
+   "source": "s3-capture"
+  },
+  "render_template": {
+   "class": "dev",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "repairs/list_issues": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Integrations and discovery",
+   "source": "s3-capture"
+  },
+  "search/related": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Devices and entities",
+   "source": "s3-capture"
+  },
+  "subscribe_entities": {
+   "class": "read_states",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "subscribe_events": {
+   "class": "read_events",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "supported_features": {
+   "class": "plumb",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "system_health/info": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "System",
+   "source": "s3-capture"
+  },
+  "system_log/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "System",
+   "source": "s3-capture"
+  },
+  "todo/item/subscribe": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Calendar, todo, map",
+   "source": "s3-capture"
+  },
+  "trace/contexts": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P3",
+   "row": "Automations",
+   "source": "s3-capture"
+  },
+  "trace/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P3",
+   "row": "Automations",
+   "source": "s3-capture"
+  },
+  "trigger_platforms/subscribe": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture"
+  },
+  "unsubscribe_events": {
+   "class": "plumb",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "child",
+    "guest",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Core state / profile",
+   "source": "s3-capture"
+  },
+  "usage_prediction/common_control": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture"
+  },
+  "usb/scan": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "unreviewed",
+   "row": "Unmapped (G1 decision 4)",
+   "source": "s3-capture"
+  },
+  "validate_config": {
+   "class": "dev",
+   "roles": [
+    "owner",
+    "support"
+   ],
+   "phase": "P2",
+   "row": "Automations",
+   "source": "s3-v0"
+  },
+  "zone/list": {
+   "class": "admin_read",
+   "roles": [
+    "owner",
+    "support",
+    "adult",
+    "agent"
+   ],
+   "phase": "P2",
+   "row": "Users, persons, zones",
+   "source": "s3-capture"
+  }
+ }
+}
