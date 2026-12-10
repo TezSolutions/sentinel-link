@@ -45,7 +45,7 @@ events = ["area_registry_updated", "category_registry_updated", "component_loade
 household = [e for e in events if e not in ("logging_changed", "repairs_issue_registry_updated")]
 out = {
     "version": "1.0",
-    "ha_versions": ["2026.11.3"],
+    "ha_versions": ["2026.11.3", "2026.12.1"],  # 2026.12.1: tools/diff_ha_ws_commands.py (TEZ-587)
     "source": "TEZ-640 S3 capture (17 scenarios, 83 commands) + v0; G1 decisions 3 and 4 (1 Dec 2026)",
     "counts": {"commands": n, "plumbing": len(plumb), "app": 2, "refused": len(refused)},
     "refused": refused,

@@ -1,7 +1,8 @@
 {
  "version": "1.0",
  "ha_versions": [
-  "2026.11.3"
+  "2026.11.3",
+  "2026.12.1"
  ],
  "source": "TEZ-640 S3 capture (17 scenarios, 83 commands) + v0; G1 decisions 3 and 4 (1 Dec 2026)",
  "counts": {

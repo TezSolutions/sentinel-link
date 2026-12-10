@@ -63,6 +63,8 @@ def test_allowlist_is_versioned_per_ha_release():
     assert al.decide(M("owner"), "call_service")[1] == P.NOT_ALLOWED
     al.for_ha("2026.11.3")
     assert al.active and al.decide(M("owner"), "get_states") == ("read_states", None)
+    al.for_ha("2026.12.1")                                               # validated in TEZ-587 (schema diff + contract run)
+    assert al.active and al.decide(M("owner"), "get_states") == ("read_states", None)
 
 
 # ------------------------------------------------------------------ G1 decision 3: icons and maps
