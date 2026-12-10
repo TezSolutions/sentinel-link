@@ -7,6 +7,9 @@ Run it after ANY change to the stack, the Sentinel OS, hub core, the portal, ngi
     tests/run_all.sh <node-host> admin --quick                  # unit tests only
     REGRESSION_PY=/path/to/venv/bin/python ...                  # needs pytest aiohttp pyotp pyyaml
 
+The hub core listens on 127.0.0.1:8123 only (TEZ-640 P1-1). `run_all.sh` reaches it through an SSH tunnel (key login as
+`tez-admin@<node-host>`, override with `HUB_SSH`) and exports `HUB_URL`; set `HUB_URL` yourself to skip the tunnel.
+
 What it covers: Link API (RBAC, OAuth, SSE/WS), portal login + two-step, devices, areas, users/2FA, integrations + network,
 scenes/rules, System (settings, backups, logs). Rules: throwaway users and virtual template switches only; never real devices;
 a real restore or restart is never run; always clean up in `finally`.

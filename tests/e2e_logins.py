@@ -41,11 +41,12 @@ async def pws(s, **m):
 
 
 async def native(s, u, p):
-    """The hub's own sign-in on port 8123 (used by existing integrations)."""
-    cid = f"http://{HOST}:8123/"
-    r = await s.post(f"http://{HOST}:8123/auth/login_flow", json={"client_id": cid, "handler": ["homeassistant", None], "redirect_uri": cid + "?auth_callback=1"})
+    """The hub's own sign-in (used by existing integrations). The core is loopback-only since P1-1: HUB_URL (SSH tunnel)."""
+    hub = os.environ.get("HUB_URL") or f"http://{HOST}:8123"
+    cid = hub + "/"
+    r = await s.post(f"{hub}/auth/login_flow", json={"client_id": cid, "handler": ["homeassistant", None], "redirect_uri": cid + "?auth_callback=1"})
     fid = (await r.json())["flow_id"]
-    r = await s.post(f"http://{HOST}:8123/auth/login_flow/{fid}", json={"username": u, "password": p, "client_id": cid})
+    r = await s.post(f"{hub}/auth/login_flow/{fid}", json={"username": u, "password": p, "client_id": cid})
     return (await r.json()).get("type")
 
 

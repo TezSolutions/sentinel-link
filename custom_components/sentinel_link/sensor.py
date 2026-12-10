@@ -23,6 +23,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -98,14 +99,23 @@ async def async_setup_entry(
             entities.append(
                 SentinelTempSensor(coordinator, node_id, label, entry.entry_id)
             )
-        # Geolocation sensor (ip2location.io — fetched once on boot)
-        entities.append(
-            SentinelGeoipSensor(coordinator, node_id, entry.entry_id)
-        )
-        # Public IP sensor (from same ip2location lookup)
-        entities.append(
-            SentinelPublicIpSensor(coordinator, node_id, entry.entry_id)
-        )
+        # Geolocation and public IP sensors (ip2location.io, fetched once on boot): only with the owner's
+        # consent (CONF_GEOIP_LOOKUP, off by default; TEZ-640 G1 decision 5). The options flow reloads the entry.
+        if coordinator.geoip_enabled:
+            entities.append(
+                SentinelGeoipSensor(coordinator, node_id, entry.entry_id)
+            )
+            entities.append(
+                SentinelPublicIpSensor(coordinator, node_id, entry.entry_id)
+            )
+        else:
+            # Consent withdrawn (or never given): drop entities left from an earlier consent, so no stale
+            # location or public IP stays in the entity registry.
+            ent_reg = er.async_get(hass)
+            for key in ("geoip", "public_ip"):
+                ent_id = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{DOMAIN}_{entry.entry_id}_{key}")
+                if ent_id:
+                    ent_reg.async_remove(ent_id)
         # Next scheduled reboot sensor
         entities.append(
             SentinelNextRebootSensor(coordinator, cfg, node_id, entry.entry_id)

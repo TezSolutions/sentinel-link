@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Sentinel regression suite: unit tests, then every end-to-end suite against ONE node, paced to stay under the login rate limit.
 #   tests/run_all.sh <node-host> [admin-user] [--quick] [--net]
-# Needs: python3 venv with pytest aiohttp pyotp pyyaml (REGRESSION_PY, default python3), HA_UI_PASS in the environment (admin password).
+# Needs: python3 venv with pytest aiohttp pyotp pyyaml (REGRESSION_PY, default python3), HA_UI_PASS in the environment (admin password),
+# and SSH key login to the node (the hub core is loopback-only: run_all.sh tunnels to it and sets HUB_URL).
 # Safe by design: throwaway users and virtual switches only, never real devices; a real restore/restart is never run.
 # --quick: unit tests only.  --net: also run a real network apply/revert (keeps the IP; use only with physical access).
 #
@@ -41,6 +42,20 @@ if [ $QUICK = 1 ]; then
   exit $FAIL
 fi
 [ -z "${HA_UI_PASS:-}" ] && echo "HA_UI_PASS not set: e2e suites need the admin password" >&2 && notify "Regression aborted on $NODE: HA_UI_PASS not set" && exit 2
+
+# The hub core listens on 127.0.0.1:8123 only (TEZ-640 P1-1), so management calls go through an SSH tunnel to the node's loopback
+# (key login, like e2e_cloud.py). Set HUB_URL yourself to skip it (an older node that still answers on :8123: HUB_URL=http://<node>:8123).
+# HUB_SSH overrides the SSH target (default tez-admin@<node-host>).
+TUN=""
+if [ -z "${HUB_URL:-}" ]; then
+  HPORT=${HUB_TUNNEL_PORT:-$(( 20000 + RANDOM % 20000 ))}
+  ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 -N -L "127.0.0.1:$HPORT:127.0.0.1:8123" "${HUB_SSH:-tez-admin@$HOST}" &
+  TUN=$!; trap '[ -n "$TUN" ] && kill "$TUN" 2>/dev/null' EXIT
+  for _ in $(seq 1 30); do $PY -c "import socket,sys; socket.create_connection(('127.0.0.1', $HPORT), 1)" 2>/dev/null && break; sleep 0.5; done
+  kill -0 "$TUN" 2>/dev/null || { echo "SSH tunnel to the hub core failed (${HUB_SSH:-tez-admin@$HOST})" >&2; notify "Regression aborted on $NODE: no SSH tunnel to the hub core"; exit 2; }
+  export HUB_URL="http://127.0.0.1:$HPORT"
+  echo "hub core via SSH tunnel to ${HUB_SSH:-tez-admin@$HOST} loopback ($HUB_URL)"
+fi
 
 for t in "${SUITES[@]}"; do
   set -- $t; f=$1; shift; extra="$*"

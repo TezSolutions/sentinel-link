@@ -634,13 +634,14 @@
       const row = (k, v) => `<tr><td class="muted">${k}</td><td>${v}</td></tr>`;
       const ts = n.tailscale || {};
       const tsok = ts.state === "Running";
+      // Links go to the node portal on 443: the hub core listens on loopback only (TEZ-640 P1-1), so :8123 is not reachable.
       const url = (h) => `<a href="${this._esc(h)}" target="_blank" rel="noopener">${this._esc(h)}</a>`;
-      const loc = (n.local || []).map((l) => row(`Local (${this._esc(l.iface)})`, `${copy(l.ip)} &nbsp; ${url("http://" + l.ip + ":8123")}`)).join("");
+      const loc = (n.local || []).map((l) => row(`Local (${this._esc(l.iface)})`, `${copy(l.ip)} &nbsp; ${url("https://" + l.ip + "/")}`)).join("");
       return `<div class="card"><h2>Network</h2><table><tbody>
         ${loc || row("Local IP", "-")}
         ${row("Public IP", n.public ? copy(n.public) : '<span class="muted">unavailable (offline?)</span>')}
         ${row("Tailscale", ts.state === "unavailable" ? '<span class="muted">unavailable (socket not mounted)</span>' : `<b class="${tsok ? "ok" : "bad"}">${this._esc(ts.state || "?")}</b>${ts.tailnet ? " &nbsp;<span class=\"muted\">" + this._esc(ts.tailnet) + "</span>" : ""}`)}
-        ${ts.ipv4 ? row("Tailscale IP", `${copy(ts.ipv4)} &nbsp; ${url("http://" + ts.ipv4 + ":8123")}`) : ""}
+        ${ts.ipv4 ? row("Tailscale IP", `${copy(ts.ipv4)} &nbsp; ${url("https://" + ts.ipv4 + "/")}`) : ""}
         ${ts.dns ? row("Tailscale name", copy(ts.dns)) : ""}
         ${ts.ipv6 ? row("Tailscale IPv6", copy(ts.ipv6)) : ""}
         ${ts.peers != null && ts.state === "Running" ? row("Tailnet peers", ts.peers) : ""}
