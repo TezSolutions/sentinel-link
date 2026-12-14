@@ -41,7 +41,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from . import logins as logins_cmds
-from . import agent, user_api, activity, agenda, areas, automations, debug, energy, entities, integrations, media, notices, places, scenes, setup, system, training, user_util, users, vdevices, templates
+from . import agent, user_api, activity, agenda, areas, automations, debug, energy, entities, integrations, media, notices, places, scenes, setup, system, training, user_util, users, vdevices, templates, vision
 from . import discovery_util, flow_text_util, home, home_util
 
 DOMAIN = "hub_mgmt"
@@ -88,15 +88,16 @@ STORED_ROLES = ("installer", "homeowner", "manager", "operator", "viewer")
 #   scenes = scenes and simple rules, system = settings/backup/updates/logs/break-glass, profile = own account + 2FA
 #   logins = sign-in history (homeowner/admin/vendor: everybody's; others: their own)
 #   activity (hub_mgmt/activity) needs `entities`; notifications, notification_dismiss and health need `system`
+#   vision = the Cameras pages; which cameras and which rights come from hub_mgmt/vision_scope (household roles, TEZ-660)
 #   debug = download the support bundle (service-level, no container names); infra = container-level detail + full bundle (superadmin only)
 #   automate = full rule/routine editor, Runs, templates, virtual devices (TEZ-670 P3, D-P3-2/D-P3-3: not for homeowners)
 _ADMIN_CAPS = {"devices", "users", "entities", "areas", "integrations", "scenes", "automate", "system", "setup", "debug",
-               "profile", "logins"}
+               "profile", "vision", "logins"}
 CAPS = {
     "superadmin": _ADMIN_CAPS | {"infra"},
     "admin": set(_ADMIN_CAPS),
-    "installer": {"devices", "entities", "areas", "integrations", "scenes", "automate", "setup", "profile", "logins"},
-    "homeowner": {"users", "entities", "areas", "scenes", "profile", "logins"},
+    "installer": {"devices", "entities", "areas", "integrations", "scenes", "automate", "setup", "profile", "logins", "vision"},
+    "homeowner": {"users", "entities", "areas", "scenes", "profile", "logins", "vision"},
 }
 ADMIN_ROLES = ("admin", "superadmin")
 # Commands newer than the first portal release, so the portal can hide what an older node cannot do (UI hint only)
@@ -270,7 +271,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         websocket_api.async_register_command(hass, cmd)
     for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS, *home.COMMANDS,
                 *activity.COMMANDS, *notices.COMMANDS, *automations.COMMANDS, *vdevices.COMMANDS, *templates.COMMANDS,
-                *energy.COMMANDS, *places.COMMANDS, *agenda.COMMANDS, *media.COMMANDS):
+                *energy.COMMANDS, *places.COMMANDS, *agenda.COMMANDS, *media.COMMANDS, *vision.COMMANDS):
         websocket_api.async_register_command(hass, cmd)
     agent.async_setup_exposure_sync(hass)      # Sentinel Agent: HA exposure = union of the roles, after every start
 

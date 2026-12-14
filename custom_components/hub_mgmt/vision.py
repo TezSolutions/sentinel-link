@@ -1,0 +1,87 @@
+"""Hub Mgmt: camera rights for the portal's Cameras pages (TEZ-643 F2 plan §2.3, TEZ-660 step 1).
+
+`hub_mgmt/vision_scope` answers, for the signed-in caller, which vision cameras they may see and whether they may watch
+live, review recordings and open the daily report. The rule is the gateway's own `entity_in_scope()` (household roles,
+G1), so the portal and the Home Sentinel app can never disagree. The portal keeps the backend camera name server-side.
+"""
+from __future__ import annotations
+
+import importlib
+import logging
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.components import websocket_api
+from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
+
+from . import vision_util as vu
+from .entities import _audit, _cap
+
+_LOGGER = logging.getLogger(__name__)
+GW_DATA = "sentinel_link_gateway"
+
+
+def _rows(hass) -> list[dict[str, Any]]:
+    from .ent_util import brand
+    ereg, dreg, areg = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
+    out = []
+    for eid in sorted(hass.states.async_entity_ids("camera")):
+        e = ereg.async_get(eid)
+        if e is None or e.disabled_by:
+            continue
+        backend = vu.backend_name(e.platform, e.unique_id)
+        if backend is None:
+            continue
+        s = hass.states.get(eid)
+        area_id = e.area_id
+        if not area_id and e.device_id and (d := dreg.async_get(e.device_id)):
+            area_id = d.area_id
+        a = areg.async_get_area(area_id) if area_id else None
+        out.append({"entity_id": eid, "backend": backend,
+                    "name": brand((s.attributes.get("friendly_name") if s else None) or eid),
+                    "area_id": area_id, "area": a.name if a else None,
+                    "online": bool(s) and s.state not in ("unavailable", "unknown")})
+    return out
+
+
+def _member(hass, user) -> tuple[Any, Any]:
+    """(member, policy module). member: a policy.Member, None (no assignment) or vu.CORRUPT. policy None = no gateway."""
+    gs = hass.data.get(GW_DATA)
+    if gs is None:
+        return None, None
+    policy = importlib.import_module(type(gs).__module__ + ".policy")
+    if user.id in getattr(gs, "invalid_members", ()):
+        return vu.CORRUPT, policy
+    d = gs.members.get(user.id)
+    if d is None:
+        return None, policy
+    try:
+        return policy.Member.from_dict(d), policy
+    except ValueError:
+        return vu.CORRUPT, policy
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/vision_scope"})
+@websocket_api.async_response
+@_cap("vision", "Not allowed to view cameras")
+async def ws_vision_scope(hass, connection, msg):
+    from . import _role
+    role = _role(hass, connection.user)
+    rows = _rows(hass)
+    member, policy = _member(hass, connection.user) if role == "homeowner" else (None, None)
+    if role == "homeowner" and policy is None:
+        # no gateway, so no household rule to apply: deny rather than guess
+        res: dict[str, Any] | None = {"role": None, "health": False, "audit": False, "cameras": [], "reason": "no_policy"}
+    else:
+        res = vu.scope(role, member, rows, policy.entity_in_scope if policy else (lambda *_: False),
+                       adult=policy.Member(policy.ADULT) if policy else None)
+    if res is None:
+        connection.send_error(msg["id"], "unauthorized", "Not allowed to view cameras")
+        return
+    if res["audit"]:
+        _audit(hass, connection.user, "vision_scope", "cameras", "ok", {"cameras": len(res["cameras"])})
+    connection.send_result(msg["id"], res)
+
+
+COMMANDS = (ws_vision_scope,)
