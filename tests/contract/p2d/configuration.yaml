@@ -1,0 +1,82 @@
+# TEZ-640 P2-D contract HA (hub_mgmt 0.14.0). Loopback only, no default_config (no discovery on the LAN, no cloud).
+# Fixed test location in the open ocean, far from any customer (plan §7 `customer`).
+homeassistant:
+  name: P2D contract
+  latitude: 0.0
+  longitude: -30.0
+  elevation: 0
+  unit_system: metric
+  time_zone: Asia/Kolkata
+  currency: INR
+  country: IN
+  media_dirs:
+    local: /media
+
+http:
+  server_host: 127.0.0.1
+  server_port: 18640
+
+frontend:
+recorder:
+  purge_keep_days: 400
+history:
+energy:
+person:
+zone:
+  - name: Office
+    latitude: 0.01
+    longitude: -30.01
+    radius: 150
+media_source:
+device_tracker:
+
+template:
+  - sensor:
+      - name: P2D grid in
+        unique_id: p2d_grid_in
+        state: "1000"
+        device_class: energy
+        state_class: total_increasing
+        unit_of_measurement: kWh
+      - name: P2D grid out
+        unique_id: p2d_grid_out
+        state: "10"
+        device_class: energy
+        state_class: total_increasing
+        unit_of_measurement: kWh
+      - name: P2D solar
+        unique_id: p2d_solar
+        state: "500000"
+        device_class: energy
+        state_class: total_increasing
+        unit_of_measurement: Wh
+      - name: P2D fridge
+        unique_id: p2d_fridge
+        state: "50"
+        device_class: energy
+        state_class: total_increasing
+        unit_of_measurement: kWh
+      - name: P2D heater
+        unique_id: p2d_heater
+        state: "80"
+        device_class: energy
+        state_class: total_increasing
+        unit_of_measurement: kWh
+      - name: P2D temperature
+        unique_id: p2d_temperature
+        state: "21"
+        device_class: temperature
+        state_class: measurement
+        unit_of_measurement: "°C"
+
+p2d_clips:
+p2d_radio:
+media_player:
+  - platform: p2d_clips
+
+hub_mgmt:
+
+logger:
+  default: warning
+  logs:
+    custom_components.hub_mgmt: debug
