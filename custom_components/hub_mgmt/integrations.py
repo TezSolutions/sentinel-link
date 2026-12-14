@@ -15,13 +15,15 @@ import voluptuous as vol
 
 from homeassistant import data_entry_flow
 from homeassistant.components import websocket_api
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
+from homeassistant.util import dt as dt_util
 
 from . import integ_util as iu
 from .entities import _audit, _cap
 
 _LOGGER = logging.getLogger(__name__)
 _integ = _cap("integrations", "Not allowed to manage integrations")
+_usb = _cap("devices", "Not allowed to scan for adapters")
 MAX_OWN_FLOWS = 20
 
 
@@ -242,5 +244,128 @@ async def ws_integ_set_disabled(hass, connection, msg):
     connection.send_result(msg["id"], {"ok": True})
 
 
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/integ_diagnostics", vol.Required("entry_id"): str})
+@websocket_api.async_response
+@_integ
+async def ws_integ_diagnostics(hass, connection, msg):
+    """Support bundle for one integration (the portal saves it as a JSON file). Registry facts and live states only:
+    never the entry's saved data or options, never serial numbers or connection addresses."""
+    from homeassistant.loader import async_get_integration
+    from .entities import _device_row, _entity_row, _role
+    e = _entry_or_err(hass, connection, msg)
+    if e is None:
+        return
+    if e.source in ("ignore", "system") or e.domain in iu.HIDDEN_DOMAINS:
+        connection.send_error(msg["id"], "not_found", "Unknown integration")
+        return
+    dreg, ereg, areg = dr.async_get(hass), er.async_get(hass), ar.async_get(hass)
+    devs = dr.async_entries_for_config_entry(dreg, e.entry_id)
+    ents = er.async_entries_for_config_entry(ereg, e.entry_id)
+    row = iu.entry_view(e.domain, e.title, e.state.value, getattr(e, "reason", None), e.entry_id in _reauth_entries(hass), len(devs),
+                        len(ents), bool(getattr(e, "supports_reconfigure", False)), e.entry_id, e.source, e.disabled_by is not None)
+    version = None
+    try:
+        integ = await async_get_integration(hass, e.domain)
+        version = None if integ.is_built_in else (str(integ.version) if integ.version else None)
+    except Exception:  # noqa: BLE001
+        pass
+    role = _role(hass, connection.user)
+    dev_rows = sorted((_device_row(hass, d, ereg, areg) for d in devs), key=lambda r: (r["name"] or "").casefold())
+    ent_rows = []
+    for ent in sorted(ents, key=lambda x: x.entity_id):
+        r = _entity_row(hass, ent, role)
+        r.setdefault("entity_id", ent.entity_id)
+        r.setdefault("domain", ent.domain)
+        r.setdefault("device_id", ent.device_id)
+        ent_rows.append(r)
+    _audit(hass, connection.user, "integ_diagnostics", e.domain, "ok")
+    connection.send_result(msg["id"], iu.integ_diag_view(row, version, dev_rows, ent_rows, dt_util.utcnow().isoformat()))
+
+
+# Who holds a USB radio, in portal words (only for the "in use" note on Add devices)
+_USB_USER_NAMES = {"zha": "Zigbee", "zwave_js": "Z-Wave", "matter": "Matter", "otbr": "Thread", "mqtt": "MQTT"}
+USB_SCAN_MIN_INTERVAL = 3.0
+
+
+async def _serial_ports(hass) -> list[dict[str, Any]]:
+    """Serial ports as plain dicts. Uses the hub core's USB scanner when it has one (that also re-runs USB discovery, so a
+    newly plugged radio shows up under "Found on your network"); otherwise lists the ports directly."""
+    try:
+        from homeassistant.components import usb
+    except ImportError:
+        usb = None
+    if usb is not None and "usb" in hass.config.components:
+        try:
+            await usb.async_request_scan(hass)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("usb discovery rescan failed", exc_info=True)
+        scan = getattr(usb, "async_scan_serial_ports", None)
+        if scan is not None:
+            return [{"device": p.device, "resolved": getattr(p, "resolved_device", None), "vid": getattr(p, "vid", None),
+                     "pid": getattr(p, "pid", None), "manufacturer": p.manufacturer, "description": p.description}
+                    for p in await scan(hass)]
+
+    def _direct():
+        from serial.tools import list_ports
+        return [{"device": p.device, "resolved": None, "vid": f"{p.vid:04x}" if p.vid is not None else None,
+                 "pid": f"{p.pid:04x}" if p.pid is not None else None, "manufacturer": p.manufacturer, "description": p.description}
+                for p in list_ports.comports()]
+    return await hass.async_add_executor_job(_direct)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/usb_scan"})
+@websocket_api.async_response
+@_usb
+async def ws_usb_scan(hass, connection, msg):
+    """USB radios and serial adapters plugged into the node, and which ones an integration already uses."""
+    import os
+    cache = hass.data.setdefault("hub_mgmt_usb_scan", {"at": 0.0, "result": None})
+    if cache["result"] is not None and time.monotonic() - cache["at"] < USB_SCAN_MIN_INTERVAL:
+        connection.send_result(msg["id"], cache["result"])
+        return
+    try:
+        ports = await _serial_ports(hass)
+    except ImportError:
+        connection.send_error(msg["id"], "unavailable", "USB scanning is not available on this node")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "scan_failed", iu.clean_reason(err) or "Could not scan")
+        return
+    used: dict[str, str] = {}
+    for e in hass.config_entries.async_entries():
+        if e.source == "ignore":
+            continue
+        for p in iu.dev_paths(dict(e.data)) | iu.dev_paths(dict(e.options)):
+            used.setdefault(p, _USB_USER_NAMES.get(e.domain) or iu.DISPLAY_NAMES.get(e.domain)
+                            or (iu.CATALOG_BY_DOMAIN.get(e.domain) or (e.domain, e.domain.replace("_", " ").title()))[1])
+
+    def _resolve():
+        real = {}
+        for p in list(used):
+            try:
+                real[os.path.realpath(p)] = used[p]
+            except OSError:
+                pass
+        out = []
+        for port in ports:
+            res = port["resolved"]
+            try:
+                res = res or os.path.realpath(port["device"])
+            except OSError:
+                pass
+            by = used.get(port["device"]) or used.get(res or "") or real.get(res or "") or real.get(port["device"])
+            v = iu.usb_port_view(port["device"], res, port["vid"], port["pid"], port["manufacturer"], port["description"], by)
+            if v is not None:
+                out.append(v)
+        return out
+    adapters = await hass.async_add_executor_job(_resolve)
+    order = {"zigbee_zwave": 0, "zigbee": 1, "zwave": 2, "serial": 3}
+    adapters.sort(key=lambda a: (order[a["kind"]], a["path"]))
+    result = {"adapters": adapters, "scanned": dt_util.utcnow().isoformat()}
+    cache.update(at=time.monotonic(), result=result)
+    _audit(hass, connection.user, "usb_scan", "usb", "ok", {"found": len(adapters)})
+    connection.send_result(msg["id"], result)
+
+
 COMMANDS = (ws_integ_overview, ws_integ_flow_start, ws_integ_flow_step, ws_integ_flow_abort, ws_integ_reload, ws_integ_remove,
-            ws_integ_set_disabled)
+            ws_integ_set_disabled, ws_integ_diagnostics, ws_usb_scan)

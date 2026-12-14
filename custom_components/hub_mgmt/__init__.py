@@ -95,6 +95,8 @@ CAPS = {
     "homeowner": {"users", "entities", "areas", "scenes", "profile", "logins"},
 }
 ADMIN_ROLES = ("admin", "superadmin")
+# Commands newer than the first portal release, so the portal can hide what an older node cannot do (UI hint only)
+FEATURES = ("integ_diagnostics", "usb_scan")
 # which target roles a caller may assign / remove / reset ("user" = no role)
 MANAGEABLE = {
     "superadmin": {"user", *STORED_ROLES},
@@ -614,6 +616,7 @@ def ws_whoami(hass, connection, msg):
             "assignable": sorted(_manageable_roles(hass, connection.user) - {"user"}),
             "trainer": training._is_trainer(hass, connection.user),
             "caps": sorted(CAPS.get(_role(hass, connection.user), ())),
+            "features": list(FEATURES),
         },
     )
 

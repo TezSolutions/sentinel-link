@@ -143,3 +143,110 @@ def entry_view(domain: str, title: str, state: str, reason: Any, reauth: bool, d
         "can_remove": can_remove(domain), "can_reload": can_reload(domain) and not disabled,
         "can_reconfigure": can_reconfigure(domain, supports_reconfigure) and not disabled, "protected": domain in PROTECTED,
     }
+
+
+# ---- integration diagnostics (portal "Download diagnostics" on an integration row) ----
+DIAG_MAX_DEVICES = 300
+DIAG_MAX_ENTITIES = 800
+_DIAG_DEVICE_KEYS = ("id", "name", "manufacturer", "model", "sw_version", "hw_version", "area", "entities", "available", "disabled")
+_DIAG_ENTITY_KEYS = ("entity_id", "name", "domain", "state", "disabled", "hidden", "device_id")
+
+
+def integ_diag_view(entry: dict[str, Any], version: str | None, devices: list[dict[str, Any]], entities: list[dict[str, Any]],
+                    generated: str) -> dict[str, Any]:
+    """Support bundle for one integration: the overview row, its devices and entities with live states.
+
+    Built only from registry facts; never the entry's saved data or options (credentials live there). Device rows are
+    reduced to the listed keys, so serial numbers and connection addresses cannot slip in. Long lists are cut, and the
+    bundle says so."""
+    devs = [{k: d.get(k) for k in _DIAG_DEVICE_KEYS} for d in devices[:DIAG_MAX_DEVICES]]
+    ents = [{k: e.get(k) for k in _DIAG_ENTITY_KEYS} for e in entities[:DIAG_MAX_ENTITIES]]
+    states: dict[str, int] = {}
+    for e in entities:
+        if e.get("disabled"):
+            s = "disabled"
+        else:
+            s = e.get("state") if e.get("state") in ("unavailable", "unknown") else "ok"
+        states[s] = states.get(s, 0) + 1
+    return {
+        "kind": "integration", "generated": generated,
+        "integration": {k: entry.get(k) for k in ("id", "domain", "name", "title", "state", "health", "reason", "source", "disabled")},
+        "version": version,
+        "summary": {"devices": len(devices), "entities": len(entities), "entity_states": states,
+                    "devices_unavailable": sum(1 for d in devices if not d.get("available") and not d.get("disabled"))},
+        "devices": devs, "entities": ents,
+        "truncated": len(devices) > DIAG_MAX_DEVICES or len(entities) > DIAG_MAX_ENTITIES,
+    }
+
+
+# ---- USB adapter scan (portal Add devices "Scan for USB adapters") ----
+# Radios we can name by USB id (lowercase vid:pid). Generic USB-serial chips (CP210x, CH340/CH9102 ...) are also used by
+# radios, so for those the product text decides; otherwise they are shown as a plain serial device.
+USB_RADIO_IDS: dict[str, str] = {
+    "1cf1:0030": "zigbee",   # ConBee II
+    "1cf1:0031": "zigbee",   # ConBee III
+    "0451:16a8": "zigbee",   # TI CC2531
+    "0451:bef3": "zigbee",   # TI CC1352/CC2652 LaunchPad
+    "1a86:55d4": "zigbee",   # CH9102 (Sonoff ZBDongle-E)
+    "0658:0200": "zwave",    # Aeotec / Sigma Z-Stick
+    "10c4:8a2a": "zigbee_zwave",  # HUSBZB-1
+}
+_RADIO_WORDS = (("zigbee", "zigbee"), ("thread", "zigbee"), ("conbee", "zigbee"), ("skyconnect", "zigbee"), ("zbt-", "zigbee"),
+                ("zbdongle", "zigbee"), ("slzb", "zigbee"), ("cc2652", "zigbee"), ("cc2531", "zigbee"), ("efr32", "zigbee"),
+                ("z-wave", "zwave"), ("zwave", "zwave"), ("z-stick", "zwave"))
+USB_KIND_LABEL = {"zigbee": "Zigbee or Thread radio", "zwave": "Z-Wave radio", "zigbee_zwave": "Zigbee and Z-Wave radio",
+                  "serial": "USB serial device"}
+_TTY_RE = re.compile(r"^/dev/tty[A-Za-z]+[0-9]+$")
+
+
+def usb_kind(vid: Any, pid: Any, text: str) -> str:
+    key = f"{vid or ''}:{pid or ''}".lower()
+    if key in USB_RADIO_IDS:
+        return USB_RADIO_IDS[key]
+    t = (text or "").lower()
+    for word, kind in _RADIO_WORDS:
+        if word in t:
+            return kind
+    return "serial"
+
+
+def dev_paths(value: Any, depth: int = 0) -> set[str]:
+    """Every /dev/... string inside an integration's saved settings (to tell which adapters are already in use).
+    Only the paths leave this function, never the other values."""
+    out: set[str] = set()
+    if depth > 4:
+        return out
+    if isinstance(value, str):
+        if value.startswith("/dev/") and len(value) < 300:
+            out.add(value.split("?", 1)[0])
+    elif isinstance(value, dict):
+        for v in value.values():
+            out |= dev_paths(v, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for v in value[:50]:
+            out |= dev_paths(v, depth + 1)
+    return out
+
+
+def usb_port_view(device: str, resolved: str | None, vid: Any, pid: Any, manufacturer: Any, description: Any,
+                  used_by: str | None) -> dict[str, Any] | None:
+    """One adapter for the portal. The path is only the plain tty name: /dev/serial/by-id names carry the serial number,
+    so they are never sent. Ports with no tty name (virtual consoles, onboard UARTs without USB ids) are skipped."""
+    path = next((p for p in (resolved, device) if p and _TTY_RE.match(p)), None)
+    if path is None or (not vid and not pid):
+        return None
+    maker = brand_text(manufacturer)
+    desc = brand_text(description)
+    kind = usb_kind(vid, pid, f"{maker or ''} {desc or ''}")
+    return {"path": path, "usb_id": f"{vid or ''}:{pid or ''}".lower(), "name": desc or maker or USB_KIND_LABEL[kind],
+            "manufacturer": maker, "kind": kind, "kind_label": USB_KIND_LABEL[kind], "in_use": used_by is not None,
+            "used_by": used_by}
+
+
+def brand_text(v: Any, limit: int = 80) -> str | None:
+    if v is None:
+        return None
+    t = re.sub(r"\s+", " ", str(v)).strip()
+    if not t or t.lower() in ("n/a", "none", "unknown"):
+        return None
+    return t[:limit]

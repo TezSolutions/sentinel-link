@@ -119,6 +119,15 @@ async def main():
             st, d = await ws(adm, type="hub_mgmt/integ_remove", entry_id=made_entry, dry_run=True); ok("remove dry run reports counts and changes nothing", d.get("ok") and d["result"]["entities"] >= 1, d)
             st, d = await ws(adm, type="hub_mgmt/integ_overview"); ok("...still present after the dry run", any(e["id"] == made_entry for e in d["result"]["entries"]))
             st, d = await ws(adm, type="hub_mgmt/integ_reload", entry_id="nope"); ok("reload unknown -> not_found", not d.get("ok") and err(d) == "not_found", d)
+            # ---- diagnostics + USB scan (TEZ-617)
+            st, d = await ws(adm, type="hub_mgmt/whoami"); ok("whoami lists the new features", {"integ_diagnostics", "usb_scan"} <= set(d["result"].get("features", [])), d)
+            st, d = await ws(adm, type="hub_mgmt/integ_diagnostics", entry_id=made_entry); b = d.get("result", {})
+            ok("integration diagnostics: bundle with entities, no saved settings", d.get("ok") and b.get("kind") == "integration" and b["integration"]["id"] == made_entry
+               and b["summary"]["entities"] >= 1 and "data" not in b and "options" not in b, d)
+            st, d = await ws(adm, type="hub_mgmt/integ_diagnostics", entry_id="nope"); ok("diagnostics unknown -> not_found", not d.get("ok") and err(d) == "not_found", d)
+            st, d = await ws(adm, type="hub_mgmt/usb_scan"); u = d.get("result", {})
+            ok("USB scan answers (list, tty paths only)", (d.get("ok") and isinstance(u.get("adapters"), list) and all(a["path"].startswith("/dev/tty") and "by-id" not in a["path"] for a in u["adapters"]))
+               or err(d) == "unavailable", d)
 
             # ---- abort path
             st, d = await ws(adm, type="hub_mgmt/integ_flow_start", domain="template"); f2 = d["result"]["flow_id"]
@@ -134,8 +143,11 @@ async def main():
                 st, d = await ws(hom, type="hub_mgmt/whoami"); ok("homeowner has NO integrations cap", "integrations" not in d["result"]["caps"], d)
                 for cmd, extra in (("integ_overview", {}), ("integ_flow_start", {"domain": "template"}), ("integ_reload", {"entry_id": made_entry}),
                                     ("integ_remove", {"entry_id": made_entry}), ("integ_set_disabled", {"entry_id": made_entry, "disabled": True}),
-                                    ("integ_flow_step", {"flow_id": "x"}), ("integ_flow_abort", {"flow_id": "x"})):
+                                    ("integ_flow_step", {"flow_id": "x"}), ("integ_flow_abort", {"flow_id": "x"}),
+                                    ("integ_diagnostics", {"entry_id": made_entry}), ("usb_scan", {})):
                     st, d = await ws(hom, type="hub_mgmt/" + cmd, **extra); ok(f"homeowner denied {cmd}", not d.get("ok") and err(d) == "unauthorized", d)
+                st, d = await ws(ins, type="hub_mgmt/integ_diagnostics", entry_id=made_entry); ok("installer may download integration diagnostics", d.get("ok"), d)
+                st, d = await ws(ins, type="hub_mgmt/usb_scan"); ok("installer may scan for USB adapters", d.get("ok") or err(d) == "unavailable", d)
                 st, d = await ws(ins, type="hub_mgmt/integ_set_disabled", entry_id=made_entry, disabled=True); ok("installer may switch an integration off", d.get("ok"), d)
                 await ws(ins, type="hub_mgmt/integ_set_disabled", entry_id=made_entry, disabled=False)
                 # network access by role
