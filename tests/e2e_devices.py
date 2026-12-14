@@ -132,6 +132,7 @@ async def main():
             # history
             st, d = await ws(adm, type="hub_mgmt/entity_history", entity_id=eid, hours=24)
             ok("history returns a series object", d.get("ok") and d["result"].get("kind") in ("number", "state", "none"), d)
+            ok("history keeps its original answer shape (kind, points, hours)", d.get("ok") and list(d["result"]) == ["kind", "points", "hours"], d)
             st, d = await ws(adm, type="hub_mgmt/entity_history", entity_id=eid, hours=9999); ok("history hours bounded", not d.get("ok"), d)
 
             # diagnostics
