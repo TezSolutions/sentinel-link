@@ -41,7 +41,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from . import logins as logins_cmds
-from . import agent, user_api, areas, debug, entities, integrations, scenes, setup, system, training, user_util, users
+from . import agent, user_api, activity, areas, debug, entities, integrations, notices, scenes, setup, system, training, user_util, users
 from . import discovery_util, flow_text_util, home, home_util
 
 DOMAIN = "hub_mgmt"
@@ -87,6 +87,7 @@ STORED_ROLES = ("installer", "homeowner", "manager", "operator", "viewer")
 #   entities = entity settings + control, areas = areas/floors/labels, integrations = add/reconfigure + network,
 #   scenes = scenes and simple rules, system = settings/backup/updates/logs/break-glass, profile = own account + 2FA
 #   logins = sign-in history (homeowner/admin/vendor: everybody's; others: their own)
+#   activity (hub_mgmt/activity) needs `entities`; notifications, notification_dismiss and health need `system`
 #   debug = download the support bundle (service-level, no container names); infra = container-level detail + full bundle (superadmin only)
 _ADMIN_CAPS = {"devices", "users", "entities", "areas", "integrations", "scenes", "system", "setup", "debug", "profile", "logins"}
 CAPS = {
@@ -264,7 +265,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 ws_users_list, ws_user_create, ws_user_remove,
                 ws_user_password, ws_user_set_role):
         websocket_api.async_register_command(hass, cmd)
-    for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS, *home.COMMANDS):
+    for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS, *home.COMMANDS,
+                *activity.COMMANDS, *notices.COMMANDS):
         websocket_api.async_register_command(hass, cmd)
     agent.async_setup_exposure_sync(hass)      # Sentinel Agent: HA exposure = union of the roles, after every start
 

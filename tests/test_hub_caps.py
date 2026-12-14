@@ -69,3 +69,51 @@ def test_every_portal_role_has_the_sign_in_history_capability():
     for role in ("superadmin", "admin", "installer", "homeowner"):
         assert "logins" in CAPS[role], role
     assert "logins" not in CAPS.get("viewer", set())      # roles without portal access never reach the commands at all
+
+
+# ---- P2-B commands (activity, notifications, health): which capability guards each, and who that lets in
+HM = pathlib.Path(__file__).resolve().parents[1] / "custom_components" / "hub_mgmt"
+NEW_CMDS = {"hub_mgmt/activity": "entities", "hub_mgmt/notifications": "system", "hub_mgmt/notification_dismiss": "system",
+            "hub_mgmt/health": "system"}
+
+
+def _guards():
+    """command type -> capability, read from the decorators (`_x = _cap("cap", ...)` then `@_x` on the handler)."""
+    out = {}
+    for f in ("activity.py", "notices.py"):
+        tree = ast.parse((HM / f).read_text())
+        guards = {n.targets[0].id: n.value.args[0].value for n in tree.body
+                  if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and getattr(n.value.func, "id", "") == "_cap"}
+        for n in tree.body:
+            if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            typ = cap = None
+            for d in n.decorator_list:
+                if isinstance(d, ast.Call) and getattr(d.func, "attr", "") == "websocket_command":
+                    for k, v in zip(d.args[0].keys, d.args[0].values):
+                        if isinstance(k, ast.Call) and k.args and getattr(k.args[0], "value", None) == "type":
+                            typ = v.value
+                if isinstance(d, ast.Name) and d.id in guards:
+                    cap = guards[d.id]
+            if typ:
+                out[typ] = cap
+    return out
+
+
+def test_new_commands_are_guarded_by_the_planned_capability():
+    assert _guards() == NEW_CMDS
+
+
+def test_new_commands_are_registered():
+    assert "*activity.COMMANDS" in SRC and "*notices.COMMANDS" in SRC
+
+
+def test_new_commands_role_matrix():
+    allowed = lambda role, cmd: NEW_CMDS[cmd] in CAPS.get(role, set())
+    for cmd in ("hub_mgmt/notifications", "hub_mgmt/notification_dismiss", "hub_mgmt/health"):
+        assert not allowed("homeowner", cmd) and not allowed("installer", cmd), cmd
+        assert allowed("admin", cmd) and allowed("superadmin", cmd), cmd
+    for role in ("superadmin", "admin", "installer", "homeowner"):
+        assert allowed(role, "hub_mgmt/activity"), role
+    for role in ("manager", "operator", "viewer", "user"):      # API-only roles never reach portal commands
+        assert not any(allowed(role, c) for c in NEW_CMDS), role

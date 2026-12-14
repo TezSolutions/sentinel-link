@@ -84,3 +84,26 @@ def test_bridge_uses_link_allowlist():
 def test_brand_frigate_to_ainvr():
     assert eu.brand("Frigate") == "AINVR" and eu.brand("frigate ") == "AINVR"
     assert eu.brand("Sonos") == "Sonos" and eu.brand(None) is None and eu.brand("My Frigate cam") == "My Frigate cam"
+
+
+def test_entity_history_legacy_shape_is_unchanged():
+    """{entity_id, hours} must answer byte-for-byte what 0.11.0 answered: history_points(rows) + "hours"."""
+    import json
+    rows = [(1000.0, "on"), (1060.0, "off"), (1120.0, "unavailable"), (1180.0, "on")]
+    old = eu.history_points(rows); old["hours"] = 24
+    new = eu.history_result({"switch.x": rows}, entity_id="switch.x", hours=24)
+    assert json.dumps(new) == json.dumps(old)
+    nums = [(1000.0 + i, str(i)) for i in range(500)]
+    old = eu.history_points(nums); old["hours"] = 6
+    assert json.dumps(eu.history_result({"sensor.t": nums}, entity_id="sensor.t", hours=6)) == json.dumps(old)
+    assert list(eu.history_result({}, entity_id="sensor.none", hours=1)) == ["kind", "points", "hours"]
+
+
+def test_entity_history_new_shapes():
+    rows = [(1000.0 + i, str(i)) for i in range(500)]
+    one = eu.history_result({"sensor.t": rows}, entity_id="sensor.t", start="S", end="E")
+    assert set(one) == {"kind", "points", "start", "end"} and one["start"] == "S"
+    multi = eu.history_result({"sensor.t": rows, "switch.x": [(1.0, "on")]}, start="S", end="E", hours=None, minimal=True)
+    assert set(multi) == {"series", "start", "end"} and set(multi["series"]) == {"sensor.t", "switch.x"}
+    assert len(multi["series"]["sensor.t"]["points"]) <= eu.MINIMAL_POINTS and multi["series"]["switch.x"]["kind"] == "state"
+    assert eu.history_result({"a.b": []}, hours=24)["hours"] == 24

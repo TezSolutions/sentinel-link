@@ -138,6 +138,28 @@ def display_name(domain: str) -> str:
     return DISPLAY_NAMES.get(domain) or (CATALOG_BY_DOMAIN.get(domain) or (domain, domain.replace("_", " ").title()))[1]
 
 
+_HUB_DOMAIN_RE = re.compile(r"^(homeassistant|hassio|hass|supervisor|onboarding|frontend|config|repairs|system_health)(_|$)")
+COMPONENT_NAMES = {"recorder": "Database", "hub_mgmt": "Sentinel", "sentinel_link": "Sentinel", "tez_sentinel": "Sentinel",
+                   "backup": "Backups", "http": "Hub", "auth": "Hub", "mobile_app": "Mobile app", "zha": "Zigbee",
+                   "zwave_js": "Z-Wave", "cloud": "Cloud", "mqtt": "MQTT"}
+
+
+def component_name(domain: Any) -> str | None:
+    """What an integration is called in the portal: the catalog / display name, never the hub core's own product name."""
+    if not domain or not isinstance(domain, str):
+        return None
+    d = domain.strip().lower()
+    if d in DISPLAY_NAMES:
+        return DISPLAY_NAMES[d]
+    if d in COMPONENT_NAMES:
+        return COMPONENT_NAMES[d]
+    if _HUB_DOMAIN_RE.match(d):
+        return "Hub"
+    if d in CATALOG_BY_DOMAIN:
+        return CATALOG_BY_DOMAIN[d][1]
+    return d.replace("_", " ").title()[:60]
+
+
 def entry_view(domain: str, title: str, state: str, reason: Any, reauth: bool, devices: int, entities: int,
                supports_reconfigure: bool, entry_id: str, source: str, disabled: bool) -> dict[str, Any]:
     h = health(state, reauth)
