@@ -43,6 +43,8 @@ CATALOG: tuple[tuple[str, str, str, str], ...] = (
     ("template", "Virtual device (template)", "Helpers", "Build a virtual sensor or switch from a template."),
     ("group", "Group", "Helpers", "Combine several lights, switches or sensors into one."),
     ("utility_meter", "Utility meter", "Helpers", "Daily / monthly energy or water totals."),
+    ("local_calendar", "Calendar", "Helpers", "A calendar stored on this hub."),
+    ("local_todo", "To-do list", "Helpers", "A to-do or shopping list stored on this hub."),
 )
 CATALOG_BY_DOMAIN = {c[0]: c for c in CATALOG}
 DISPLAY_NAMES = {"frigate": "AINVR"}
