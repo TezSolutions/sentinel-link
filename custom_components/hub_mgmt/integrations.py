@@ -18,7 +18,7 @@ from homeassistant.components import websocket_api
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 
-from . import integ_util as iu
+from . import flow_text_util as ft, integ_util as iu
 from .entities import _audit, _cap
 
 _LOGGER = logging.getLogger(__name__)
@@ -61,7 +61,7 @@ def _reauth_entries(hass) -> set[str]:
 @websocket_api.async_response
 @_integ
 async def ws_integ_overview(hass, connection, msg):
-    from . import _flow_summary, HIDDEN_SOURCES
+    from . import _flow_rows
     dreg, ereg = dr.async_get(hass), er.async_get(hass)
     reauth = _reauth_entries(hass)
     entries, counts = [], {}
@@ -74,7 +74,7 @@ async def ws_integ_overview(hass, connection, msg):
         entries.append(iu.entry_view(e.domain, e.title, e.state.value, getattr(e, "reason", None), e.entry_id in reauth, nd, ne,
                                      bool(getattr(e, "supports_reconfigure", False)), e.entry_id, e.source, e.disabled_by is not None))
     entries.sort(key=lambda x: ({"bad": 0, "warn": 1, "info": 2, "ok": 3}[x["health"]["level"]], x["name"].casefold(), x["title"].casefold()))
-    disc = [_flow_summary(f) for f in hass.config_entries.flow.async_progress() if f["context"].get("source") not in HIDDEN_SOURCES and f["context"].get("source") != "reauth"]
+    disc = await _flow_rows(hass, connection.user)
     connection.send_result(msg["id"], {"entries": entries, "catalog": iu.catalog_view(counts), "discovered": disc,
                                        "attention": sum(1 for x in entries if not x["health"]["ok"] and x["health"]["level"] in ("bad", "warn"))})
 
@@ -83,7 +83,7 @@ async def ws_integ_overview(hass, connection, msg):
 @websocket_api.async_response
 @_integ
 async def ws_integ_flow_start(hass, connection, msg):
-    from . import _prepare
+    from . import _flow_out
     dom = msg["domain"]
     entry = None
     if msg.get("entry_id"):
@@ -111,14 +111,14 @@ async def ws_integ_flow_start(hass, connection, msg):
         connection.send_error(msg["id"], "unavailable", "This integration is not available on this node")
         return
     except Exception as err:  # noqa: BLE001
-        connection.send_error(msg["id"], "flow_error", iu.clean_reason(err) or "Could not start")
+        connection.send_error(msg["id"], "flow_error", ft.sanitize(iu.clean_reason(err)) or "Could not start")
         return
     if res.get("flow_id") and res["type"] in (data_entry_flow.FlowResultType.FORM, data_entry_flow.FlowResultType.MENU,
                                                data_entry_flow.FlowResultType.EXTERNAL_STEP, data_entry_flow.FlowResultType.SHOW_PROGRESS):
         own[res["flow_id"]] = {"user": connection.user.id, "domain": dom, "exp": time.time() + 1800}
     _audit(hass, connection.user, "integ_flow_start", dom, "ok", {"reconfigure": bool(entry)})
-    out = _prepare(res)
-    out["domain"] = dom
+    out = await _flow_out(hass, connection.user, res, dom)
+    out["domain"] = dom          # a catalog domain the caller picked
     if res["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY:
         _audit(hass, connection.user, "integ_added", dom, "ok")
     connection.send_result(msg["id"], out)
@@ -130,7 +130,7 @@ async def ws_integ_flow_start(hass, connection, msg):
 @websocket_api.async_response
 @_integ
 async def ws_integ_flow_step(hass, connection, msg):
-    from . import _prepare
+    from . import _flow_out, _is_super
     fid = msg["flow_id"]
     if not _allowed_flow(hass, connection, fid):
         connection.send_error(msg["id"], "forbidden", "Not your setup")
@@ -147,15 +147,17 @@ async def ws_integ_flow_step(hass, connection, msg):
         connection.send_error(msg["id"], "not_found", "That setup has expired. Start again")
         return
     except Exception as err:  # noqa: BLE001
-        connection.send_error(msg["id"], "flow_error", iu.clean_reason(err) or "Something went wrong")
+        connection.send_error(msg["id"], "flow_error", ft.sanitize(iu.clean_reason(err)) or "Something went wrong")
         return
-    dom = (_own(hass).get(fid) or {}).get("domain") or str(res.get("handler") or "")
+    own_dom = (_own(hass).get(fid) or {}).get("domain")
+    dom = own_dom or str(res.get("handler") or "")
     if res["type"] in (data_entry_flow.FlowResultType.CREATE_ENTRY, data_entry_flow.FlowResultType.ABORT):
         _own(hass).pop(fid, None)
         if res["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY:
             _audit(hass, connection.user, "integ_added", dom, "ok")
-    out = _prepare(res)
-    out["domain"] = dom
+    out = await _flow_out(hass, connection.user, res, dom)
+    if own_dom or _is_super(hass, connection.user):     # a discovered flow's raw handler is not shown
+        out["domain"] = dom
     connection.send_result(msg["id"], out)
 
 

@@ -1,0 +1,48 @@
+{
+ "version": 1,
+ "minor_version": 1,
+ "key": "lovelace.admin",
+ "data": {
+  "config": {
+   "title": "Admin",
+   "views": [
+    {
+     "title": "Frigate",
+     "path": "frigate",
+     "icon": "mdi:x",
+     "panel": true,
+     "cards": [
+      {
+       "type": "iframe",
+       "url": "/api/ingress/t-0123/"
+      }
+     ]
+    },
+    {
+     "title": "Music Assistant",
+     "path": "music",
+     "icon": "mdi:x",
+     "panel": true,
+     "cards": [
+      {
+       "type": "iframe",
+       "url": "/api/ingress/t-0123/"
+      }
+     ]
+    },
+    {
+     "title": "Zigbee",
+     "path": "zigbee",
+     "icon": "mdi:x",
+     "panel": true,
+     "cards": [
+      {
+       "type": "iframe",
+       "url": "/api/ingress/t-0123/"
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

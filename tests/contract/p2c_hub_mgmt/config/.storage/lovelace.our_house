@@ -1,0 +1,46 @@
+{
+ "version": 1,
+ "minor_version": 1,
+ "key": "lovelace.our_house",
+ "data": {
+  "config": {
+   "title": "Our house",
+   "views": [
+    {
+     "title": "Frigate",
+     "cards": [
+      {
+       "type": "entities",
+       "entities": [
+        "input_boolean.hall",
+        {
+         "entity": "input_boolean.fan"
+        },
+        "light.gone"
+       ]
+      },
+      {
+       "type": "picture-entity",
+       "entity": "camera.front"
+      },
+      {
+       "type": "custom:advanced-camera-card"
+      },
+      {
+       "type": "iframe",
+       "url": "https://www.home-assistant.io"
+      },
+      {
+       "type": "markdown",
+       "content": "Home Assistant rocks"
+      },
+      {
+       "type": "area",
+       "area": "kitchen"
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

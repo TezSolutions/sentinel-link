@@ -31,3 +31,14 @@ Run it detached (`nohup ... &` or tmux) so a closed session does not kill it.
 3. Add the new e2e to the list in `run_all.sh`.
 4. Bump nothing silently: the suite output ("N/N passed") is the release gate for an ISO build.
 5. `tools/sync-regression.sh` (image repo) copies tests + integrations into `stack/` before `build-iso.sh`.
+
+## Contract runs against a throwaway hub core (no node needed)
+`tests/contract/p2c_hub_mgmt/run.sh` starts the pinned hub-core image (`HA_IMAGE`, default 2026.12.1) with no network, this
+branch's `hub_mgmt`, stub integrations that create discoveries (one named like a vendor Zigbee stick, one standing in for the
+NVR) and seeded dashboards (the Admin and Music dashboards the image provisions, a customer dashboard). `check.py` drives the
+New devices found, Home and dashboard-import commands as owner, installer, homeowner and a plain user, and scans every
+result for backend words. Needs Docker and the image; nothing outside a temp dir is touched.
+
+`tests/fixtures/ha_flow_strings_<version>.json.gz` holds the config-flow strings of every integration the pinned hub core can
+discover; `test_flow_text_util.py` runs all of them through the sanitiser. Regenerate it with
+`tests/contract/flow_strings/extract.py` (run inside the hub-core image) when the pin moves.

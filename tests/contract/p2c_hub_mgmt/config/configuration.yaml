@@ -1,0 +1,18 @@
+# Contract config for hub_mgmt 0.13.0 (TEZ-636 P2-C): minimal hub core, no network, seeded discoveries + dashboards.
+homeassistant:
+  name: Contract
+  language: en
+  country: IN
+  time_zone: Asia/Kolkata
+http:
+frontend:
+lovelace:
+websocket_api:
+config:
+input_boolean:
+  hall:
+    name: Hall light
+  fan:
+    name: Ceiling fan
+hub_mgmt:
+contract_seed:

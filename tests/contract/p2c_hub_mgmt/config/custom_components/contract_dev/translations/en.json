@@ -1,0 +1,6 @@
+{"config": {"flow_title": "{name}",
+  "step": {"confirm": {"title": "Set up {name}",
+    "description": "Do you want to add {name} to Home Assistant? Read [the guide]({docs}) or https://www.home-assistant.io/x first. ![logo](https://brands.home-assistant.io/x.png)",
+    "data": {"host": "Host"}, "data_description": {"host": "The address Home Assistant uses to reach it."}}},
+  "error": {"cannot_connect": "Home Assistant could not connect."},
+  "abort": {"already_configured": "Already set up in Home Assistant."}}}
