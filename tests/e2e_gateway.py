@@ -283,7 +283,9 @@ async def cmd_setup() -> None:
                                               "username": f"gw{role}", "password": pw}])
             if not c.get("success"):
                 sys.exit(f"credential for {role} failed")
-            users[role] = {"user_id": uid, "refresh_token": await ha_login(s, f"gw{role}", pw)}
+            # the password stays in the container's state dir (mode 700), like owner.json; used by the Home
+            # Sentinel password sign-in check when the hub cannot make "Add phone" codes (TEZ-671 step 6c)
+            users[role] = {"user_id": uid, "refresh_token": await ha_login(s, f"gw{role}", pw), "password": pw}
             _save("users.json", users)
             print(f"user GW {role.title()} created ({groups[0]})")
         # areas
@@ -984,21 +986,23 @@ HS_REDIR = "in.tezsolutions.homesentinel://oauth"
 async def hs_signin_role_checks(s: aiohttp.ClientSession, lt: dict[str, str]) -> None:
     from urllib.parse import parse_qs, urlparse
     import hashlib
-    uid = _load("users.json")["adult"]["user_id"]
-    st, inv = await rest(s, "POST", "/phones/invites", lt["owner"], {"user_id": uid})
-    if st == 409:
-        print("  (skip household_role sign-in check: hub not advertising on the LAN in this container)")
-        return
-    check("owner makes an Add phone code for the adult", st == 200 and "qr" in (inv or {}), st)
-    code = parse_qs(urlparse((inv or {}).get("qr", "")).query).get("c", [""])[0]
+    u = _load("users.json")["adult"]
     v = secrets.token_urlsafe(48)
     ch = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
     f = {"client_id": HS_CLIENT, "redirect_uri": HS_REDIR, "state": "s1", "code_challenge": ch,
-         "code_challenge_method": "S256", "response_type": "code", "invite": code, "confirm": "1"}
+         "code_challenge_method": "S256", "response_type": "code"}
+    st, inv = await rest(s, "POST", "/phones/invites", lt["owner"], {"user_id": u["user_id"]})
+    if st == 409 and u.get("password"):
+        print("  (hub not advertising on the LAN in this container: password sign-in instead of an Add phone code)")
+        f.update(username="gwadult", password=u["password"])
+        await asyncio.sleep(0.6)
+    else:
+        check("owner makes an Add phone code for the adult", st == 200 and "qr" in (inv or {}), st)
+        f.update(invite=parse_qs(urlparse((inv or {}).get("qr", "")).query).get("c", [""])[0], confirm="1")
     async with s.post(f"{BASE}/api/sentinel_link/v1/auth/authorize", data=f, allow_redirects=False) as r:
         loc = r.headers.get("Location", "")
     ac = parse_qs(urlparse(loc).query).get("code", [None])[0]
-    check("phone signs in with the code", ac is not None, loc[:60])
+    check("Home Sentinel sign-in redirects with a code", ac is not None, loc[:60])
     async with s.post(f"{BASE}/api/sentinel_link/v1/auth/token", data={
             "grant_type": "authorization_code", "code": ac or "", "client_id": HS_CLIENT, "redirect_uri": HS_REDIR,
             "code_verifier": v}) as r:
