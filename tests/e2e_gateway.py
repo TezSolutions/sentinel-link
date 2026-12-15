@@ -759,6 +759,33 @@ async def cmd_mobile() -> None:
         batt = next((v for k, v in states.items() if k.startswith("sensor.p1gw_phone") and "battery" in k), None)
         check("phone sensor exists in HA with the pushed value", batt is not None and batt["state"] == "64", batt and batt["state"])
         check("phone device_tracker exists in HA", any(k.startswith("device_tracker.p1gw_phone") for k in states))
+        # TEZ-671 step 3 (Home Sentinel): what the app sends. Zone name only (D-P6 a), a binary sensor, a sensor the
+        # hub does not know (the app re-registers on not_registered), and a renamed phone.
+        st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "register_sensor", "data": {
+            "type": "binary_sensor", "unique_id": "charging", "name": "Charging", "state": False, "device_class": "battery_charging"}})
+        check("register_sensor binary_sensor through the proxy", st in (200, 201), st)
+        st, ans = await rest(s, "POST", wh, lt["adult"], {"type": "update_sensor_states", "data": [
+            {"type": "binary_sensor", "unique_id": "charging", "state": True},
+            {"type": "sensor", "unique_id": "never_registered", "state": 1}]})
+        check("update_sensor_states answers per sensor, not_registered for an unknown one",
+              st == 200 and (ans or {}).get("charging", {}).get("success") is True
+              and ((ans or {}).get("never_registered", {}).get("error") or {}).get("code") == "not_registered", ans)
+        zone_states = []
+        for zone in ("home", "not_home"):
+            st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "update_location", "data": {"location_name": zone}})
+            check(f"update_location zone-only ({zone}) through the proxy", st == 200, st)
+            await asyncio.sleep(1.5)
+            cur = {x["entity_id"]: x for x in (await ow.call({"type": "get_states"}))["result"]}
+            trk = next((v for k, v in cur.items() if k.startswith("device_tracker.p1gw_phone")), None)
+            zone_states.append(trk and trk["state"])
+            if zone == "home":
+                chg = next((v for k, v in cur.items() if k.startswith("binary_sensor.p1gw_phone") and "charging" in k), None)
+                check("phone binary sensor exists in HA with the pushed value", chg is not None and chg["state"] == "on", chg and chg["state"])
+        check("device_tracker follows the zone name (home, then not_home)", zone_states == ["home", "not_home"], zone_states)
+        st, upd = await rest(s, "POST", wh, lt["adult"], {"type": "update_registration", "data": {
+            "app_version": "0.2.0", "device_name": "Renamed phone", "manufacturer": "Tez", "model": "T1", "os_version": "16"}})
+        check("update_registration (rename, new version) through the proxy",
+              st == 200 and (upd or {}).get("device_name") == "Renamed phone" and (upd or {}).get("app_version") == "0.2.0", upd)
         # scoping (S4 point 2): not this session's device answers like an unknown webhook
         for label, tok, want in (("another user", lt["owner"], 404), ("same user, another session", lt["adult_b"], 404),
                                  ("no token", None, 401)):
