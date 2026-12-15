@@ -294,3 +294,49 @@ def test_unregister_failure_is_swallowed(fake_hub):
         fake_hub.async_unregister_service = bad
         await d.async_unregister(h); assert not h.data
     run(go())
+
+
+# ---------------------------------------------------------------- TEZ-671: next-key pin (fp2) and short pin
+
+PIN_B = "sha256/" + "B" * 43 + "="
+
+
+def test_fp2_only_with_fp_and_different():
+    assert d.build_txt("a", "1", None, PIN_B) == d.build_txt("a", "1")             # never without fp
+    assert "fp2" not in d.build_txt("a", "1", PIN, PIN)                            # same key: left out
+    t = d.build_txt("a", "1", PIN, PIN_B)
+    assert t["fp2"] == PIN_B and d.validate_txt(t) == []
+    assert d.validate_txt({**d.build_txt("a", "1"), "fp2": PIN_B})                  # fp2 alone is invalid
+    assert d.validate_txt({**t, "fp2": "sha256/short"})                             # bad shape
+
+
+def test_read_next_pin(tmp_path):
+    f = tmp_path / "next_pin"
+    assert d.read_next_pin(str(f)) is None                                          # missing
+    f.write_text(PIN_B + "\n"); assert d.read_next_pin(str(f)) == PIN_B
+    f.write_text("not a pin"); assert d.read_next_pin(str(f)) is None
+
+
+def test_short_pin_matches_the_app_vector():
+    # Same vector as Home Sentinel CoreTest.shortPinMatchesAnIndependentVector
+    p = "sha256/XPUrw75McGV2cZLz1A3IaBjOwWp6+jlwTteN8jvF5uI="
+    assert d.short_pin(p) == "LT2S-XQ56-JRYG-K5TR-SLZ5-IDOI"
+    with pytest.raises(ValueError):
+        d.short_pin("sha1/abc")
+
+
+def test_register_advertises_and_refreshes_fp2(fake_hub, tmp_path):
+    nxt = tmp_path / ".sentinel" / "next_pin"
+
+    class Cfg:
+        def path(self, *parts): return str(tmp_path.joinpath(*parts))
+
+    async def go():
+        h = Hass(); h.config = Cfg()
+        assert await d.async_register(h, "1.9.2", "sentinel-x", announce_every=0.01) is True
+        assert "fp2" not in fake_hub.reg[0].kw["properties"]                           # no next key yet
+        nxt.parent.mkdir(); nxt.write_text(PIN_B)
+        await asyncio.sleep(0.05)
+        assert fake_hub.upd[-1].kw["properties"]["fp2"] == PIN_B                        # picked up on refresh
+        await d.async_unregister(h)
+    run(go())
