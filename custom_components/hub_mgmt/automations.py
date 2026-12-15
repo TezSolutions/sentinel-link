@@ -19,6 +19,7 @@ from homeassistant.helpers import area_registry as ar, entity_registry as er
 from . import automation_model as am
 from . import inventory_util as iu
 from . import rule_store as rs
+from . import run_util as ru
 from . import scene_util as su
 from . import scenes as sc
 from .entities import _audit, _cap
@@ -364,6 +365,374 @@ async def ws_automation_duplicate(hass, connection, msg):
     connection.send_result(msg["id"], {"model": model})
 
 
+# ---------------------------------------------------------------- routines (plan 3.2: script_*)
+
+def _read_scripts(hass) -> dict[str, Any]:
+    from homeassistant.util.yaml import load_yaml
+    import os
+    p = hass.config.path("scripts.yaml")
+    if not os.path.exists(p):
+        return {}
+    data = load_yaml(p)
+    return {str(k): v for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def _write_scripts(hass, items: dict[str, Any]) -> None:
+    sc._write(hass.config.path("scripts.yaml"), items)
+
+
+def _script_model_of(sid: str, cfg: Any, cmds) -> tuple[str, str, dict[str, Any] | None]:
+    if sid in _builtin():
+        return "E", "builtin", None
+    if not isinstance(cfg, dict):
+        return "D", "shape", None
+    cls, reason = am.classify(cfg, kind="script", builtin_ids=frozenset(), device_cmds=cmds)
+    return cls, reason, (am.model_from(cfg, cmds, "script") if cls == "B" else None)
+
+
+def _script_eid(hass, sid: str) -> str | None:
+    return er.async_get(hass).async_get_entity_id("script", "script", sid) or (
+        f"script.{sid}" if hass.states.get(f"script.{sid}") else None)
+
+
+def _clean_inputs(model: dict[str, Any] | None, raw: Any) -> dict[str, Any]:
+    """Routine inputs: only the routine's own fields, plain values, no templates."""
+    if not raw:
+        return {}
+    fields = (model or {}).get("fields") or {}
+    if not isinstance(raw, dict) or len(raw) > 10:
+        raise am.Invalid("bad_inputs")
+    out = {}
+    for k, v in raw.items():
+        if k not in fields:
+            raise am.Invalid("bad_inputs")
+        if isinstance(v, str):
+            if len(v) > am.TEXT_MAX or am._JINJA.search(v):
+                raise am.Invalid("bad_inputs")
+        elif not isinstance(v, (bool, int, float)) and v is not None:
+            raise am.Invalid("bad_inputs")
+        out[k] = v
+    return out
+
+
+async def _find_script(hass, connection, msg, cmds, need: str):
+    items = await hass.async_add_executor_job(_read_scripts, hass)
+    sid = msg["script_id"]
+    caps = _caps(hass, connection.user)
+    if sid not in items:
+        _err(connection, msg, "not_found")
+        return None
+    cls, _r, model = _script_model_of(sid, items[sid], cmds)
+    if not rs.may_see(cls, caps):
+        _err(connection, msg, "not_found")
+        return None
+    ok = {"see": True, "change": rs.may_change(cls, model, caps), "operate": rs.may_operate(cls, caps)}[need]
+    if not ok:
+        _err(connection, msg, "not_allowed")
+        return None
+    return items, items[sid], cls, model, _script_eid(hass, sid)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/script_list"})
+@websocket_api.async_response
+@_scenes
+async def ws_script_list(hass, connection, msg):
+    cmds = _device_cmds()
+    caps = _caps(hass, connection.user)
+    items = await hass.async_add_executor_job(_read_scripts, hass)
+    out = []
+    for sid, cfg in items.items():
+        cls, _r, model = _script_model_of(sid, cfg, cmds)
+        if not rs.may_see(cls, caps):
+            continue
+        eid = _script_eid(hass, sid)
+        st = hass.states.get(eid) if eid else None
+        area, labels = _area_labels(hass, eid)
+        name = model["name"] if model else str((cfg or {}).get("alias") or sid)[:am.NAME_MAX * 2]
+        out.append({"id": sid, "entity_id": eid, "name": name, "area": area, "labels": labels,
+                    "running": bool(st and st.state == "on"), "last_run": st.attributes.get("last_triggered") if st else None,
+                    "kind": rs.KIND[cls], "summary": rs.summary(model) if model else None,
+                    "inputs": (model or {}).get("fields") or None,
+                    "editable": model is not None and rs.may_change(cls, model, caps),
+                    "full_editor": bool(model and am.needs_automate(model))})
+    out.sort(key=lambda x: (x["kind"] == "builtin", x["name"].casefold()))
+    connection.send_result(msg["id"], {"items": out, "limits": {"routines": rs.MAX_ROUTINES, "blocks": am.MAX_BLOCKS}})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/script_get", vol.Required("script_id"): str})
+@websocket_api.async_response
+@_scenes
+async def ws_script_get(hass, connection, msg):
+    cmds = _device_cmds()
+    found = await _find_script(hass, connection, msg, cmds, "see")
+    if not found:
+        return
+    _items, cfg, cls, model, eid = found
+    caps = _caps(hass, connection.user)
+    connection.send_result(msg["id"], {"id": msg["script_id"], "entity_id": eid, "kind": rs.KIND[cls], "rev": rs.rev(cfg),
+                                       "model": model, "editable": model is not None and rs.may_change(cls, model, caps)})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "hub_mgmt/script_save", vol.Optional("script_id"): str, vol.Optional("rev"): str,
+    vol.Required("model"): dict,
+})
+@websocket_api.async_response
+@_scenes
+async def ws_script_save(hass, connection, msg):
+    cmds = _device_cmds()
+    caps = _caps(hass, connection.user)
+    try:
+        model = rs.clean_model(msg["model"], cmds, "script")
+    except am.Invalid as e:
+        _err(connection, msg, e.key, **e.args)
+        return
+    if am.needs_automate(model) and "automate" not in caps:
+        _err(connection, msg, "not_allowed")
+        return
+    bad = await _check_refs(hass, model)
+    if bad:
+        _err(connection, msg, bad[0], **bad[1])
+        return
+    sid = msg.get("script_id")
+    async with sc._LOCK:
+        await _pre_p3(hass)
+        items = await hass.async_add_executor_job(_read_scripts, hass)
+        if sid:
+            if sid not in items:
+                _err(connection, msg, "not_found")
+                return
+            cls, _r, old = _script_model_of(sid, items[sid], cmds)
+            if not rs.may_see(cls, caps):
+                _err(connection, msg, "not_found")
+                return
+            if old is None:
+                _err(connection, msg, "not_editable", kind=rs.KIND[cls])
+                return
+            if not rs.may_change(cls, old, caps):
+                _err(connection, msg, "not_allowed")
+                return
+            if msg.get("rev") != rs.rev(items[sid]):
+                _err(connection, msg, "rev_conflict")
+                return
+        else:
+            if sum(1 for k in items if k not in _builtin()) >= rs.MAX_ROUTINES:
+                _err(connection, msg, "limit", max=rs.MAX_ROUTINES)
+                return
+            taken = set(items) | {s.entity_id.split(".", 1)[1] for s in hass.states.async_all("script")}
+            sid = rs.new_script_id(model["name"], taken)
+        if any(str((c or {}).get("alias", "")).casefold() == model["name"].casefold() and k != sid
+               for k, c in items.items() if isinstance(c, dict)):
+            _err(connection, msg, "duplicate_name")
+            return
+        cfg = am.build(model, sid, cmds, "script")
+        if not await _ha_validate(hass, "script", sid, cfg):
+            _audit(hass, connection.user, "script_save", sid, "rejected")
+            _err(connection, msg, "rejected")
+            return
+        new = dict(items)
+        new[sid] = cfg
+        await hass.async_add_executor_job(_write_scripts, hass, new)
+        await sc._reload(hass, "script")
+        eid = _script_eid(hass, sid)
+        if not eid or hass.states.get(eid) is None:
+            await hass.async_add_executor_job(_write_scripts, hass, items)
+            await sc._reload(hass, "script")
+            _audit(hass, connection.user, "script_save", sid, "rejected")
+            _err(connection, msg, "rejected")
+            return
+    _audit(hass, connection.user, "script_save", sid, "ok",
+           {"name": model["name"], "blocks": am.count_blocks(model), "new": not msg.get("script_id")})
+    connection.send_result(msg["id"], {"id": sid, "entity_id": eid, "rev": rs.rev(cfg)})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/script_delete", vol.Required("script_id"): str,
+                                  vol.Optional("rev"): str})
+@websocket_api.async_response
+@_scenes
+async def ws_script_delete(hass, connection, msg):
+    cmds = _device_cmds()
+    async with sc._LOCK:
+        found = await _find_script(hass, connection, msg, cmds, "change")
+        if not found:
+            return
+        items, cfg, _cls, _model, eid = found
+        if "rev" in msg and msg["rev"] != rs.rev(cfg):
+            _err(connection, msg, "rev_conflict")
+            return
+        await _pre_p3(hass)
+        await hass.async_add_executor_job(_write_scripts, hass, {k: v for k, v in items.items() if k != msg["script_id"]})
+        await sc._reload(hass, "script")
+        if eid and er.async_get(hass).async_get(eid):
+            er.async_get(hass).async_remove(eid)
+    _audit(hass, connection.user, "script_delete", msg["script_id"], "ok")
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/script_run", vol.Required("script_id"): str,
+                                  vol.Optional("inputs"): dict})
+@websocket_api.async_response
+@_scenes
+async def ws_script_run(hass, connection, msg):
+    """Start a routine (script.turn_on, does not wait). Inputs only for the routine's own fields."""
+    found = await _find_script(hass, connection, msg, _device_cmds(), "operate")
+    if not found:
+        return
+    _items, _cfg, _cls, model, eid = found
+    if not eid or hass.states.get(eid) is None:
+        _err(connection, msg, "not_loaded")
+        return
+    try:
+        inputs = _clean_inputs(model, msg.get("inputs"))
+    except am.Invalid as e:
+        _err(connection, msg, e.key)
+        return
+    data: dict[str, Any] = {"entity_id": eid}
+    if inputs:
+        data["variables"] = inputs
+    try:
+        await hass.services.async_call("script", "turn_on", data, blocking=True, context=connection.context(msg))
+    except Exception:  # noqa: BLE001
+        _LOGGER.info("script_run %s failed", msg["script_id"], exc_info=True)
+        _audit(hass, connection.user, "script_run", msg["script_id"], "error")
+        _err(connection, msg, "run_failed")
+        return
+    _audit(hass, connection.user, "script_run", msg["script_id"], "ok", {"inputs": sorted(inputs)})
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/script_duplicate", vol.Required("script_id"): str})
+@websocket_api.async_response
+@_scenes
+async def ws_script_duplicate(hass, connection, msg):
+    found = await _find_script(hass, connection, msg, _device_cmds(), "change")
+    if not found:
+        return
+    if found[3] is None:
+        _err(connection, msg, "not_editable", kind=rs.KIND[found[2]])
+        return
+    connection.send_result(msg["id"], {"model": found[3]})
+
+
+# ---------------------------------------------------------------- Runs (plan 3.2 and 4.2; cap `automate`)
+
+async def _item_model(hass, kind: str, item_id: str, cmds) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """-> (exists, class, model or None) for a rule or routine."""
+    if kind == "automation":
+        _, ap = sc._paths(hass)
+        items = await hass.async_add_executor_job(sc._read, ap)
+        cfg = next((c for c in items if str(c.get("id", "")) == item_id), None)
+        if cfg is None:
+            return False, None, None
+        cls, _r, model = _model_of(cfg, cmds)
+        return True, cls, model
+    scripts = await hass.async_add_executor_job(_read_scripts, hass)
+    cfg = scripts.get(item_id)
+    if not isinstance(cfg, dict):
+        return False, None, None
+    cls, _r, model = _script_model_of(item_id, cfg, cmds)
+    return True, cls, model
+
+
+async def _context_changes(hass, ctx_id: str | None, start: str | None, end: str | None) -> list[tuple[str, str]]:
+    """Logbook rows of this run's context (in-process, as P2-B activity) -> [(iso time, display name)]."""
+    if not ctx_id or not start:
+        return []
+    from datetime import timedelta
+    from homeassistant.util import dt as dt_util
+    try:
+        from homeassistant.components.logbook.processor import EventProcessor
+        from homeassistant.components.logbook.helpers import async_determine_event_types
+        from homeassistant.components.recorder import get_instance
+        s = dt_util.parse_datetime(start)
+        e = (dt_util.parse_datetime(end) if end else dt_util.utcnow()) + timedelta(seconds=5)
+        proc = EventProcessor(hass, async_determine_event_types(hass, None, None), context_id=ctx_id,
+                              timestamp=True, include_entity_name=False)
+        rows = await get_instance(hass).async_add_executor_job(proc.get_events, s, e)
+    except Exception:  # noqa: BLE001 - Runs still work without the "changed" list
+        _LOGGER.debug("run changes query failed", exc_info=True)
+        return []
+    out = []
+    for r in rows:
+        eid = r.get("entity_id")
+        if not eid or eid.split(".")[0] in ("automation", "script"):
+            continue
+        st = hass.states.get(eid)
+        name = str(st.attributes.get("friendly_name") or eid) if st else eid
+        when = r.get("when")
+        at = dt_util.utc_from_timestamp(when).isoformat() if isinstance(when, (int, float)) else str(when or "")
+        out.append((at, name[:80]))
+    return out
+
+
+_RUN_SCHEMA = {vol.Required("kind"): vol.In(("automation", "script")), vol.Required("item_id"): str}
+
+
+async def _run_access(hass, connection, msg, cmds):
+    exists, cls, model = await _item_model(hass, msg["kind"], msg["item_id"], cmds)
+    if not exists or not rs.may_see(cls, _caps(hass, connection.user)):
+        _err(connection, msg, "not_found")
+        return None
+    return cls, model
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/run_list", **_RUN_SCHEMA})
+@websocket_api.async_response
+@_automate
+async def ws_run_list(hass, connection, msg):
+    """-> {runs: [{run_id, started, finished, trigger{id,key,args}|None, result}]}, newest first. No HA text."""
+    cmds = _device_cmds()
+    acc = await _run_access(hass, connection, msg, cmds)
+    if not acc:
+        return
+    from homeassistant.components.trace.util import async_get_trace, async_list_traces
+    key = f"{msg['kind']}.{msg['item_id']}"
+    try:
+        shorts = await async_list_traces(hass, msg["kind"], key)
+    except Exception:  # noqa: BLE001
+        shorts = []
+    runs = []
+    for sh in shorts:
+        trig = None
+        if msg["kind"] == "automation":
+            try:
+                full = await async_get_trace(hass, key, sh["run_id"])
+                trig = ru.trigger_of(full.get("trace") or {}, acc[1])
+            except Exception:  # noqa: BLE001
+                trig = None
+        row = ru.run_row(sh, trig)
+        if row:
+            runs.append(row)
+    runs.sort(key=lambda r: r["started"] or "", reverse=True)
+    connection.send_result(msg["id"], {"runs": runs})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/run_get", **_RUN_SCHEMA, vol.Required("run_id"): str})
+@websocket_api.async_response
+@_automate
+async def ws_run_get(hass, connection, msg):
+    """-> {run, steps:[{path (block id), kind, key, args, state, at, changed:[names], error_key?}]}. The raw trace stays
+    on the hub (support bundle)."""
+    cmds = _device_cmds()
+    acc = await _run_access(hass, connection, msg, cmds)
+    if not acc:
+        return
+    from homeassistant.components.trace.util import async_get_trace
+    try:
+        full = await async_get_trace(hass, f"{msg['kind']}.{msg['item_id']}", msg["run_id"])
+    except Exception:  # noqa: BLE001
+        _err(connection, msg, "not_found")
+        return
+    trace = full.get("trace") or {}
+    ts = full.get("timestamp") or {}
+    ctx = full.get("context")
+    ctx_id = getattr(ctx, "id", None) or (ctx.get("id") if isinstance(ctx, dict) else None)
+    changed = await _context_changes(hass, ctx_id, ru._ts(ts.get("start")), ru._ts(ts.get("finish")))
+    trig = ru.trigger_of(trace, acc[1]) if msg["kind"] == "automation" else None
+    connection.send_result(msg["id"], {"run": ru.run_row(full, trig), "steps": ru.steps(trace, acc[1], changed),
+                                       "editable_model": acc[1] is not None})
+
+
 # ---------------------------------------------------------------- migration report (plan 5, step 1; read-only)
 
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/automation_inventory"})
@@ -394,4 +763,6 @@ async def ws_automation_inventory(hass, connection, msg):
 
 
 COMMANDS = (ws_automation_list, ws_automation_get, ws_automation_save, ws_automation_delete, ws_automation_set_enabled,
-            ws_automation_run, ws_automation_duplicate, ws_automation_inventory)
+            ws_automation_run, ws_automation_duplicate, ws_run_list, ws_run_get,
+            ws_script_list, ws_script_get, ws_script_save, ws_script_delete, ws_script_run, ws_script_duplicate,
+            ws_automation_inventory)
