@@ -882,8 +882,9 @@ async def cmd_mobile() -> None:
         adult_ha = await ha_refresh(s, users["adult"]["refresh_token"])
         (r,) = await native_cmds(s, adult_ha, [{"type": "call_service", "domain": "sentinel_link",
                                                 "service": "relay_credential_reload"}])
-        check("relay_credential_reload refused for a non-admin hub user", not r.get("success") and code(r) == "unauthorized"
-              and await cred_loaded() is False, code(r))
+        # HA answers a non-admin call to an admin service with home_assistant_error "Unauthorized"
+        check("relay_credential_reload refused for a non-admin hub user", not r.get("success")
+              and "unauthorized" in json.dumps(r.get("error") or {}).lower() and await cred_loaded() is False, code(r))
         (r,) = await native_cmds(s, await owner_ha(s), [{"type": "call_service", "domain": "sentinel_link",
                                                          "service": "relay_credential_reload"}])
         check("relay_credential_reload by an admin loads the file, no restart", r.get("success") and await cred_loaded() is True,
