@@ -41,7 +41,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from . import logins as logins_cmds
-from . import agent, user_api, activity, areas, automations, debug, entities, integrations, notices, scenes, setup, system, training, user_util, users
+from . import agent, user_api, activity, areas, automations, debug, entities, integrations, notices, scenes, setup, system, training, user_util, users, vdevices
 from . import discovery_util, flow_text_util, home, home_util
 
 DOMAIN = "hub_mgmt"
@@ -268,7 +268,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 ws_user_password, ws_user_set_role):
         websocket_api.async_register_command(hass, cmd)
     for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS, *home.COMMANDS,
-                *activity.COMMANDS, *notices.COMMANDS, *automations.COMMANDS):
+                *activity.COMMANDS, *notices.COMMANDS, *automations.COMMANDS, *vdevices.COMMANDS):
         websocket_api.async_register_command(hass, cmd)
     agent.async_setup_exposure_sync(hass)      # Sentinel Agent: HA exposure = union of the roles, after every start
 
