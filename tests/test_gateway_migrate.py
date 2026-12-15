@@ -134,11 +134,24 @@ class _Hass:
         self.services = services
 
 
-def test_person_target_sends_to_each_phone_service():
+def test_person_target_sends_to_each_phone_service(monkeypatch):
     """T12 run 1 found the target calling notify.mobile_app, which HA 2026.12 doesn't have."""
     import asyncio
+    import types
     import pytest
-    from homeassistant.exceptions import HomeAssistantError
+
+    class HomeAssistantError(Exception):
+        pass
+    ha = types.ModuleType("homeassistant")
+    ha.__path__ = []
+    exc = types.ModuleType("homeassistant.exceptions")
+    exc.HomeAssistantError = HomeAssistantError
+    util = types.ModuleType("homeassistant.util")
+    util.slugify = slug
+    ha.exceptions, ha.util = exc, util
+    monkeypatch.setitem(sys.modules, "homeassistant", ha)
+    monkeypatch.setitem(sys.modules, "homeassistant.exceptions", exc)
+    monkeypatch.setitem(sys.modules, "homeassistant.util", util)
 
     assert M.phone_service("Asha's Pixel 9") == "mobile_app_asha_s_pixel_9"
     data = {"message": "Door open", "data": {"channel": "security"}}
