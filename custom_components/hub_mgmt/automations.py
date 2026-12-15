@@ -230,7 +230,7 @@ async def ws_automation_save(hass, connection, msg):
     try:
         model = rs.clean_model(msg["model"], cmds, "automation")
     except am.Invalid as e:
-        _err(connection, msg, e.key, **e.args)
+        _err(connection, msg, e.key, **e.info)
         return
     if am.needs_automate(model) and "automate" not in caps:
         _err(connection, msg, "not_allowed")
@@ -496,7 +496,7 @@ async def ws_script_save(hass, connection, msg):
     try:
         model = rs.clean_model(msg["model"], cmds, "script")
     except am.Invalid as e:
-        _err(connection, msg, e.key, **e.args)
+        _err(connection, msg, e.key, **e.info)
         return
     if am.needs_automate(model) and "automate" not in caps:
         _err(connection, msg, "not_allowed")

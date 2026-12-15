@@ -76,7 +76,7 @@ def test_too_many_blocks():
     m = simple(then=[{"key": "wait", "args": {"seconds": 5}}] * (am.MAX_BLOCKS + 1))
     with pytest.raises(am.Invalid) as e:
         rs.clean_model(m, CMDS)
-    assert e.value.key == "too_many_blocks"
+    assert e.value.key == "too_many_blocks" and e.value.info == {"max": am.MAX_BLOCKS}
 
 
 def test_routine_has_no_when():

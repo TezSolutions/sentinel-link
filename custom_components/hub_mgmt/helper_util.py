@@ -23,7 +23,7 @@ _ID = re.compile(r"^[a-z0-9_]{1,64}$")
 class Invalid(ValueError):
     def __init__(self, key: str, **args: Any) -> None:
         super().__init__(key)
-        self.key, self.args = key, args
+        self.key, self.info = key, args
 
 
 def _text(v: Any, n: int, key: str, empty: bool = False) -> str:
@@ -220,6 +220,8 @@ def fits(typ: str, item: dict[str, Any]) -> bool:
     have = {k: v for k, v in item.items() if k != "id"}
     if typ == "input_text":
         have.setdefault("mode", "text")
+    if typ == "timer" and _secs(have.get("duration")) == _secs(rebuilt.get("duration")):
+        have["duration"] = rebuilt["duration"]   # HA stores "0:01:30", the portal writes "00:01:30"
     return all(have.get(k) == v for k, v in rebuilt.items()) and set(have) <= set(rebuilt) | {"icon"} \
         and not have.get("icon")
 

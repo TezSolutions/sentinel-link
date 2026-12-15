@@ -1,0 +1,70 @@
+# Contract config for hub_mgmt 0.15.0 (TEZ-670 P3, TEZ-673): minimal hub core, no network. Template lights and sensors
+# sit on virtual switches so rules can be fired and their effect read back. automations.yaml is the migration corpus.
+homeassistant:
+  name: Contract
+  language: en
+  country: IN
+  time_zone: Asia/Kolkata
+http:
+frontend:
+websocket_api:
+config:
+recorder:
+  purge_keep_days: 1
+  commit_interval: 1   # the contract reads the logbook right after a run; nodes keep the default
+logbook:
+history:
+trace:
+search:
+blueprint:
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml
+input_boolean:
+  hall_power:
+    name: Hall power
+  door_raw:
+    name: Door raw
+  motion_raw:
+    name: Motion raw
+  lock_raw:
+    name: Lock raw
+input_number:
+  battery_raw:
+    name: Battery raw
+    min: 0
+    max: 100
+    initial: 80
+template:
+  - light:
+      - name: Hall
+        unique_id: c_hall_light
+        state: "{{ is_state('input_boolean.hall_power', 'on') }}"
+        turn_on: {action: input_boolean.turn_on, target: {entity_id: input_boolean.hall_power}}
+        turn_off: {action: input_boolean.turn_off, target: {entity_id: input_boolean.hall_power}}
+  - binary_sensor:
+      - name: Front door
+        unique_id: c_front_door
+        device_class: door
+        state: "{{ is_state('input_boolean.door_raw', 'on') }}"
+      - name: Hall motion
+        unique_id: c_hall_motion
+        device_class: motion
+        state: "{{ is_state('input_boolean.motion_raw', 'on') }}"
+  - sensor:
+      - name: Door battery
+        unique_id: c_door_battery
+        device_class: battery
+        unit_of_measurement: "%"
+        state: "{{ states('input_number.battery_raw') | int(0) }}"
+  - lock:
+      - name: Front lock
+        unique_id: c_front_lock
+        state: "{{ 'unlocked' if is_state('input_boolean.lock_raw', 'on') else 'locked' }}"
+        lock: {action: input_boolean.turn_off, target: {entity_id: input_boolean.lock_raw}}
+        unlock: {action: input_boolean.turn_on, target: {entity_id: input_boolean.lock_raw}}
+hub_mgmt:
+logger:
+  default: warning
+  logs:
+    custom_components.hub_mgmt.automations: debug

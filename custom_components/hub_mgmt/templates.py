@@ -115,7 +115,7 @@ async def save_rule(hass, connection, msg) -> None:
     try:
         name = rs.clean_name(raw.get("name"))
     except am.Invalid as e:
-        _err(connection, msg, e.key, **e.args)
+        _err(connection, msg, e.key, **e.info)
         return
     bp = (await _installed(hass)).get(t["id"])
     if bp is None:
@@ -124,7 +124,7 @@ async def save_rule(hass, connection, msg) -> None:
     try:
         inputs = tu.clean_inputs(bp, t.get("inputs") or {}, entity_ok=_entity_ok(hass))
     except tu.Invalid as e:
-        _err(connection, msg, e.key, **e.args)
+        _err(connection, msg, e.key, **e.info)
         return
     cmds = _device_cmds()
     rid = msg.get("rule_id")

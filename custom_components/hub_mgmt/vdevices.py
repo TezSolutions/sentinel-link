@@ -78,7 +78,7 @@ async def ws_helper_save(hass, connection, msg):
     try:
         data = hu.clean_fields(typ, msg["fields"])
     except hu.Invalid as e:
-        _err(connection, msg, e.key, **e.args)
+        _err(connection, msg, e.key, **e.info)
         return
     coll = _collection(hass, typ)
     if coll is None:

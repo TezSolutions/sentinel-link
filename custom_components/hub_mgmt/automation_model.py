@@ -66,7 +66,7 @@ class Invalid(Exception):
 
     def __init__(self, key: str, **args: Any) -> None:
         super().__init__(key)
-        self.key, self.args = key, args
+        self.key, self.info = key, args
 
 
 # ================================================================== HA normal form

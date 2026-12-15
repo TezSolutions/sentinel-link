@@ -87,3 +87,14 @@ def test_used_by():
     assert hu.used_by("input_boolean.guest", autos, scripts) == 2
     assert hu.used_by("input_boolean.guest_room", autos, {}) == 1
     assert hu.used_by("counter.x", autos, scripts) == 0
+
+
+def test_timer_stored_by_ha_still_fits():
+    assert hu.fits("timer", {"id": "t", "name": "T", "duration": "0:01:30", "restore": False})
+
+
+def test_error_details_survive_exception_args():
+    """Exception.args is a tuple; details live in .info so the WS layer can pass them on (**e.info)."""
+    with pytest.raises(hu.Invalid) as e:
+        hu.clean_fields("timer", {"name": "a", "duration_s": 0})
+    assert e.value.info == {"min": 1, "max": 86400} and dict(**e.value.info)

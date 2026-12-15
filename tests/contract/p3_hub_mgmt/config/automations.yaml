@@ -1,0 +1,56 @@
+# Migration corpus (plan 6): one item per class, plus the image's built-in rule shape.
+- id: portal_0123456789ab
+  alias: Old rules tab rule
+  description: '[portal] {"actions":[{"command":"turn_on","entity_id":"light.hall","type":"entity"}],"enabled":true,"name":"Old rules tab rule","trigger":{"at":"06:30","days":["mon","tue","wed","thu","fri","sat","sun"],"type":"time"}}'
+  mode: single
+  triggers:
+  - trigger: time
+    at: '06:30:00'
+  conditions: []
+  actions:
+  - action: light.turn_on
+    target:
+      entity_id: light.hall
+- id: '1734000000001'
+  alias: Made in the hub UI
+  description: ''
+  triggers:
+  - trigger: state
+    entity_id: binary_sensor.front_door
+    to: 'on'
+  conditions: []
+  actions:
+  - action: light.turn_on
+    target:
+      entity_id: light.hall
+  mode: single
+- id: '1734000000002'
+  alias: Motion from a default set
+  use_blueprint:
+    path: homeassistant/motion_light.yaml
+    input:
+      motion_entity: binary_sensor.hall_motion
+      light_target:
+        entity_id: light.hall
+- id: '1734000000003'
+  alias: Uses a template
+  triggers:
+  - trigger: state
+    entity_id: binary_sensor.front_door
+  actions:
+  - action: persistent_notification.create
+    data:
+      message: '{{ trigger.to_state.name }} changed'
+  mode: single
+- id: ups_on_battery_alert
+  alias: UPS on battery
+  triggers:
+  - trigger: state
+    entity_id: input_boolean.hall_power
+    to: 'off'
+    for: '01:00:00'
+  actions:
+  - action: persistent_notification.create
+    data:
+      message: UPS
+  mode: single

@@ -30,7 +30,7 @@ _HMS = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)(:([0-5]\d))?$")
 class Invalid(ValueError):
     def __init__(self, key: str, **args: Any) -> None:
         super().__init__(key)
-        self.key, self.args = key, args
+        self.key, self.info = key, args
 
 
 class Input:
