@@ -63,6 +63,7 @@ class GatewayState:
         self.push_queue: asyncio.Queue[tuple[str, bytes, bool, float]] = asyncio.Queue(PUSH_QUEUE_MAX)
         self._workers: list[asyncio.Task[None]] = []
         self._relay_failing = False
+        self._stop_targets: Any = None                     # person alert targets (migrate.py)
         self.metrics: dict[str, Any] = {"push_in": 0, "push_sent": 0, "push_failed": 0, "push_dropped": 0,
                                         "push_last_status": None, "push_last_ms": None, "denied": 0, "passed": 0}
 
@@ -83,8 +84,13 @@ class GatewayState:
     def start(self) -> None:
         for i in range(PUSH_WORKERS):
             self._workers.append(self.hass.async_create_background_task(self._push_worker(), f"sentinel gw push {i}"))
+        from .migrate import start_targets
+        self._stop_targets = start_targets(self.hass, self)   # notify.sentinel_<person> (TEZ-671, plan 12.2)
 
     async def async_stop(self) -> None:
+        if self._stop_targets is not None:
+            self._stop_targets()
+            self._stop_targets = None
         for s in list(self.sessions):
             s.close("gateway stopping")
         for w in self._workers:

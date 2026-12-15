@@ -502,7 +502,9 @@ async def _remove_registration(hass: HomeAssistant, webhook_id: str) -> bool:
     return False
 
 
+from . import migrate as _migrate  # noqa: E402 - builds its view on _GwBase above
 from . import phones as _phones  # noqa: E402 - phones builds its view on _GwBase above
 
 GATEWAY_VIEWS = (GatewayWebSocketView, RegistrationsView, WebhookProxyView, PushHookView, StatusView, MembersView,
-                 MemberView, SettingsView, RelayCredentialView, AuditView, DevicesView, DeviceView, *_phones._views())
+                 MemberView, SettingsView, RelayCredentialView, AuditView, DevicesView, DeviceView, *_phones._views(),
+                 *_migrate._views())

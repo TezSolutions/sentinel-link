@@ -10,6 +10,8 @@ e.g. inside the pinned HA image:  python3 tests/e2e_gateway.py <phase>
   rules              the five S3 rules, each against real HA
   mobile             mobile_app registration, webhook proxy, notify path (sealed) to a local mock relay, local push
   audit              the audit log holds what it must, and no values
+  migrate            T12: an old phone app user moves to Home Sentinel (alerts, presence, old phone removed);
+                     needs automation: and person: in the node's configuration.yaml
   bench <n> <runs>   round trip light.toggle: native HA vs gateway Owner vs gateway Adult, interleaved
   all                setup, rbac, rules, mobile, audit
 
@@ -913,6 +915,162 @@ async def cmd_mobile() -> None:
     await runner.cleanup()
 
 
+# ------------------------------------------------------------------ migrate (TEZ-671 step 6, plan 12.2, T12)
+async def ha_rest(s: aiohttp.ClientSession, method: str, path: str, token: str, body: Any = None) -> tuple[int, Any]:
+    async with s.request(method, f"{BASE}{path}", json=body, headers={"Authorization": f"Bearer {token}"}) as r:
+        try:
+            return r.status, await r.json(content_type=None)
+        except ValueError:
+            return r.status, None
+
+
+async def cmd_migrate() -> None:
+    """A household moves from the old phone app to Home Sentinel: alerts, presence, old phone removed."""
+    import glob
+    print("== migrate from the old phone app (T12)")
+    lt, users = tokens(), _load("users.json")
+    adult_uid = users["adult"]["user_id"]
+    relay = MockRelay()
+    runner = await relay.start()
+    relay_url = f"https://{RELAY_HOST}:{RELAY_PORT}/push/v1/send"
+    async with aiohttp.ClientSession() as s:
+        own = await owner_ha(s)
+        adt = await ha_refresh(s, users["adult"]["refresh_token"])
+        # the old app registers on the core directly, as it does today on port 8123
+        st, old = await ha_rest(s, "POST", "/api/mobile_app/registrations", adt, {
+            "app_id": "io.homeassistant.companion.android", "app_name": "Old phone app", "app_version": "2026.11.1",
+            "device_name": "Old Pixel", "manufacturer": "Google", "model": "Pixel 6", "os_name": "Android",
+            "os_version": "14", "supports_encryption": False, "app_data": {}})
+        if not check("old app phone registered on the core (fixture)", st == 201, st):
+            await runner.cleanup()
+            return
+        await ha_rest(s, "POST", f"/api/webhook/{old['webhook_id']}", adt,
+                      {"type": "update_location", "data": {"location_name": "home"}})
+        # the same person's Home Sentinel phone, through the gateway
+        st, hs = await rest(s, "POST", "/mobile_app/registrations", lt["adult"], {
+            "app_id": "in.tezsolutions.homesentinel", "app_name": "Home Sentinel", "app_version": "1.0.0",
+            "device_name": "T12 Sentinel phone", "manufacturer": "Tez", "model": "Test", "os_name": "Android",
+            "os_version": "15", "supports_encryption": False,
+            "app_data": {"push_url": relay_url, "push_token": "tok-t12", "sentinel_push_e2e": True}})
+        if not check("Home Sentinel phone registered through the gateway", st == 201, st):
+            await runner.cleanup()
+            return
+        hs_wid = hs["webhook_id"]
+        await asyncio.sleep(2)
+        (pl,) = await native_cmds(s, own, [{"type": "person/list"}])
+        mine = next((p for p in pl["result"]["storage"] if p.get("user_id") == adult_uid), None)
+        if mine:
+            await native_cmds(s, own, [{"type": "person/delete", "person_id": mine["id"]}])
+        (pc,) = await native_cmds(s, own, [{"type": "person/create", "name": "T12 Asha", "user_id": adult_uid,
+                                            "device_trackers": ["device_tracker.old_pixel"]}])
+        pid = pc["result"]["id"]
+        target = f"notify.sentinel_{pid}"
+        (dl,) = await native_cmds(s, own, [{"type": "config/device_registry/list"}])
+        old_dev = next(d["id"] for d in dl["result"] if d.get("name") == "Old Pixel")
+        autos = {
+            "t12_door": {"alias": "T12 door", "triggers": [{"trigger": "event", "event_type": "t12_door"}],
+                         "actions": [{"action": "notify.mobile_app_old_pixel", "data": {"message": "T12 door open"}},
+                                     {"device_id": old_dev, "domain": "mobile_app", "type": "notify",
+                                      "message": "T12 door (device action)", "title": "Door"}]},
+            "t12_arrive": {"alias": "T12 arrive", "triggers": [{"trigger": "state", "entity_id": "device_tracker.old_pixel",
+                                                                 "to": "home"}],
+                           "actions": [{"action": "notify.mobile_app_old_pixel", "data": {"message": "Welcome"}}]},
+        }
+        for aid, cfg in autos.items():
+            st, _ = await ha_rest(s, "POST", f"/api/config/automation/config/{aid}", own, cfg)
+            check(f"fixture automation {aid} saved", st == 200, st)
+        st, _ = await ha_rest(s, "POST", "/api/config/script/config/t12_tell", own, {
+            "alias": "T12 tell", "sequence": [{"action": "notify.mobile_app_old_pixel", "data": {"message": "T12 script"}}]})
+        check("fixture script saved", st == 200, st)
+        await asyncio.sleep(2)
+
+        st, _ = await rest(s, "GET", "/phones/migrate", lt["adult"])
+        check("adult cannot use the migrate helper", st == 403, st)
+        st, _ = await rest(s, "GET", "/phones/migrate", lt["support"])
+        check("support cannot use the migrate helper", st == 403, st)
+        st, plan = await rest(s, "GET", "/phones/migrate", lt["owner"])
+        olds = {o["device_id"]: o for o in (plan or {}).get("old_phones", [])}
+        check("plan lists the old app phone and proposes its user's person",
+              st == 200 and old_dev in olds and olds[old_dev]["person_id"] == pid, (st, olds.get(old_dev)))
+        uses = {u["id"]: u for u in (plan or {}).get("uses", [])}
+        check("plan: door automation moves both alerts (action + device action)",
+              len(uses.get("t12_door", {}).get("moves", [])) == 2 and not uses["t12_door"]["review"], uses.get("t12_door"))
+        check("plan: arrive automation moves its alert, its old tracker trigger is for review",
+              len(uses.get("t12_arrive", {}).get("moves", [])) == 1
+              and uses["t12_arrive"]["review"] == ["device_tracker.old_pixel"], uses.get("t12_arrive"))
+        check("plan: script moves", len(uses.get("t12_tell", {}).get("moves", [])) == 1, uses.get("t12_tell"))
+        me = next((p for p in plan.get("people", []) if p["person_id"] == pid), {})
+        hs_tr = [t for ph in me.get("phones", []) for t in ph["trackers"]]
+        check("plan: person target and their Home Sentinel phone", me.get("target") == target and len(hs_tr) == 1, me)
+        check("plan shows no webhook ids", hs_wid not in json.dumps(plan) and old["webhook_id"] not in json.dumps(plan))
+
+        assign = {old_dev: pid}
+        st, b = await rest(s, "POST", "/phones/migrate", lt["owner"], {"assign": {"nope": pid}})
+        check("unknown old phone -> 400", st == 400, st)
+        st, b = await rest(s, "POST", "/phones/migrate", lt["owner"], {"assign": {old_dev: "nobody"}})
+        check("unknown person -> 400", st == 400, st)
+        st, dry = await rest(s, "POST", "/phones/migrate", lt["owner"], {"assign": assign, "remove_old": True})
+        _, cur = await ha_rest(s, "GET", "/api/config/automation/config/t12_door", own)
+        check("dry run (the default) reports and changes nothing",
+              st == 200 and dry.get("dry_run") is True and dry.get("automations") == ["t12_arrive", "t12_door"]
+              and (cur or {}).get("actions", [{}])[0].get("action") == "notify.mobile_app_old_pixel", (st, dry))
+
+        n0 = len(relay.got)
+        st, res = await rest(s, "POST", "/phones/migrate", lt["owner"], {"assign": assign, "remove_old": True, "dry_run": False})
+        RESULTS["migrate"] = res
+        check("migrate runs", st == 200 and res.get("dry_run") is False, (st, res))
+        check("migrate: automations and script rewritten", res.get("automations") == ["t12_arrive", "t12_door"]
+              and res.get("scripts") == ["t12_tell"], res)
+        check("migrate: old phone kept while the arrive automation still names it",
+              res.get("removed") == [] and [k["device_id"] for k in res.get("kept", [])] == [old_dev], res)
+        _, cur = await ha_rest(s, "GET", "/api/config/automation/config/t12_door", own)
+        acts = (cur or {}).get("actions", [])
+        check("door automation now sends to the person target, device action converted",
+              [a.get("action") for a in acts] == [target, target]
+              and acts[1].get("data") == {"message": "T12 door (device action)", "title": "Door"}, acts)
+        check("a copy of automations.yaml was kept", bool(glob.glob("/gw/node/config/automations.yaml.sentinel-migrate-*.bak")))
+        (pl,) = await native_cmds(s, own, [{"type": "person/list"}])
+        p_now = next(p for p in pl["result"]["storage"] if p["id"] == pid)
+        check("presence moved: old tracker out, Home Sentinel tracker in", p_now["device_trackers"] == hs_tr, p_now["device_trackers"])
+        (sv,) = await native_cmds(s, own, [{"type": "get_services"}])
+        check("person target service exists", target.split(".", 1)[1] in (sv["result"].get("notify") or {}))
+
+        # the automation still fires, and the alert reaches the person's Home Sentinel phone (sealed, via the relay)
+        await native_cmds(s, own, [{"type": "fire_event", "event_type": "t12_door"}])
+        got = await relay.wait(n0 + 2, 10)
+        check("door automation fires: 2 alerts reach the relay for the Home Sentinel phone", got, len(relay.got) - n0)
+        if got:
+            bodies = [json.loads(g["body"]) for g in relay.got[n0:]]
+            check("...sealed, for the right phone", all("enc" in d and d.get("registration_info", {}).get("webhook_id") == hs_wid
+                                                      for d in bodies))
+        n1 = len(relay.got)
+        (r,) = await native_cmds(s, own, [{"type": "call_service", "domain": "script", "service": "t12_tell",
+                                           "service_data": {}, "return_response": False}])
+        check("script runs and its alert reaches the relay", r.get("success") and await relay.wait(n1 + 1, 10), code(r))
+
+        # the owner fixes the arrive automation by hand, then removes the old phone
+        st, _ = await ha_rest(s, "DELETE", "/api/config/automation/config/t12_arrive", own)
+        await asyncio.sleep(1)
+        st, res2 = await rest(s, "POST", "/phones/migrate", lt["owner"], {"assign": assign, "remove_old": True, "dry_run": False})
+        check("second run removes the old phone now nothing names it", st == 200 and res2.get("removed") == [old_dev], (st, res2))
+        await asyncio.sleep(1)
+        (ce,) = await native_cmds(s, own, [{"type": "config_entries/get", "domain": "mobile_app"}])
+        check("old phone registration gone from the hub", not any(e.get("title") == "Old Pixel" for e in ce["result"]),
+              [e.get("title") for e in ce["result"]])
+        st, plan2 = await rest(s, "GET", "/phones/migrate", lt["owner"])
+        check("plan is empty afterwards", st == 200 and plan2.get("old_phones") == [] and plan2.get("uses") == [], plan2)
+
+        # clean up the fixtures
+        await ha_rest(s, "DELETE", "/api/config/automation/config/t12_door", own)
+        await ha_rest(s, "DELETE", "/api/config/script/config/t12_tell", own)
+        await native_cmds(s, own, [{"type": "person/delete", "person_id": pid}])
+        await rest(s, "DELETE", f"/devices/{hs_wid}", lt["adult"])
+        await asyncio.sleep(1)
+        (sv,) = await native_cmds(s, own, [{"type": "get_services"}])
+        check("person removed -> its target is removed", target.split(".", 1)[1] not in (sv["result"].get("notify") or {}))
+    await runner.cleanup()
+
+
 # ------------------------------------------------------------------ audit
 async def cmd_audit() -> None:
     print("== audit log")
@@ -1019,7 +1177,8 @@ async def hs_signin_role_checks(s: aiohttp.ClientSession, lt: dict[str, str]) ->
 
 def main() -> None:
     a = sys.argv[1:] or [""]
-    phases = {"setup": cmd_setup, "rbac": cmd_rbac, "rules": cmd_rules, "mobile": cmd_mobile, "audit": cmd_audit}
+    phases = {"setup": cmd_setup, "rbac": cmd_rbac, "rules": cmd_rules, "mobile": cmd_mobile, "audit": cmd_audit,
+              "migrate": cmd_migrate}
     if a[0] == "bench":
         asyncio.run(cmd_bench(int(a[1]) if len(a) > 1 else 2000, int(a[2]) if len(a) > 2 else 3))
     elif a[0] == "all":
