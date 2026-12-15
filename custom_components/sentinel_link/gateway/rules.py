@@ -1,4 +1,4 @@
-"""The five S3 gateway rules (TEZ-640 S3 findings F2, F3, F4, F6, F9), as pure functions.
+"""The S3 gateway rules (TEZ-640 S3 findings F2, F3, F4, F6, F9) and R6 (TEZ-670 P3), as pure functions.
 
 Each has a contract test (tests/test_gateway_rules.py, and against real HA in tests/e2e_gateway.py).
 
@@ -7,9 +7,13 @@ R2 (F3) never forward an empty entity filter (HA reads an empty filter as "every
 R3 (F4) filter the logbook and history streams per event
 R4 (F6) resubscribe a scoped subscription when a registry changes  (diff here; the action is in session.py)
 R5 (F9) allow subscribe_events only for named event types          (policy.Allowlist.event_type_allowed)
+R6 (P3 Finding 3, allowlist 1.1 G-5) a scoped role may run a script or rule, or switch a rule on/off, only if
+   everything it acts on is in the member's scope and none of it needs the owner's confirmation
 """
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Callable, Iterable
 
 #: Substituted for an empty scoped filter. It must pass HA's entity-id validation (subscribe_entities, history and
@@ -132,3 +136,119 @@ def registry_event_visible(event_type: str, data: dict[str, Any], entity_ok: Cal
         did = data.get("device_id")
         return isinstance(did, str) and device_ok(did)
     return True
+
+
+# ---------------------------------------------------------------- R6
+#: Services that make a script or rule act (or able to act) on devices. Every script.* service counts
+#: (turn_on, toggle and the script's own service name).
+R6_AUTOMATION_SERVICES = frozenset({"trigger", "turn_on", "turn_off", "toggle"})
+_JINJA = re.compile(r"\{\{|\{%")
+R6_NOT_ALLOWED = "not_allowed"
+R6_CONFIRM = "confirmation_required"
+
+
+def r6_applies(domain: str, service: str) -> bool:
+    return domain == "script" or (domain == "automation" and service in R6_AUTOMATION_SERVICES)
+
+
+def r6_items(domain: str, service: str, targets: Iterable[str]) -> set[str]:
+    """The scripts/rules a call starts: its script/automation targets, plus `script.<name>` for a script's own
+    service (script.good_night runs script.good_night with no target)."""
+    items = {e for e in targets if e.split(".", 1)[0] == domain}
+    if domain == "script" and service not in ("turn_on", "turn_off", "toggle", "reload"):
+        items.add(f"script.{service}")
+    return items
+
+
+def r6_opaque(raw_config: Any) -> bool:
+    """True when the item's targets cannot be known in advance: templates anywhere, or a template rule from outside
+    the Tez catalog (its body is not checked here). Such items are refused for scoped roles."""
+    try:
+        blob = json.dumps(raw_config, default=str)
+    except (TypeError, ValueError):
+        return True
+    if _JINJA.search(blob):
+        return True
+    ub = raw_config.get("use_blueprint") if isinstance(raw_config, dict) else None
+    if isinstance(ub, dict) and not str(ub.get("path", "")).startswith("sentinel/"):
+        return True
+    return False
+
+
+def r6_all_domains(raw_config: Any) -> set[str] | None:
+    """Domains a config acts on with an "all" target (`entity_id: all`, `area_id: all`, ...): those calls touch every
+    entity of the action's domain, which HA's reference lists do not show. None when such a call is generic
+    (homeassistant.*) or has no clear domain: fail closed."""
+    out: set[str] = set()
+
+    def is_all(v: Any) -> bool:
+        vals = [v] if isinstance(v, str) else (v if isinstance(v, list) else [])
+        return any(isinstance(x, str) and x.lower() == "all" for x in vals)
+
+    def walk(x: Any) -> bool:
+        if isinstance(x, list):
+            return all(walk(y) for y in x)
+        if not isinstance(x, dict):
+            return True
+        svc = x.get("action", x.get("service"))
+        tgt = {**(x.get("data") if isinstance(x.get("data"), dict) else {}),
+               **(x.get("target") if isinstance(x.get("target"), dict) else {})}
+        if isinstance(svc, str) and any(is_all(tgt.get(k)) for k in TARGET_KEYS):
+            dom = svc.split(".", 1)[0] if "." in svc else ""
+            if not dom or dom == "homeassistant":
+                return False
+            out.add(dom)
+        return all(walk(v) for v in x.values())
+    return out if walk(raw_config) else None
+
+
+def r6_verdict(refs: Iterable[str], opaque: bool, ok: Callable[[str], bool],
+               needs_confirm: Callable[[str], bool]) -> str | None:
+    """R6: None = allowed. `refs` = every entity the script/rule references (HA's related-items search, scripts it
+    calls included, devices and areas expanded to their entities). Out of scope or unknowable -> not_allowed;
+    anything that needs the owner's confirmation (agent: locks, alarms, garage doors) -> confirmation_required."""
+    if opaque:
+        return R6_NOT_ALLOWED
+    refs = sorted(set(refs))
+    if any(not ok(e) for e in refs):
+        return R6_NOT_ALLOWED
+    if any(needs_confirm(e) for e in refs):
+        return R6_CONFIRM
+    return None
+
+
+def r6_collect(item: str, refs_of: Callable[[str], dict[str, Any] | None],
+               device_entities: Callable[[str], Iterable[str]], area_entities: Callable[[str], Iterable[str]],
+               domain_entities: Callable[[str], Iterable[str]] = lambda d: ()) -> tuple[set[str], bool]:
+    """Everything `item` (script.* / automation.* / scene.*) acts on, following the scripts, rules and scenes it
+    starts. refs_of(item) -> {"entities", "devices", "areas", "floors", "labels", "raw"} or None (unknown item).
+    -> (entity ids, opaque). Floor and label targets, unknown items and templates make it opaque (fail closed)."""
+    seen: set[str] = set()
+    ents: set[str] = set()
+    todo = [item]
+    while todo:
+        it = todo.pop()
+        if it in seen:
+            continue
+        seen.add(it)
+        r = refs_of(it)
+        if r is None:
+            return ents, True
+        if r.get("floors") or r.get("labels") or r6_opaque(r.get("raw")):
+            return ents, True
+        found = set(r.get("entities") or ())
+        all_doms = r6_all_domains(r.get("raw"))
+        if all_doms is None:
+            return ents, True
+        for dom in all_doms:
+            found |= set(domain_entities(dom))
+        for d in r.get("devices") or ():
+            found |= set(device_entities(d))
+        for a in r.get("areas") or ():
+            found |= set(area_entities(a))
+        for e in found:
+            ents.add(e)
+            if e.split(".", 1)[0] in ("script", "automation", "scene") and e not in seen:
+                todo.append(e)
+    ents -= {item}
+    return ents, False

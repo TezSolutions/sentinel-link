@@ -45,6 +45,78 @@ RECHECK_EVERY = 60.0   # the session re-reads the user, their member entry and t
 DENIED, HANDLED, PASS = "denied", "handled", "pass"
 
 
+# ---------------------------------------------------------------- R6 lookups (HA side; the decision is rules.r6_*)
+_R6_CACHE = "sentinel_link_gateway_r6"
+_R6_CLEAR_ON = ("entity_registry_updated", "device_registry_updated", "area_registry_updated", "automation_reloaded",
+                "script_reloaded", "scene_reloaded")
+
+
+def _r6_cache(hass: HomeAssistant) -> dict[str, tuple[frozenset[str], bool]]:
+    """item -> (entities, opaque); cleared when a registry changes or rules/routines/scenes reload."""
+    c = hass.data.get(_R6_CACHE)
+    if c is None:
+        c = hass.data[_R6_CACHE] = {}
+
+        @callback
+        def _clear(_ev: Any) -> None:
+            c.clear()
+        for ev in _R6_CLEAR_ON:
+            hass.bus.async_listen(ev, _clear)
+    return c
+
+
+def _r6_refs_of(hass: HomeAssistant, item: str) -> dict[str, Any] | None:
+    dom = item.split(".", 1)[0]
+    try:
+        if dom == "automation":
+            from homeassistant.components import automation as a
+            ent = hass.data[a.DATA_COMPONENT].get_entity(item) if a.DATA_COMPONENT in hass.data else None
+            if ent is None:
+                return None
+            return {"entities": a.entities_in_automation(hass, item), "devices": a.devices_in_automation(hass, item),
+                    "areas": a.areas_in_automation(hass, item), "floors": a.floors_in_automation(hass, item),
+                    "labels": a.labels_in_automation(hass, item), "raw": getattr(ent, "raw_config", None)}
+        if dom == "script":
+            from homeassistant.components import script as s
+            comp = hass.data.get(s.DOMAIN)
+            ent = comp.get_entity(item) if comp is not None else None
+            if ent is None:
+                return None
+            return {"entities": s.entities_in_script(hass, item), "devices": s.devices_in_script(hass, item),
+                    "areas": s.areas_in_script(hass, item), "floors": s.floors_in_script(hass, item),
+                    "labels": s.labels_in_script(hass, item), "raw": getattr(ent, "raw_config", None)}
+        if dom == "scene":
+            from homeassistant.components.homeassistant import scene as sc
+            if hass.states.get(item) is None:
+                return None
+            return {"entities": sc.entities_in_scene(hass, item), "raw": None}
+    except Exception:  # noqa: BLE001 - unknown -> fail closed
+        _LOGGER.debug("R6 lookup failed for %s", item, exc_info=True)
+        return None
+    return {"entities": [], "raw": None}
+
+
+def _r6_device_entities(hass: HomeAssistant, device_id: str) -> list[str]:
+    return [e.entity_id for e in er.async_entries_for_device(er.async_get(hass), device_id, include_disabled_entities=True)]
+
+
+def _r6_area_entities(hass: HomeAssistant, area_id: str) -> list[str]:
+    ereg, dreg = er.async_get(hass), dr.async_get(hass)
+    out = {e.entity_id for e in er.async_entries_for_area(ereg, area_id)}
+    for d in dr.async_entries_for_area(dreg, area_id):
+        out |= {e.entity_id for e in er.async_entries_for_device(ereg, d.id) if e.area_id in (None, area_id)}
+    return sorted(out)
+
+
+def r6_refs(hass: HomeAssistant, item: str) -> tuple[frozenset[str], bool]:
+    cache = _r6_cache(hass)
+    if item not in cache:
+        ents, opaque = R.r6_collect(item, lambda i: _r6_refs_of(hass, i), lambda d: _r6_device_entities(hass, d),
+                                    lambda a: _r6_area_entities(hass, a), hass.states.async_entity_ids)
+        cache[item] = (frozenset(ents), opaque)
+    return cache[item]
+
+
 class Scope:
     """Per-session entity scope cache; cleared when a registry changes."""
 
@@ -498,6 +570,20 @@ class GatewaySession:
                 text = ("This action needs the owner's confirmation." if err == P.CONFIRM
                         else f"Role {member.role} may not control {e.split('.', 1)[0]}.")
                 return (err, text, {**info, "target_domain": e.split(".", 1)[0]})
+        if R.r6_applies(domain, service):   # R6: what the script or rule itself acts on
+            for item in sorted(R.r6_items(domain, service, ents)):
+                refs, opaque = r6_refs(self.hass, item)
+
+                def needs_confirm(e: str) -> bool:
+                    st = self.hass.states.get(e)
+                    return P.may_control(member, e.split(".", 1)[0],
+                                         st.attributes.get("device_class") if st else None) == P.CONFIRM
+                verdict = R.r6_verdict(refs, opaque, scope.ok, needs_confirm)
+                if verdict == R.R6_CONFIRM:
+                    return (P.CONFIRM, "This action needs the owner's confirmation.", {**info, "r6": "confirm"})
+                if verdict is not None:
+                    return (P.NOT_ALLOWED, "This routine or rule acts on things outside your scope.",
+                            {**info, "r6": "opaque" if opaque else "scope"})
         return None
 
 
