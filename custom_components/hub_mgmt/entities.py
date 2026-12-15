@@ -23,6 +23,7 @@ from homeassistant.helpers import (
 from homeassistant.util import dt as dt_util
 
 from . import ent_util as eu
+from . import integ_util as iu
 
 DOMAIN = "hub_mgmt"
 _LOGGER = logging.getLogger(__name__)
@@ -105,7 +106,8 @@ def _device_row(hass: HomeAssistant, dev: dr.DeviceEntry, ereg: er.EntityRegistr
         "model": dev.model,
         "sw_version": dev.sw_version,
         "hw_version": dev.hw_version,
-        "integration": _integration(hass, dev),
+        "integration": (dom := _integration(hass, dev)),
+        "integration_name": iu.display_name(dom),
         "area_id": dev.area_id,
         "area": area.name if area else None,
         "entities": len(ents),
@@ -139,7 +141,7 @@ def ws_device_list(hass, connection, msg):
     if loose:
         rows.insert(0, {"id": NO_DEVICE, "name": "Entities without a device", "default_name": None, "manufacturer": None,
                         "model": "Helpers, templates and groups", "sw_version": None, "hw_version": None,
-                        "integration": "helpers", "area_id": None, "area": None, "entities": len(loose),
+                        "integration": "helpers", "integration_name": "Helpers", "area_id": None, "area": None, "entities": len(loose),
                         "available": True, "disabled": False, "battery": None, "via": None})
     connection.send_result(msg["id"], rows)
 
@@ -178,7 +180,7 @@ def ws_device_detail(hass, connection, msg):
         loose = _loose_entities(ereg)
         connection.send_result(msg["id"], {
             "id": NO_DEVICE, "name": "Entities without a device", "manufacturer": None, "model": "Helpers, templates and groups",
-            "integration": "helpers", "sw_version": None, "hw_version": None, "area_id": None, "area": None, "entities": len(loose),
+            "integration": "helpers", "integration_name": "Helpers", "sw_version": None, "hw_version": None, "area_id": None, "area": None, "entities": len(loose),
             "available": True, "disabled": False, "battery": None, "serial": None, "connections": [], "config_entry_titles": [],
             "removable": False, "pseudo": True,
             "entity_list": sorted((_entity_row(hass, e, role) for e in loose), key=lambda r: (r["disabled"], r["domain"], r["name"].lower()))})

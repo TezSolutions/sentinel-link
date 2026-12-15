@@ -21,6 +21,7 @@ from homeassistant.helpers import (
 )
 
 from . import area_util as au
+from . import ent_util as eu
 from .entities import NO_DEVICE, _audit, _cap, _ent_name, _role  # noqa: F401  (shared helpers)
 
 _LOGGER = logging.getLogger(__name__)
@@ -103,7 +104,7 @@ def ws_area_detail(hass, connection, msg):
         if d.entry_type == dr.DeviceEntryType.SERVICE or d.area_id != want:
             continue
         ents = er.async_entries_for_device(ereg, d.id)
-        devices.append({"id": d.id, "name": d.name_by_user or d.name or "Device", "manufacturer": d.manufacturer, "model": d.model,
+        devices.append({"id": d.id, "name": d.name_by_user or d.name or "Device", "manufacturer": eu.brand(d.manufacturer), "model": d.model,
                         "available": any((hass.states.get(e.entity_id) or 0) and hass.states.get(e.entity_id).state != "unavailable" for e in ents) or not ents,
                         "entities": len(ents), "labels": _label_names(hass, d.labels)})
     devices.sort(key=lambda x: x["name"].casefold())

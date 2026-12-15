@@ -44,7 +44,7 @@ async def main():
 
         st, d = await ws(adm, type="hub_mgmt/device_list"); devs = d["result"] if d.get("ok") else []
         ok("device_list returns devices", d.get("ok") and len(devs) > 0, d)
-        ok("device_list rows carry the fields the page needs", all({"id", "name", "integration", "available", "entities"} <= set(x) for x in devs))
+        ok("device_list rows carry the fields the page needs", all({"id", "name", "integration", "integration_name", "available", "entities"} <= set(x) for x in devs))
         ok("device_list hides service entries and secrets", not any("serial" in x or "identifiers" in x for x in devs))
 
         # a throwaway VIRTUAL switch (template helper) is the control target: the test never touches real hardware

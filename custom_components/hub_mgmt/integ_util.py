@@ -133,11 +133,16 @@ def clean_user_input(v: Any, depth: int = 0) -> Any:
     raise ValueError("Unsupported value")
 
 
+def display_name(domain: str) -> str:
+    """Name a person sees for an integration domain (the portal never shows raw ids; TEZ-617 G5 #8)."""
+    return DISPLAY_NAMES.get(domain) or (CATALOG_BY_DOMAIN.get(domain) or (domain, domain.replace("_", " ").title()))[1]
+
+
 def entry_view(domain: str, title: str, state: str, reason: Any, reauth: bool, devices: int, entities: int,
                supports_reconfigure: bool, entry_id: str, source: str, disabled: bool) -> dict[str, Any]:
     h = health(state, reauth)
     return {
-        "id": entry_id, "domain": domain, "name": DISPLAY_NAMES.get(domain) or (CATALOG_BY_DOMAIN.get(domain) or (domain, domain.replace("_", " ").title()))[1],
+        "id": entry_id, "domain": domain, "name": display_name(domain),
         "title": (title or "")[:80], "state": state, "health": h, "reason": clean_reason(reason) if not h["ok"] else None,
         "devices": devices, "entities": entities, "source": source, "disabled": disabled,
         "can_remove": can_remove(domain), "can_reload": can_reload(domain) and not disabled,

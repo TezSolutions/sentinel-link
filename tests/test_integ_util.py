@@ -131,3 +131,10 @@ def test_usb_port_view_hides_by_id_and_skips_non_usb():
     assert iu.usb_port_view("/dev/serial/by-id/usb-x", None, "1a86", "7523", None, None, None) is None
     w = iu.usb_port_view("/dev/ttyACM1", None, "0451", "16a8", "n/a", None, None)
     assert w["name"] == "Zigbee or Thread radio" and w["manufacturer"] is None and not w["in_use"]
+
+
+def test_display_name_never_shows_raw_ids():
+    assert iu.display_name("frigate") == "AINVR"
+    assert iu.display_name("some_vendor") == "Some Vendor"
+    for d, row in iu.CATALOG_BY_DOMAIN.items():
+        assert iu.display_name(d) == iu.DISPLAY_NAMES.get(d, row[1])
