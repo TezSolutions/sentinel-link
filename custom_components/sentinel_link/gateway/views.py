@@ -10,6 +10,7 @@
   PUT/DELETE      .../gateway/relay_credential                     owner, support (never returned)
   GET  /api/sentinel_link/v1/gateway/audit                         owner, support
   GET/DELETE      .../gateway/devices[/{webhook_id}]               own devices; owner: all
+  POST            .../gateway/phones/invites                       owner (TEZ-671: one-time "Add phone" code)
 """
 from __future__ import annotations
 
@@ -488,5 +489,7 @@ class DeviceView(_GwBase):
         return web.json_response({}, headers=_H)
 
 
+from . import phones as _phones  # noqa: E402 - phones builds its view on _GwBase above
+
 GATEWAY_VIEWS = (GatewayWebSocketView, RegistrationsView, WebhookProxyView, PushHookView, StatusView, MembersView,
-                 MemberView, SettingsView, RelayCredentialView, AuditView, DevicesView, DeviceView)
+                 MemberView, SettingsView, RelayCredentialView, AuditView, DevicesView, DeviceView, *_phones._views())

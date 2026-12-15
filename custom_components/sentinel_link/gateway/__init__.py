@@ -241,6 +241,9 @@ async def async_setup_gateway(hass: HomeAssistant, api: "ApiState") -> GatewaySt
     # the allowlist file is read in the executor: no blocking I/O on the event loop (HA flags it)
     gs = GatewayState(hass, api, await hass.async_add_executor_job(policy.Allowlist.load))
     await gs.async_load()
+    from .phones import ensure_client
+    if ensure_client(api.book):      # TEZ-671: the Home Sentinel app is registered on every hub
+        api.persist()
     hass.data[GW_DATA] = gs
     gs.start()
     api.token_listeners.append(gs.close_for_tokens)

@@ -1,0 +1,117 @@
+"""Home Sentinel phones (TEZ-671 P4, plan section 5.1): the built-in app registration and "Add phone" invites.
+
+  POST /api/sentinel_link/v1/gateway/phones/invites   owner: {"user_id"} -> one-time code + pairing QR
+
+An invite lets ONE household member sign in on ONE new phone without the owner's password: the owner shows
+the QR in the portal (People > Add phone), the phone scans it, pins the hub key from the QR and opens the
+sign-in page with ``invite=<code>``. The code is single use, lasts 10 minutes, is bound to that member, and
+only the Home Sentinel app may use it. Tez Support and Agent members can never get one (they have no phone
+role, plan section 9).
+
+The QR text must match Home Sentinel's ``Pairing.toQr`` / ``fromQr``: both sides test the same vectors.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any
+from urllib.parse import quote
+
+# Pure helpers import nothing from the package, so tests load this file on its own (like push.py, audit.py).
+API_PATH = "/api/sentinel_link/v1"
+OWNER, ADULT, CHILD, GUEST = "owner", "adult", "child", "guest"      # gateway/policy.py role names
+
+HS_CLIENT_ID = "in.tezsolutions.homesentinel"
+HS_CLIENT_NAME = "Home Sentinel"
+HS_REDIRECT = "in.tezsolutions.homesentinel://oauth"
+QR_SCHEME = "in.tezsolutions.homesentinel"
+INVITE_ROLES = frozenset({OWNER, ADULT, CHILD, GUEST})
+
+
+def ensure_client(book: Any) -> bool:
+    """Register the Home Sentinel app if it is missing or changed. Returns True when the book changed."""
+    c = book.clients.get(HS_CLIENT_ID)
+    if c and c.get("name") == HS_CLIENT_NAME and c.get("redirect_uris") == [HS_REDIRECT]:
+        return False
+    return not book.save_client(HS_CLIENT_ID, HS_CLIENT_NAME, [HS_REDIRECT])
+
+
+def _enc(s: str) -> str:
+    return quote(s, safe="-._~")
+
+
+def pair_qr(node_id: str, host: str, port: int, fp: str, *, fp2: str | None = None, remote: str | None = None,
+            code: str | None = None, api: str = API_PATH) -> str:
+    """Same field order and escaping as the app's Pairing.toQr."""
+    q = f"{QR_SCHEME}://pair?id={_enc(node_id)}&h={_enc(host)}&p={int(port)}&fp={_enc(fp)}"
+    if fp2:
+        q += f"&fp2={_enc(fp2)}"
+    if remote:
+        q += f"&r={_enc(remote)}"
+    if code:
+        q += f"&c={_enc(code)}"
+    return q + f"&api={_enc(api)}"
+
+
+def invite_target_error(member: Any, user: Any) -> str | None:
+    """Why this hub user cannot get a phone invite, or None."""
+    if user is None or not getattr(user, "is_active", False):
+        return "no active hub user with that id"
+    if getattr(user, "system_generated", False):
+        return "system users cannot have a phone"
+    if member is None or member.role not in INVITE_ROLES:
+        return "only owner, adult, child and guest members can have a phone"
+    return None
+
+
+def advertised(hass: Any) -> dict[str, Any] | None:
+    """What the hub advertises on the LAN now (address, pins), or None when discovery is off."""
+    from ..api import discovery
+    ad = hass.data.get(discovery._DATA_KEY)   # noqa: SLF001 - same package
+    if ad is None or not ad.addrs or not ad.fp:
+        return None
+    return {"node_id": ad.node_id, "host": ad.addrs[0], "port": discovery.PORT, "fp": ad.fp, "fp2": getattr(ad, "fp2", None)}
+
+
+def _views() -> list[type]:
+    from aiohttp import web
+
+    from ..api import discovery
+    from .views import _GwBase, _err, _H, _read
+
+    class PhoneInvitesView(_GwBase):
+        url = "/api/sentinel_link/v1/gateway/phones/invites"
+        name = "api:sentinel_link:gateway:phones:invites"
+
+        async def post(self, request):
+            c = await self._ctx(request, frozenset({OWNER}))
+            if isinstance(c, web.Response):
+                return c
+            hass, gs, user, _member, _rec = c
+            raw = await _read(request, 4096)
+            try:
+                import json
+                b = json.loads(raw or b"")
+            except ValueError:
+                b = None
+            if not isinstance(b, dict) or not isinstance(b.get("user_id"), str):
+                return _err(400, "invalid_body", "Body must be {\"user_id\": \"...\"}")
+            target = await hass.auth.async_get_user(b["user_id"])
+            why = invite_target_error(gs.member_for(target) if target else None, target)
+            if why:
+                return _err(400, "not_allowed", why)
+            ad = advertised(hass)
+            if ad is None:
+                return _err(409, "not_advertised", "The hub is not advertising on the LAN yet (no address or key): try again in a minute")
+            st = gs.api
+            ensure_client(st.book)
+            code, exp = st.book.new_invite(target.id, user.id)
+            remote = None   # the hub's public name arrives with the control-tower SNI route (plan step 12)
+            gs.log(actor_id=user.id, actor=user.name, role=_member.role, kind="admin", command="gateway/phones/invites",
+                   result="ok", detail={"user_id": target.id})
+            return web.json_response({
+                "user_id": target.id, "expires_at": exp, "expires_in": int(exp - time.time()),
+                "qr": pair_qr(ad["node_id"], ad["host"], ad["port"], ad["fp"], fp2=ad["fp2"], remote=remote, code=code),
+                "short_pin": discovery.short_pin(ad["fp"]), "host": ad["host"],
+            }, headers=_H)
+
+    return [PhoneInvitesView]
