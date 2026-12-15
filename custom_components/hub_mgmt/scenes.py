@@ -17,6 +17,7 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.helpers import area_registry as ar, entity_registry as er
 
+from . import rule_store as rs
 from . import scene_util as su
 from .entities import _audit, _cap
 
@@ -37,13 +38,35 @@ def _read(path: str) -> list[dict[str, Any]]:
     return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
 
 
-def _write(path: str, items: list[dict[str, Any]]) -> None:
+def _write(path: str, items: Any) -> None:
     from homeassistant.util.file import write_utf8_file_atomic
     from homeassistant.util.yaml import dump
+    rs.pre_p3_copy(os.path.dirname(path))   # once per node, before the first write by 0.15.0 (plan 5)
     if os.path.exists(path):
         with open(path, encoding="utf-8") as src, open(path + ".portal-bak", "w", encoding="utf-8") as dst:
             dst.write(src.read())
     write_utf8_file_atomic(path, dump(items))
+
+
+_ADOPTED = "hub_mgmt_scene_adopted"
+
+
+async def _adopted(hass) -> set[str]:
+    """Ids of HA-UI scenes the owner adopted (editable here from then on, plan 5)."""
+    if _ADOPTED not in hass.data:
+        from homeassistant.helpers.storage import Store
+        st = Store(hass, 1, "hub_mgmt.scene_adopted")
+        hass.data[_ADOPTED] = (st, set((await st.async_load() or {}).get("ids", [])))
+    return hass.data[_ADOPTED][1]
+
+
+async def _save_adopted(hass) -> None:
+    st, ids = hass.data[_ADOPTED]
+    await st.async_save({"ids": sorted(ids)})
+
+
+def _editable(sid: str, adopted: set[str]) -> bool:
+    return str(sid).startswith(su.PREFIX) or sid in adopted
 
 
 def _scene_eid(hass, sid: str) -> str | None:
@@ -83,9 +106,10 @@ async def ws_scene_list(hass, connection, msg):
     scenes = await hass.async_add_executor_job(_read, sp)
     autos = await hass.async_add_executor_job(_read, ap)
     names = _scene_names(hass, scenes)
+    adopted = await _adopted(hass)
     sc = []
     for c in scenes:
-        v = su.scene_view(c)
+        v = su.scene_view(c, adopted)
         v["entity_id"] = _scene_eid(hass, v["id"])
         sc.append(v)
     rules = []
@@ -167,7 +191,7 @@ async def ws_scene_save(hass, connection, msg):
         sid = msg.get("scene_id")
         if sid:
             idx = next((i for i, c in enumerate(items) if c.get("id") == sid), None)
-            if idx is None or not str(sid).startswith(su.PREFIX):
+            if idx is None or not _editable(sid, await _adopted(hass)):
                 connection.send_error(msg["id"], "forbidden" if idx is not None else "not_found", "That scene cannot be edited here")
                 return
         elif sum(1 for c in items if str(c.get("id", "")).startswith(su.PREFIX)) >= su.MAX_SCENES:
@@ -200,7 +224,7 @@ async def ws_scene_delete(hass, connection, msg):
     sp, ap = _paths(hass)
     async with _LOCK:
         items = await hass.async_add_executor_job(_read, sp)
-        if not sid.startswith(su.PREFIX) or not any(c.get("id") == sid for c in items):
+        if not _editable(sid, await _adopted(hass)) or not any(c.get("id") == sid for c in items):
             connection.send_error(msg["id"], "not_found", "That scene cannot be removed here")
             return
         eid = _scene_eid(hass, sid)
@@ -211,6 +235,9 @@ async def ws_scene_delete(hass, connection, msg):
             return
         await hass.async_add_executor_job(_write, sp, [c for c in items if c.get("id") != sid])
         await _reload(hass, "scene")
+        if sid in await _adopted(hass):
+            (await _adopted(hass)).discard(sid)
+            await _save_adopted(hass)
         if eid and er.async_get(hass).async_get(eid):
             er.async_get(hass).async_remove(eid)
     _audit(hass, connection.user, "scene_delete", sid, "ok")
@@ -342,5 +369,123 @@ async def ws_rule_run(hass, connection, msg):
     connection.send_result(msg["id"], {"ok": True})
 
 
-COMMANDS = (ws_scene_list, ws_scene_candidates, ws_scene_capture, ws_scene_save, ws_scene_delete, ws_scene_activate,
+# ---------------------------------------------------------------- P3 (TEZ-670 plan rev 1, 2.2 and 5): adopt and preview
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/scene_adopt", vol.Required("scene_id"): str,
+                                  vol.Optional("dry_run", default=True): bool})
+@websocket_api.async_response
+@_cap("automate", "Not allowed to adopt scenes")
+async def ws_scene_adopt(hass, connection, msg):
+    """Make a scene made in the HA UI editable here. dry_run -> {entities} (what it will hold); then writes the
+    catalog values under the same id (entity id and history stay). Refused when a value that matters would be lost."""
+    from .inventory_util import load_builtin
+    sid = msg["scene_id"]
+    sp, _ = _paths(hass)
+    async with _LOCK:
+        items = await hass.async_add_executor_job(_read, sp)
+        cur = next((c for c in items if str(c.get("id", "")) == sid), None)
+        adopted = await _adopted(hass)
+        if cur is None or sid in load_builtin():
+            connection.send_error(msg["id"], "not_found", "not_found")
+            return
+        if _editable(sid, adopted):
+            connection.send_error(msg["id"], "already_editable", "already_editable")
+            return
+        ents, reason = su.adoptable(cur)
+        if ents is None:
+            connection.send_error(msg["id"], "not_adoptable", reason)
+            return
+        if msg["dry_run"]:
+            connection.send_result(msg["id"], {"entities": ents, "adopted": False})
+            return
+        try:
+            name = su.clean_name(str(cur.get("name") or sid)[:su.NAME_MAX])
+        except su.Invalid:
+            name = sid[:su.NAME_MAX]
+        cfg = su.scene_config(sid, name, ents)
+        await hass.async_add_executor_job(_write, sp, [cfg if c is cur else c for c in items])
+        try:
+            await _reload(hass, "scene")
+        except Exception:  # noqa: BLE001
+            await hass.async_add_executor_job(_write, sp, items)
+            await _reload(hass, "scene")
+            connection.send_error(msg["id"], "rejected", "rejected")
+            return
+        adopted.add(sid)
+        await _save_adopted(hass)
+    _audit(hass, connection.user, "scene_adopt", sid, "ok", {"entities": len(ents)})
+    connection.send_result(msg["id"], {"entities": ents, "adopted": True})
+
+
+_PREVIEW = "hub_mgmt_scene_preview"
+PREVIEW_S = 600
+
+
+async def _restore(hass, uid: str) -> bool:
+    prev = hass.data.get(_PREVIEW, {}).pop(uid, None)
+    if not prev:
+        return False
+    if prev.get("cancel"):
+        prev["cancel"]()
+    if prev["snapshot"]:
+        try:
+            await hass.services.async_call("scene", "apply", {"entities": prev["snapshot"]}, blocking=True)
+        except Exception:  # noqa: BLE001
+            _LOGGER.info("scene preview restore failed", exc_info=True)
+    return True
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/scene_preview", vol.Required("entities"): dict})
+@websocket_api.async_response
+@_scenes
+async def ws_scene_preview(hass, connection, msg):
+    """Apply scene values now (scene.apply) and remember what the devices were doing, for scene_preview_end.
+    One preview per user; it undoes itself after 10 minutes."""
+    try:
+        ents = su.clean_scene_entities(msg["entities"])
+    except su.Invalid as err:
+        connection.send_error(msg["id"], "invalid", str(err))
+        return
+    for eid in ents:
+        if hass.states.get(eid) is None:
+            connection.send_error(msg["id"], "invalid", f"{eid} is not available on this node")
+            return
+    uid = connection.user.id
+    previews = hass.data.setdefault(_PREVIEW, {})
+    prev = previews.get(uid)
+    snap = dict(prev["snapshot"]) if prev else {}
+    for eid in ents:
+        if eid not in snap:
+            st = hass.states.get(eid)
+            c = su.capture(eid.split(".", 1)[0], st.state, dict(st.attributes))
+            if c is not None:
+                snap[eid] = c
+    if prev and prev.get("cancel"):
+        prev["cancel"]()
+    from homeassistant.helpers.event import async_call_later
+
+    async def _expire(_now) -> None:
+        await _restore(hass, uid)
+    previews[uid] = {"snapshot": snap, "cancel": async_call_later(hass, PREVIEW_S, _expire)}
+    try:
+        await hass.services.async_call("scene", "apply", {"entities": ents}, blocking=True, context=connection.context(msg))
+    except Exception:  # noqa: BLE001
+        _LOGGER.info("scene preview failed", exc_info=True)
+        await _restore(hass, uid)
+        connection.send_error(msg["id"], "failed", "failed")
+        return
+    _audit(hass, connection.user, "scene_preview", "-", "ok", {"entities": len(ents)})
+    connection.send_result(msg["id"], {"ok": True, "undo_after_s": PREVIEW_S})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/scene_preview_end"})
+@websocket_api.async_response
+@_scenes
+async def ws_scene_preview_end(hass, connection, msg):
+    """Put the previewed devices back the way they were."""
+    done = await _restore(hass, connection.user.id)
+    connection.send_result(msg["id"], {"restored": done})
+
+
+COMMANDS = (ws_scene_adopt, ws_scene_preview, ws_scene_preview_end, ws_scene_list, ws_scene_candidates, ws_scene_capture, ws_scene_save, ws_scene_delete, ws_scene_activate,
             ws_rule_save, ws_rule_delete, ws_rule_set_enabled, ws_rule_run)
