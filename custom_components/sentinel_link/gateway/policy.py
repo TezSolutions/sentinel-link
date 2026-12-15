@@ -199,6 +199,7 @@ class Allowlist:
     event_types: dict[str, frozenset[str]]
     scoped_event_types: frozenset[str]
     version: str = ""
+    prefix_allow: frozenset[str] = frozenset()   # exact types served although a refused prefix matches (1.1: blueprint/list)
     active: bool = True          # False when the running HA version is not one this allowlist was checked against
     gates: dict[str, bool] = field(default_factory=dict)
 
@@ -210,7 +211,8 @@ class Allowlist:
         return cls(commands=d["commands"], refused=frozenset(d["refused"]),
                    refused_prefixes=tuple(d["refused_prefixes"]), ha_versions=tuple(d["ha_versions"]),
                    event_types={r: frozenset(v) for r, v in d["event_types"].items()},
-                   scoped_event_types=frozenset(d.get("scoped_event_types") or ()), version=d.get("version", ""))
+                   scoped_event_types=frozenset(d.get("scoped_event_types") or ()), version=d.get("version", ""),
+                   prefix_allow=frozenset(d.get("refused_prefix_allow") or ()))
 
     def for_ha(self, ha_version: str) -> "Allowlist":
         """Versioned per HA release: on an HA version the allowlist was not checked against, only plumbing passes."""
@@ -218,7 +220,9 @@ class Allowlist:
         return self
 
     def is_refused(self, msg_type: str) -> bool:
-        return msg_type in self.refused or any(msg_type.startswith(p) for p in self.refused_prefixes)
+        if msg_type in self.refused:
+            return True
+        return msg_type not in self.prefix_allow and any(msg_type.startswith(p) for p in self.refused_prefixes)
 
     def command_class(self, msg_type: str) -> str | None:
         if self.is_refused(msg_type):

@@ -1,20 +1,23 @@
 {
- "version": "1.0",
+ "version": "1.1",
  "ha_versions": [
   "2026.11.3",
   "2026.12.1"
  ],
- "source": "TEZ-640 S3 capture (17 scenarios, 83 commands) + v0; G1 decisions 3 and 4 (1 Dec 2026)",
+ "source": "TEZ-640 S3 capture (17 scenarios, 83 commands) + v0; G1 decisions 3 and 4 (1 Dec 2026); TEZ-673 P3-0 capture on HA 2026.12.1 (dynamic editor capture, 993 WS/REST events, + frontend bundle); TEZ-670 plan rev 1 section 3.4 G-1 ... G-7 (15 Dec 2026)",
  "counts": {
-  "commands": 82,
+  "commands": 80,
   "plumbing": 3,
   "app": 2,
-  "refused": 3
+  "refused": 6
  },
  "refused": {
+  "blueprint/import": "Blueprints (P3 G-4: outside fetch)",
   "cloud/status": "Cloud (excluded)",
   "cloud/subscribe_events": "Cloud (excluded)",
-  "http/config": "Unmapped"
+  "condition_platforms/subscribe": "Automations (P3 G-3: not used)",
+  "http/config": "Unmapped",
+  "trigger_platforms/subscribe": "Automations (P3 G-3: not used)"
  },
  "refused_prefixes": [
   "cloud/",
@@ -25,7 +28,8 @@
   "assist_pipeline/",
   "conversation/",
   "homeassistant/expose_",
-  "wyoming/"
+  "wyoming/",
+  "blueprint/"
  ],
  "event_types": {
   "owner": [
@@ -224,13 +228,11 @@
    "class": "admin_read",
    "roles": [
     "owner",
-    "support",
-    "adult",
-    "agent"
+    "support"
    ],
    "phase": "P3",
    "row": "Blueprints",
-   "source": "s3-capture"
+   "source": "s3-capture+p3-0"
   },
   "brands/access_token": {
    "class": "admin_read",
@@ -268,16 +270,6 @@
    "phase": "P2",
    "row": "Devices and entities",
    "source": "s3-v0"
-  },
-  "condition_platforms/subscribe": {
-   "class": "admin_read",
-   "roles": [
-    "owner",
-    "support"
-   ],
-   "phase": "unreviewed",
-   "row": "Unmapped (G1 decision 4)",
-   "source": "s3-capture"
   },
   "config/area_registry/list": {
    "class": "read",
@@ -1121,35 +1113,21 @@
    "class": "admin_read",
    "roles": [
     "owner",
-    "support",
-    "adult",
-    "agent"
+    "support"
    ],
    "phase": "P3",
    "row": "Automations",
-   "source": "s3-capture"
+   "source": "s3-capture+p3-0"
   },
   "trace/list": {
    "class": "admin_read",
    "roles": [
     "owner",
-    "support",
-    "adult",
-    "agent"
+    "support"
    ],
    "phase": "P3",
    "row": "Automations",
-   "source": "s3-capture"
-  },
-  "trigger_platforms/subscribe": {
-   "class": "admin_read",
-   "roles": [
-    "owner",
-    "support"
-   ],
-   "phase": "unreviewed",
-   "row": "Unmapped (G1 decision 4)",
-   "source": "s3-capture"
+   "source": "s3-capture+p3-0"
   },
   "unsubscribe_events": {
    "class": "plumb",
@@ -1191,9 +1169,9 @@
     "owner",
     "support"
    ],
-   "phase": "P2",
+   "phase": "P3",
    "row": "Automations",
-   "source": "s3-v0"
+   "source": "s3-v0+p3-0"
   },
   "zone/list": {
    "class": "admin_read",
@@ -1207,5 +1185,8 @@
    "row": "Users, persons, zones",
    "source": "s3-capture"
   }
- }
+ },
+ "refused_prefix_allow": [
+  "blueprint/list"
+ ]
 }
