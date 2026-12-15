@@ -449,7 +449,7 @@ def build_trigger(b: dict[str, Any]) -> dict[str, Any]:
         if a["offset_min"]:
             t["offset"] = hms(a["offset_min"] * 60)
     else:
-        raise Invalid("unknown_block", key=k)
+        raise Invalid("unknown_block", block=k)
     return _emit_common(b, t, trigger=True)
 
 
@@ -567,7 +567,7 @@ def build_condition(b: dict[str, Any]) -> dict[str, Any]:
         c = {"condition": {"all_of": "and", "any_of": "or", "not": "not"}[k],
              "conditions": [build_condition(x) for x in b["children"]]}
     else:
-        raise Invalid("unknown_block", key=k)
+        raise Invalid("unknown_block", block=k)
     return _emit_common(b, c)
 
 
@@ -798,7 +798,7 @@ def build_action(b: dict[str, Any], device_cmds: dict[str, dict[str, tuple]]) ->
     elif k == "stop":
         x = {"stop": a.get("reason", "")}
     else:
-        raise Invalid("unknown_block", key=k)
+        raise Invalid("unknown_block", block=k)
     return _emit_common(b, x)
 
 
