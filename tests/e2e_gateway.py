@@ -868,7 +868,30 @@ async def cmd_mobile() -> None:
         d2 = await dropped()
         check("no relay credential: refused by the hook, nothing sent", d2 == d1 + 1 and len(relay.got) == n0,
               f"dropped {d1}->{d2}, relay {n0}->{len(relay.got)}")
-        await rest(s, "PUT", "/relay_credential", lt["owner"], {"credential": cred})
+        # TEZ-671 plan 7.2: tez-update writes the credential file on the host and calls the admin-only reload service
+        async def cred_loaded() -> bool | None:
+            _, b = await rest(s, "GET", "/status", lt["owner"])
+            return (b or {}).get("relay_credential")
+        cred_file = "/gw/node/config/.storage/sentinel_link.relay_credential"
+        fd = os.open(cred_file + ".e2e", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(cred + "\n")
+        os.replace(cred_file + ".e2e", cred_file)
+        check("file written on the host: not loaded before the reload", await cred_loaded() is False)
+        users = _load("users.json", {})
+        adult_ha = await ha_refresh(s, users["adult"]["refresh_token"])
+        (r,) = await native_cmds(s, adult_ha, [{"type": "call_service", "domain": "sentinel_link",
+                                                "service": "relay_credential_reload"}])
+        check("relay_credential_reload refused for a non-admin hub user", not r.get("success") and code(r) == "unauthorized"
+              and await cred_loaded() is False, code(r))
+        (r,) = await native_cmds(s, await owner_ha(s), [{"type": "call_service", "domain": "sentinel_link",
+                                                         "service": "relay_credential_reload"}])
+        check("relay_credential_reload by an admin loads the file, no restart", r.get("success") and await cred_loaded() is True,
+              code(r))
+        n0 = len(relay.got)
+        r = await ow.call({"type": "call_service", "domain": "notify", "service": svc_name, "service_data": {"message": "reloaded"}})
+        check("after the reload a push reaches the relay with the credential", await relay.wait(n0 + 1, 10)
+              and relay.got[-1].get("auth") == f"Bearer {cred}", relay.got[-1].get("auth", "")[:20] if relay.got else None)
         # push hook is loopback + secret path only
         st, _ = await rest(s, "POST", f"{BASE}/api/sentinel_link/v1/gateway/push/not-a-hook", None, {"message": "x"})
         check("unknown push hook -> 404", st == 404, st)

@@ -193,6 +193,12 @@ class GatewayState:
         await self.hass.async_add_executor_job(self._write_credential, value)
         self.relay_credential = value
 
+    async def reload_credential(self) -> bool:
+        """Re-read RELAY_CRED_FILE (tez-update relay-credential writes it on the host, then calls the admin service
+        sentinel_link.relay_credential_reload). Returns whether a valid credential is now loaded."""
+        self.relay_credential = await self.hass.async_add_executor_job(self._read_credential)
+        return self.relay_credential is not None
+
     # ------------------------------------------------------------------ push
     async def _push_worker(self) -> None:
         session = async_get_clientsession(self.hass)
@@ -253,7 +259,34 @@ async def async_setup_gateway(hass: HomeAssistant, api: "ApiState") -> GatewaySt
     hass.data[GW_DATA] = gs
     gs.start()
     api.token_listeners.append(gs.close_for_tokens)
+    _register_services(hass)
     return gs
+
+
+SERVICE_RELAY_CRED_RELOAD = "relay_credential_reload"
+
+
+def _register_services(hass: HomeAssistant) -> None:
+    """sentinel_link.relay_credential_reload: admin users only (the tez-update account). The credential itself never
+    passes through a service call or the event bus; the host writes the file and this only re-reads it."""
+    if hass.services.has_service("sentinel_link", SERVICE_RELAY_CRED_RELOAD):
+        return
+    from homeassistant.core import ServiceCall
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers.service import async_register_admin_service
+
+    async def _reload(call: ServiceCall) -> None:
+        gs = get(hass)
+        if gs is None:
+            raise HomeAssistantError("Sentinel gateway is not running")
+        had = gs.relay_credential is not None
+        ok = await gs.reload_credential()
+        user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None
+        gs.log(actor_id=user.id if user else None, actor=user.name if user else None, role=None, kind="admin",
+               command="gateway/relay_credential/reload",
+               result="ok" if ok else ("removed" if had else "missing"))
+
+    async_register_admin_service(hass, "sentinel_link", SERVICE_RELAY_CRED_RELOAD, _reload)
 
 
 async def async_unload_gateway(hass: HomeAssistant) -> None:
