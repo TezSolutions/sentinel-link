@@ -140,7 +140,8 @@ def load_builtin(here: str | None = None) -> frozenset[str]:
     return frozenset(d.get("automations", []) + d.get("scripts", []) + d.get("scenes", []))
 
 
-def inventory_dir(conf: str, ids: bool = False) -> dict[str, Any]:
+def inventory_dir(conf: str, ids: bool = False, device_cmds: dict[str, dict[str, tuple]] | None = None
+                  ) -> dict[str, Any]:
     cfg = _read_yaml(os.path.join(conf, "configuration.yaml")) or {}
     yaml_helpers = {t: cfg.get(t) for t in HELPER_TYPES if isinstance(cfg, dict) and cfg.get(t)}
     storage = {}
@@ -153,7 +154,8 @@ def inventory_dir(conf: str, ids: bool = False) -> dict[str, Any]:
                      scripts=_read_yaml(os.path.join(conf, "scripts.yaml")) or {},
                      scenes=_read_yaml(os.path.join(conf, "scenes.yaml")) or [],
                      yaml_helpers=yaml_helpers, helper_storage=storage, entry_domains=domains,
-                     builtin_ids=load_builtin(), device_cmds=load_device_cmds(), ids=ids)
+                     builtin_ids=load_builtin(), device_cmds=device_cmds if device_cmds is not None else load_device_cmds(),
+                     ids=ids)
 
 
 if __name__ == "__main__":

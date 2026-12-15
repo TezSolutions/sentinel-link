@@ -117,3 +117,11 @@ def test_new_commands_role_matrix():
         assert allowed(role, "hub_mgmt/activity"), role
     for role in ("manager", "operator", "viewer", "user"):      # API-only roles never reach portal commands
         assert not any(allowed(role, c) for c in NEW_CMDS), role
+
+
+def test_p3_automate_cap_split():   # TEZ-670 plan rev 1 section 3.3, D-P3-2 / D-P3-3
+    assert sorted(r for r, c in CAPS.items() if "automate" in c) == ["admin", "installer", "superadmin"]
+    assert "automate" not in CAPS["homeowner"] and "scenes" in CAPS["homeowner"]   # members keep today's scenes and rules
+    inv = (pathlib.Path(__file__).resolve().parents[1] / "custom_components/hub_mgmt/automations.py").read_text()
+    # migration report: owner + Tez support only, although installers have `automate`
+    assert 'role not in ("admin", "superadmin")' in inv and "@_automate" in inv
