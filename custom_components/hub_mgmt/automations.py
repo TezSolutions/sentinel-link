@@ -163,6 +163,7 @@ async def ws_automation_list(hass, connection, msg):
     caps = _caps(hass, connection.user)
     _, ap = sc._paths(hass)
     items = await hass.async_add_executor_job(sc._read, ap)
+    from .template_util import template_of
     out, counts = [], {"total": 0, "editable": 0, "support_only": 0}
     for c in items:
         rid = str(c.get("id", ""))
@@ -179,11 +180,12 @@ async def ws_automation_list(hass, connection, msg):
                     "enabled": (st.state != "off") if st else None,
                     "last_run": st.attributes.get("last_triggered") if st else None,
                     "kind": rs.KIND[cls], "summary": rs.summary(model) if model else None,
-                    "editable": model is not None and rs.may_change(cls, model, caps),
-                    "full_editor": bool(model and am.needs_automate(model))})
+                    "template": (tpl := template_of(c)) and tpl["id"],
+                    "editable": (model is not None or bool(tpl)) and rs.may_change(cls, model, caps),
+                    "full_editor": bool(model and am.needs_automate(model)) or bool(tpl)})
         if cls != "E":
             counts["total"] += 1
-            counts["editable" if cls in ("A", "B", "C") else "support_only"] += 1
+            counts["editable" if cls in ("A", "B") or (cls == "C" and tpl) else "support_only"] += 1
     out.sort(key=lambda x: (x["kind"] == "builtin", x["name"].casefold()))
     connection.send_result(msg["id"], {"items": out, "counts": counts,
                                        "limits": {"rules": rs.MAX_RULES, "blocks": am.MAX_BLOCKS}})
@@ -200,9 +202,14 @@ async def ws_automation_get(hass, connection, msg):
         return
     _items, cfg, cls, model, eid = found
     caps = _caps(hass, connection.user)
+    from .template_util import template_of
+    tpl = template_of(cfg) if cls == "C" else None
+    if tpl is not None:
+        model = {"v": am.MODEL_V, "name": str(cfg.get("alias") or msg["rule_id"]), "template": tpl}
     connection.send_result(msg["id"], {"id": msg["rule_id"], "entity_id": eid, "kind": rs.KIND[cls], "rev": rs.rev(cfg),
                                        "model": model, "editable": model is not None and rs.may_change(cls, model, caps),
-                                       "name": model["name"] if model else str(cfg.get("alias") or msg["rule_id"])})
+                                       "name": model["name"] if model else str(cfg.get("alias") or msg["rule_id"]),
+                                       "ha_default_template": cls == "C" and tpl is None})
 
 
 @websocket_api.websocket_command({
@@ -214,6 +221,10 @@ async def ws_automation_get(hass, connection, msg):
 async def ws_automation_save(hass, connection, msg):
     """Model -> catalog builder -> HA's validator in-process -> automations.yaml under the shared lock -> reload;
     rolled back when the hub does not load it. Members may save simple rules only (re-checked here, plan 3.3)."""
+    if "template" in msg["model"]:
+        from .templates import save_rule
+        await save_rule(hass, connection, msg)
+        return
     cmds = _device_cmds()
     caps = _caps(hass, connection.user)
     try:

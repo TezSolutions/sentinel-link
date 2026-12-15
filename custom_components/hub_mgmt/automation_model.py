@@ -508,7 +508,7 @@ def parse_condition(c: Any, depth: int = 0) -> dict[str, Any]:
             if st not in ("home", "not_home"):
                 raise NoFit("presence_state")
             blk.update(key="presence_is", args={"entity_id": eid, "state": st})
-        elif dom in HELPER_DOMAINS:
+        elif dom in HELPER_DOMAINS or dom in ("schedule", "timer"):   # all nine virtual-device types (D-P3-5)
             blk.update(key="helper_is", args={"entity_id": eid, "state": st})
         elif dom in NOT_DEVICE:
             raise NoFit("entity_domain")

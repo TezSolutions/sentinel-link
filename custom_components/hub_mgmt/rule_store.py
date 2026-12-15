@@ -200,7 +200,7 @@ CATALOG: dict[str, dict[str, tuple[tuple[str, ...] | None, bool]]] = {
     "only_if": {
         "time_window": (None, True), "days": (None, False), "sun_window": (None, False), "state_is": ("device", False),
         "numeric_is": ("sensor", False), "presence_is": (am.PRESENCE_DOMAINS, False),
-        "helper_is": (am.HELPER_DOMAINS, False), "all_of": (None, False), "any_of": (None, False), "not": (None, False),
+        "helper_is": (am.HELPER_DOMAINS + ("schedule", "timer"), False), "all_of": (None, False), "any_of": (None, False), "not": (None, False),
     },
     "then": {
         "device": ("device", True), "scene": (("scene",), True), "routine": (("script",), False), "wait": (None, False),

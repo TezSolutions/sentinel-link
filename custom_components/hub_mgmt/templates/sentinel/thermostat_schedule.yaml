@@ -1,0 +1,41 @@
+blueprint:
+  name: Thermostat schedule
+  description: Follow a weekly schedule, with one temperature inside the schedule and another outside it.
+  domain: automation
+  author: Tez Solutions
+  input:
+    schedule:
+      name: Weekly schedule
+      selector: {entity: {filter: [{domain: schedule}]}}
+    climate:
+      name: Thermostat or AC
+      selector: {entity: {filter: [{domain: climate}]}}
+    temp_on:
+      name: Temperature in schedule
+      default: 24
+      selector: {number: {min: 10, max: 32, step: 0.5}}
+    temp_off:
+      name: Temperature outside schedule
+      default: 28
+      selector: {number: {min: 10, max: 32, step: 0.5}}
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: !input schedule
+    to: "on"
+  - trigger: state
+    entity_id: !input schedule
+    to: "off"
+actions:
+  - if:
+      - condition: state
+        entity_id: !input schedule
+        state: "on"
+    then:
+      - action: climate.set_temperature
+        target: {entity_id: !input climate}
+        data: {temperature: !input temp_on}
+    else:
+      - action: climate.set_temperature
+        target: {entity_id: !input climate}
+        data: {temperature: !input temp_off}

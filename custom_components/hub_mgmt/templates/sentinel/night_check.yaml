@@ -1,0 +1,27 @@
+blueprint:
+  name: Night check
+  description: At a set time, send a notification if a lock is still unlocked.
+  domain: automation
+  author: Tez Solutions
+  input:
+    at:
+      name: Time
+      default: "22:30:00"
+      selector: {time: {}}
+    lock:
+      name: Lock
+      selector: {entity: {filter: [{domain: lock}]}}
+    message:
+      name: Message
+      selector: {text: {}}
+triggers:
+  - trigger: time
+    at: !input at
+actions:
+  - if:
+      - condition: state
+        entity_id: !input lock
+        state: unlocked
+    then:
+      - action: persistent_notification.create
+        data: {message: !input message}

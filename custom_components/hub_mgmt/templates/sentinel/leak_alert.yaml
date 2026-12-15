@@ -1,0 +1,19 @@
+blueprint:
+  name: Leak alert
+  description: Send a notification when a leak sensor detects water.
+  domain: automation
+  author: Tez Solutions
+  input:
+    leak:
+      name: Leak sensor
+      selector: {entity: {filter: [{domain: binary_sensor, device_class: [moisture]}]}}
+    message:
+      name: Message
+      selector: {text: {}}
+triggers:
+  - trigger: state
+    entity_id: !input leak
+    to: "on"
+actions:
+  - action: persistent_notification.create
+    data: {message: !input message}

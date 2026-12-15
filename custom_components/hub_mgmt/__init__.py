@@ -41,7 +41,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from . import logins as logins_cmds
-from . import agent, user_api, activity, areas, automations, debug, entities, integrations, notices, scenes, setup, system, training, user_util, users, vdevices
+from . import agent, user_api, activity, areas, automations, debug, entities, integrations, notices, scenes, setup, system, training, user_util, users, vdevices, templates
 from . import discovery_util, flow_text_util, home, home_util
 
 DOMAIN = "hub_mgmt"
@@ -100,7 +100,8 @@ CAPS = {
 }
 ADMIN_ROLES = ("admin", "superadmin")
 # Commands newer than the first portal release, so the portal can hide what an older node cannot do (UI hint only)
-FEATURES = ("integ_diagnostics", "usb_scan", "agent_scope", "automation_inventory")
+FEATURES = ("integ_diagnostics", "usb_scan", "agent_scope", "automation_inventory", "automation_editor", "routines", "runs",
+            "rule_templates", "virtual_devices", "scene_preview", "scene_adopt", "code_view")
 # which target roles a caller may assign / remove / reset ("user" = no role)
 MANAGEABLE = {
     "superadmin": {"user", *STORED_ROLES},
@@ -268,7 +269,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 ws_user_password, ws_user_set_role):
         websocket_api.async_register_command(hass, cmd)
     for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS, *home.COMMANDS,
-                *activity.COMMANDS, *notices.COMMANDS, *automations.COMMANDS, *vdevices.COMMANDS):
+                *activity.COMMANDS, *notices.COMMANDS, *automations.COMMANDS, *vdevices.COMMANDS, *templates.COMMANDS):
         websocket_api.async_register_command(hass, cmd)
     agent.async_setup_exposure_sync(hass)      # Sentinel Agent: HA exposure = union of the roles, after every start
 

@@ -1,0 +1,31 @@
+blueprint:
+  name: Motion light
+  description: Turn a light on when motion is seen and off again after the room is quiet.
+  domain: automation
+  author: Tez Solutions
+  input:
+    motion:
+      name: Motion sensor
+      selector: {entity: {filter: [{domain: binary_sensor, device_class: [motion, occupancy, presence]}]}}
+    light:
+      name: Light
+      selector: {entity: {filter: [{domain: light}]}}
+    quiet_s:
+      name: Turn off after (seconds)
+      default: 120
+      selector: {number: {min: 0, max: 3600, step: 10}}
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: !input motion
+    to: "on"
+actions:
+  - action: light.turn_on
+    target: {entity_id: !input light}
+  - wait_for_trigger:
+      - trigger: state
+        entity_id: !input motion
+        to: "off"
+  - delay: {seconds: !input quiet_s}
+  - action: light.turn_off
+    target: {entity_id: !input light}

@@ -1,0 +1,19 @@
+blueprint:
+  name: Away mode lights
+  description: Turn a light off when a person leaves home.
+  domain: automation
+  author: Tez Solutions
+  input:
+    person:
+      name: Person
+      selector: {entity: {filter: [{domain: person}]}}
+    light:
+      name: Light
+      selector: {entity: {filter: [{domain: light}]}}
+triggers:
+  - trigger: state
+    entity_id: !input person
+    to: not_home
+actions:
+  - action: light.turn_off
+    target: {entity_id: !input light}
