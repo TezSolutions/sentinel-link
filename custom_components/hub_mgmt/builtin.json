@@ -1,0 +1,7 @@
+{
+ "_comment": "Vendor items shipped with the image (TEZ-670 plan rev 1 section 5, class E). Hidden from members, read-only for owners, changed by Tez support only.",
+ "automations": ["ups_on_battery_alert", "ups_power_restored", "ups_battery_30_percent", "ups_battery_20_percent_critical",
+                 "ups_low_runtime", "ups_replace_battery", "ups_communication_lost", "ups_daily_status"],
+ "scripts": [],
+ "scenes": []
+}
