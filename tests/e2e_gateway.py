@@ -887,10 +887,27 @@ async def cmd_mobile() -> None:
         check("a confirmed local push is not also sent to the relay", len(relay.got) == n0)
         await ad.close()
         await ow.close()
-        # unbinding a device stops its webhook at once
-        st, _ = await rest(s, "DELETE", f"/devices/{wid}", lt["adult"])
+        # sign-in and refresh carry the household role (TEZ-671 step 6c), through the app's own path:
+        # owner makes an "Add phone" code for the adult, the phone signs in with it (PKCE), then refreshes
+        await hs_signin_role_checks(s, lt)
+        # removing a phone stops its webhook at once and removes the hub's registration (TEZ-671 step 6c)
+        def n_entries() -> int:
+            return sum(1 for e in cfg_entries if e.get("domain") == "mobile_app")
+        ow = await GwWs.open(s, lt["owner"])
+        cfg_entries = (await ow.call({"type": "config_entries/get", "domain": "mobile_app"})).get("result") or []
+        before = n_entries()
+        st, rm = await rest(s, "DELETE", f"/devices/{wid}", lt["adult"])
         st2, _ = await rest(s, "POST", wh, lt["adult"], {"type": "get_config"})
-        check("unbound device: webhook refused", st == 200 and st2 == 404, (st, st2))
+        check("removed phone: webhook refused", st == 200 and st2 == 404, (st, st2))
+        await asyncio.sleep(1)
+        cfg_entries = (await ow.call({"type": "config_entries/get", "domain": "mobile_app"})).get("result") or []
+        check("removed phone: hub registration deleted too", (rm or {}).get("registration_removed") is True
+              and n_entries() == before - 1, (rm, before, n_entries()))
+        states = {x["entity_id"] for x in (await ow.call({"type": "get_states"}))["result"]}
+        check("removed phone: its sensors are gone", not any(k.startswith("sensor.p1gw_phone") for k in states))
+        st3, _ = await rest(s, "DELETE", f"/devices/{wid}", lt["adult"])
+        check("removing it again -> 404", st3 == 404, st3)
+        await ow.close()
     await runner.cleanup()
 
 
@@ -957,6 +974,43 @@ async def cmd_bench(n: int, runs: int) -> None:
     med = {k: round(statistics.median(v), 3) for k, v in out.items()}
     print(f"median of run p50s: {med}; gateway owner +{med['gw_owner'] - med['native']:.3f} ms, adult +{med['gw_adult'] - med['native']:.3f} ms")
     RESULTS["bench"] = {"n": n, "runs": runs, "p50_runs": out, "median_p50": med}
+
+
+# ------------------------------------------------------------------ Home Sentinel sign-in (TEZ-671 step 6c)
+HS_CLIENT = "in.tezsolutions.homesentinel"
+HS_REDIR = "in.tezsolutions.homesentinel://oauth"
+
+
+async def hs_signin_role_checks(s: aiohttp.ClientSession, lt: dict[str, str]) -> None:
+    from urllib.parse import parse_qs, urlparse
+    import hashlib
+    uid = _load("users.json")["adult"]["user_id"]
+    st, inv = await rest(s, "POST", "/phones/invites", lt["owner"], {"user_id": uid})
+    if st == 409:
+        print("  (skip household_role sign-in check: hub not advertising on the LAN in this container)")
+        return
+    check("owner makes an Add phone code for the adult", st == 200 and "qr" in (inv or {}), st)
+    code = parse_qs(urlparse((inv or {}).get("qr", "")).query).get("c", [""])[0]
+    v = secrets.token_urlsafe(48)
+    ch = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+    f = {"client_id": HS_CLIENT, "redirect_uri": HS_REDIR, "state": "s1", "code_challenge": ch,
+         "code_challenge_method": "S256", "response_type": "code", "invite": code, "confirm": "1"}
+    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/authorize", data=f, allow_redirects=False) as r:
+        loc = r.headers.get("Location", "")
+    ac = parse_qs(urlparse(loc).query).get("code", [None])[0]
+    check("phone signs in with the code", ac is not None, loc[:60])
+    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/token", data={
+            "grant_type": "authorization_code", "code": ac or "", "client_id": HS_CLIENT, "redirect_uri": HS_REDIR,
+            "code_verifier": v}) as r:
+        t = await r.json(content_type=None)
+    check("sign-in returns household_role", t.get("household_role") == "adult", t.get("household_role"))
+    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/token", data={
+            "grant_type": "refresh_token", "refresh_token": t.get("refresh_token", ""), "client_id": HS_CLIENT}) as r:
+        t2 = await r.json(content_type=None)
+    check("refresh returns household_role", t2.get("household_role") == "adult", t2.get("household_role"))
+    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/revoke", data={"token": t2.get("refresh_token", ""),
+                                                                        "client_id": HS_CLIENT}) as r:
+        pass
 
 
 def main() -> None:

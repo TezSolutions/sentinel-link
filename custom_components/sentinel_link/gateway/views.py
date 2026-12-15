@@ -9,7 +9,8 @@
   GET/PATCH       .../gateway/settings                             owner (support: read)
   PUT/DELETE      .../gateway/relay_credential                     owner, support (never returned)
   GET  /api/sentinel_link/v1/gateway/audit                         owner, support
-  GET/DELETE      .../gateway/devices[/{webhook_id}]               own devices; owner: all
+  GET/DELETE      .../gateway/devices[/{webhook_id}]               own devices; owner: all (DELETE also removes
+                                                                   the hub's mobile_app registration)
   POST            .../gateway/phones/invites                       owner (TEZ-671: one-time "Add phone" code)
 """
 from __future__ import annotations
@@ -473,20 +474,32 @@ class DeviceView(_GwBase):
     name = "api:sentinel_link:gateway:device"
 
     async def delete(self, request: web.Request, webhook_id: str) -> web.Response:
-        """Unbind a device from the gateway (its webhook and push hook stop working at once)."""
+        """Remove a phone: the gateway binding and the hub's registration (webhook, push hook, sensors) go at once."""
         c = await self._ctx(request)
         if isinstance(c, web.Response):
             return c
-        _hass, gs, user, member, _ = c
+        hass, gs, user, member, _ = c
         d = gs.devices.get(webhook_id)
         if d is None or (member.role != P.OWNER and d["user_id"] != user.id):
             return _err(404, "not_found", "Not found")
         gs.devices.pop(webhook_id, None)
         gs.hooks.pop(d.get("hook"), None)
         gs.save()
+        # Plan section 9: removing a phone removes it from the hub too (its mobile_app registration, the
+        # webhook, the device and its sensors), not only the gateway binding. Pushes stop with the hook above.
+        removed = await _remove_registration(hass, webhook_id)
         gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="gateway/device/remove",
-               result="ok", detail={"webhook": webhook_id[:8]})
-        return web.json_response({}, headers=_H)
+               result="ok", detail={"webhook": webhook_id[:8], "registration": removed})
+        return web.json_response({"registration_removed": removed}, headers=_H)
+
+
+async def _remove_registration(hass: HomeAssistant, webhook_id: str) -> bool:
+    """Delete the hub's mobile_app config entry for this webhook. False when there was none (already gone)."""
+    for entry in hass.config_entries.async_entries("mobile_app"):
+        if entry.data.get("webhook_id") == webhook_id:
+            await hass.config_entries.async_remove(entry.entry_id)
+            return True
+    return False
 
 
 from . import phones as _phones  # noqa: E402 - phones builds its view on _GwBase above

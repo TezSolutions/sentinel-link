@@ -356,6 +356,11 @@ class TokenView(HomeAssistantView):
         st.persist()
         body = {k: out[k] for k in ("access_token", "refresh_token", "token_type", "expires_in")}
         body["role"] = st.role_for(user)
+        # Gateway v2 household role (owner/adult/child/guest/support/agent), so a phone app knows it at sign-in and
+        # on every refresh without opening the gateway WebSocket first (TEZ-671). None: no household role.
+        gs = hass.data.get("sentinel_link_gateway")
+        m = gs.member_for(user) if gs is not None else None
+        body["household_role"] = m.role if m is not None else None
         body["user"] = {"id": user.id, "name": user.name}
         return web.json_response(body, headers=_JSON_HEADERS)
 
