@@ -114,3 +114,45 @@ def test_assign_errors():
     assert "not an old app phone" in M.assign_errors({"nope": "asha"}, olds, ppl, phones)[0]
     assert "no person" in M.assign_errors({OLD_DEV: "zed"}, olds, ppl, phones)[0]
     assert "Ravi has no Home Sentinel phone" in M.assign_errors({OLD_DEV: "ravi"}, olds, ppl, phones)[0]
+
+
+class _Services:
+    def __init__(self, have, broken=()):
+        self.have, self.broken, self.calls = set(have), set(broken), []
+
+    def has_service(self, domain, svc):
+        return domain == "notify" and svc in self.have
+
+    async def async_call(self, domain, svc, data, blocking=False):
+        self.calls.append((domain, svc, data))
+        if svc in self.broken:
+            raise RuntimeError("phone gone")
+
+
+class _Hass:
+    def __init__(self, services):
+        self.services = services
+
+
+def test_person_target_sends_to_each_phone_service():
+    """T12 run 1 found the target calling notify.mobile_app, which HA 2026.12 doesn't have."""
+    import asyncio
+    import pytest
+    from homeassistant.exceptions import HomeAssistantError
+
+    assert M.phone_service("Asha's Pixel 9") == "mobile_app_asha_s_pixel_9"
+    data = {"message": "Door open", "data": {"channel": "security"}}
+
+    s = _Services({"mobile_app_a", "mobile_app_b"})
+    assert asyncio.run(M.send_to_phones(_Hass(s), ["mobile_app_a", "mobile_app_b"], data)) == []
+    assert [c[1] for c in s.calls] == ["mobile_app_a", "mobile_app_b"]
+    assert all(c[0] == "notify" and c[2] == data and "target" not in c[2] for c in s.calls)
+
+    s = _Services({"mobile_app_a", "mobile_app_b"}, broken={"mobile_app_a"})
+    assert asyncio.run(M.send_to_phones(_Hass(s), ["mobile_app_a", "mobile_app_b"], data)) == ["mobile_app_a"]
+    assert [c[1] for c in s.calls] == ["mobile_app_a", "mobile_app_b"]       # one dead phone doesn't stop the other
+
+    s = _Services({"mobile_app_b"}, broken={"mobile_app_b"})
+    with pytest.raises(HomeAssistantError):
+        asyncio.run(M.send_to_phones(_Hass(s), ["mobile_app_a", "mobile_app_b"], data))
+    assert [c[1] for c in s.calls] == ["mobile_app_b"]                        # a missing service is never called

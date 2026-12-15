@@ -215,8 +215,34 @@ def hs_phones(hass: Any, gs: Any) -> dict[str, list[dict[str, Any]]]:
             continue
         trackers = [x for x in _entry_entities(hass, e.entry_id) if x.startswith("device_tracker.")]
         out.setdefault(d["user_id"], []).append({"webhook_id": wid, "name": e.data.get("device_name") or e.title,
+                                                 "notify": phone_service(e.data.get("device_name") or e.title),
                                                  "trackers": trackers})
     return out
+
+
+def phone_service(device_name: str) -> str:
+    """The hub's own alert service for one phone (no domain). HA's legacy notify has no ``notify.mobile_app`` base
+    service (the base is ``notify.notify``, which another platform may own), only one service per phone, named
+    ``mobile_app_<device name>``."""
+    from homeassistant.util import slugify
+    return slugify(f"mobile_app_{device_name}")
+
+
+async def send_to_phones(hass: Any, services: list[str], data: dict[str, Any]) -> list[str]:
+    """Send one alert to each phone service. Tries every phone, so one dead phone doesn't stop the others.
+    Returns the services that failed; raises only when none of them took it."""
+    from homeassistant.exceptions import HomeAssistantError
+    failed: list[str] = []
+    for svc in services:
+        try:
+            if not hass.services.has_service("notify", svc):
+                raise HomeAssistantError(f"notify.{svc} is missing")
+            await hass.services.async_call("notify", svc, dict(data), blocking=True)
+        except Exception:                       # noqa: BLE001 - per-phone failure, logged by HA
+            failed.append(svc)
+    if services and len(failed) == len(services):
+        raise HomeAssistantError(f"The alert reached none of the phones ({', '.join(failed)})")
+    return failed
 
 
 def phones_by_person(hass: Any, gs: Any, ppl: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -243,14 +269,14 @@ def sync_targets(hass: Any, gs: Any) -> list[str]:
         async def _send(call) -> None:
             ppl = people(hass)
             p = ppl.get(pid)
-            wids = [x["webhook_id"] for x in phones_by_person(hass, gs, ppl).get(pid, [])] if p else []
-            if not wids:
+            svcs = [x["notify"] for x in phones_by_person(hass, gs, ppl).get(pid, [])] if p else []
+            if not svcs:
                 raise HomeAssistantError(f"No phone is linked to {(p or {}).get('name') or pid}")
-            data = {"message": call.data["message"], "target": wids}
+            data = {"message": call.data["message"]}
             for k in ("title", "data"):
                 if k in call.data:
                     data[k] = call.data[k]
-            await hass.services.async_call("notify", "mobile_app", data, blocking=True)
+            await send_to_phones(hass, list(dict.fromkeys(svcs)), data)
         return _send
 
     for svc, pid in want.items():
