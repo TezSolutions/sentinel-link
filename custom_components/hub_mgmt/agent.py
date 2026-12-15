@@ -5,7 +5,9 @@ Called by the Sentinel Agent gateway through the portal's exec socket, with the 
 AGENT_EXEC_ALLOW decide which of these it may run.
 
   hub_mgmt/agent_recognize  {text}                         recognise only (HA's default agent); no action runs
-  hub_mgmt/agent_act        {action, entity_ids, value?, confirmed?}
+  hub_mgmt/agent_entities   {}                               what the speaker may at least see (the local model's entity
+                                                           list); names and area aliases, never state
+  hub_mgmt/agent_act        {action, entity_ids, value?, confirmed?, check_only?}
                                                            re-checks role ∩ agent ∩ Access per target, then calls the
                                                            service through the Sentinel Link command allowlist
   hub_mgmt/agent_scope_get  {preview_user_id?}             admin: the Access list, entity rows, optional preview
@@ -163,6 +165,7 @@ async def ws_agent_recognize(hass, connection, msg):
 @websocket_api.websocket_command({
     vol.Required("type"): "hub_mgmt/agent_act", vol.Required("action"): str, vol.Required("entity_ids"): [str],
     vol.Optional("value"): vol.Any(int, float, None), vol.Optional("confirmed", default=False): bool,
+    vol.Optional("check_only", default=False): bool,
 })
 @websocket_api.async_response
 async def ws_agent_act(hass, connection, msg):
@@ -186,7 +189,11 @@ async def ws_agent_act(hass, connection, msg):
         connection.send_error(msg["id"], "forbidden", overall[5:])
         return
     if not write:
-        connection.send_result(msg["id"], {"ok": True, "targets": [_row(hass, e, "read") for e in ids]})
+        connection.send_result(msg["id"], {"ok": True, "decision": overall, "targets": [_row(hass, e, "read") for e in ids]})
+        return
+    if msg["check_only"]:             # the gateway builds a confirm card from this; nothing runs
+        connection.send_result(msg["id"], {"ok": True, "decision": overall,
+                                           "targets": [_row(hass, e, d) for e, d in dec.items()]})
         return
     if overall == S.CONFIRM and not msg["confirmed"]:
         connection.send_result(msg["id"], {"ok": False, "needs_confirm": True, "targets": [_row(hass, e, d) for e, d in dec.items()]})
@@ -216,6 +223,31 @@ async def ws_agent_act(hass, connection, msg):
            {"action": action, "value": value, "confirmed": bool(msg["confirmed"]), "role": member.role})
     connection.send_result(msg["id"], {"ok": len(done) == len(calls), "done": done,
                                        "targets": [_row(hass, e, "read") for e in ids]})
+
+
+# ------------------------------------------------------------------ entity list for the local model
+MAX_ENTITIES = 150
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/agent_entities"})
+@websocket_api.async_response
+async def ws_agent_entities(hass, connection, msg):
+    S, scope = await _scope(hass)
+    member = _speaker(hass, S, connection.user) if S else None
+    if S is None or member is None or member.role not in scope.roles_on:
+        connection.send_error(msg["id"], "unauthorized", "Sentinel Agent is not available for this account")
+        return
+    areg = ar.async_get(hass)
+    rows = []
+    for t in _all_targets(hass, S):
+        if S.decide(member, scope, t, write=False) != S.READ:
+            continue
+        r = _row(hass, t.entity_id, "see")
+        area = areg.async_get_area(t.area_id) if t.area_id else None
+        r["aliases"] = sorted(str(a)[:32] for a in (area.aliases if area else ()))[:4]
+        rows.append(r)
+    rows.sort(key=lambda r: (r["area"] or "~", r["entity_id"]))
+    connection.send_result(msg["id"], {"entities": rows[:MAX_ENTITIES], "truncated": len(rows) > MAX_ENTITIES})
 
 
 # ------------------------------------------------------------------ Access list (owner/admin)
@@ -284,4 +316,4 @@ async def ws_agent_scope_set(hass, connection, msg):
     connection.send_result(msg["id"], {"ok": True, "exposed": n})
 
 
-COMMANDS = (ws_agent_recognize, ws_agent_act, ws_agent_scope_get, ws_agent_scope_set)
+COMMANDS = (ws_agent_recognize, ws_agent_act, ws_agent_entities, ws_agent_scope_get, ws_agent_scope_set)
