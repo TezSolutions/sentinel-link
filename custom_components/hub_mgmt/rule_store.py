@@ -184,3 +184,57 @@ def new_script_id(name: str, taken: set[str]) -> str:
 
 def valid_script_id(v: Any) -> bool:
     return isinstance(v, str) and bool(_SCRIPT_ID.match(v))
+
+
+# ---------------------------------------------------------------- block catalog for the editor (plan 3.2, automation_catalog)
+
+# key -> (entity domains it applies to or None, member may use it (cap `scenes`))
+CATALOG: dict[str, dict[str, tuple[tuple[str, ...] | None, bool]]] = {
+    "when": {
+        "time": (None, True), "sun": (None, True), "state": ("device", True), "numeric": ("sensor", False),
+        "presence": (am.PRESENCE_DOMAINS, True), "device_event": ("button_device", False),
+        "helper_changes": (am.HELPER_DOMAINS, True), "timer_finished": (("timer",), False),
+        "schedule": (("schedule",), False), "every": (None, False), "hub_start": (None, False),
+        "calendar": (("calendar",), False),
+    },
+    "only_if": {
+        "time_window": (None, True), "days": (None, False), "sun_window": (None, False), "state_is": ("device", False),
+        "numeric_is": ("sensor", False), "presence_is": (am.PRESENCE_DOMAINS, False),
+        "helper_is": (am.HELPER_DOMAINS, False), "all_of": (None, False), "any_of": (None, False), "not": (None, False),
+    },
+    "then": {
+        "device": ("device", True), "scene": (("scene",), True), "routine": (("script",), False), "wait": (None, False),
+        "wait_until": ("device", False), "if": (None, False), "repeat": (None, False), "notify": (None, False),
+        "helper_set": (am.HELPER_DOMAINS, True), "timer": (("timer",), False), "rule_onoff": (("automation",), False),
+        "stop": (None, False),
+    },
+}
+_NO_DEVICE_CMD = ("scene", "script")
+
+
+def catalog(device_cmds: dict[str, dict[str, tuple]], automate: bool) -> dict[str, Any]:
+    """The blocks the caller may use, with what they apply to, plus device commands and their value fields.
+    Members (no `automate`) get only today's simple blocks and on/off/open/close commands."""
+    def blocks(sec: str) -> list[dict[str, Any]]:
+        out = []
+        for k, (applies, member) in CATALOG[sec].items():
+            if automate or member:
+                out.append({"key": k, "applies_to": list(applies) if isinstance(applies, tuple) else applies,
+                            "member": member})
+        return out
+    cmds: dict[str, dict[str, Any]] = {}
+    for dom, cm in device_cmds.items():
+        if dom in _NO_DEVICE_CMD:
+            continue
+        for c, (_svc, fields) in cm.items():
+            if not automate and (dom not in am.SIMPLE_ACTION_DOMAINS or c not in am.SIMPLE_COMMANDS):
+                continue
+            cmds.setdefault(dom, {})[c] = {f: {"type": t, "range": list(r) if r else None}
+                                           for f, (t, r) in fields.items()} if automate else {}
+    helper_cmds = {d: sorted(c) for d, c in am.HELPER_SET.items()
+                   if automate or d == "input_boolean"}
+    if not automate:
+        helper_cmds["input_boolean"] = ["turn_off", "turn_on"]
+    return {"v": am.MODEL_V, "when": blocks("when"), "only_if": blocks("only_if"), "then": blocks("then"),
+            "device_commands": cmds, "helper_commands": helper_cmds, "modes": list(am.MODES) if automate else ["single"],
+            "limits": {"blocks": am.MAX_BLOCKS, "repeat": am.MAX_REPEAT, "name": am.NAME_MAX, "text": am.TEXT_MAX}}

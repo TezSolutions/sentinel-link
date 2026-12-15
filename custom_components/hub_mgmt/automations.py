@@ -733,6 +733,223 @@ async def ws_run_get(hass, connection, msg):
                                        "editable_model": acc[1] is not None})
 
 
+# ---------------------------------------------------------------- editor catalog (plan 3.2)
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/automation_catalog", vol.Optional("device_id"): str})
+@websocket_api.async_response
+@_scenes
+async def ws_automation_catalog(hass, connection, msg):
+    """-> the blocks this caller may use (Sentinel keys) and device commands. With `device_id`: that device's button
+    and remote triggers (device_automation/trigger/list in-process, P3-0 decision a), for the "button pressed" block."""
+    automate = "automate" in _caps(hass, connection.user)
+    out = rs.catalog(_device_cmds(), automate)
+    if msg.get("device_id"):
+        if not automate:
+            _err(connection, msg, "not_allowed")
+            return
+        from homeassistant.components.device_automation import DeviceAutomationType, async_get_device_automations
+        from homeassistant.helpers import device_registry as dr
+        did = msg["device_id"]
+        if dr.async_get(hass).async_get(did) is None:
+            _err(connection, msg, "unknown_device")
+            return
+        try:
+            offered = (await async_get_device_automations(hass, DeviceAutomationType.TRIGGER, [did])).get(did, [])
+        except Exception:  # noqa: BLE001
+            _LOGGER.info("device triggers failed", exc_info=True)
+            offered = []
+        skip = {"device_id", "platform", "trigger", "metadata"}
+        out["device_triggers"] = [
+            {k: v for k, v in t.items() if k not in skip} for t in offered
+            if isinstance(t, dict) and all(isinstance(v, str) for k, v in t.items() if k not in skip)
+            and t.get("domain") not in ("light", "switch", "fan", "cover", "lock", "climate", "media_player",
+                                        "binary_sensor", "sensor")   # entity state changes use the Device changes block
+        ]
+    connection.send_result(msg["id"], out)
+
+
+# ---------------------------------------------------------------- what a rule uses / what uses it (plan 3.2)
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/automation_refs",
+                                  vol.Required("kind"): vol.In(("automation", "script", "scene", "entity")),
+                                  vol.Required("item_id"): str})
+@websocket_api.async_response
+@_scenes
+async def ws_automation_refs(hass, connection, msg):
+    """-> {devices:[{entity_id, name}], rules:[...], routines:[...], scenes:[...]}: display names only.
+    Wraps HA's related-items search in-process (search/related); Built-in rules are left out for non-support callers."""
+    from homeassistant.components.search import ItemType, Searcher
+    from homeassistant.helpers.entity import entity_sources
+    kind, iid = msg["kind"], msg["item_id"]
+    if kind == "automation":
+        eid = sc._auto_eid(hass, iid)
+    elif kind == "script":
+        eid = _script_eid(hass, iid)
+    elif kind == "scene":
+        eid = sc._scene_eid(hass, iid)
+    else:
+        eid = iid
+    if not eid or not _on_node(hass, eid):
+        _err(connection, msg, "not_found")
+        return
+    item_type = {"automation": ItemType.AUTOMATION, "script": ItemType.SCRIPT, "scene": ItemType.SCENE}.get(
+        eid.split(".")[0], ItemType.ENTITY)
+    try:
+        res = Searcher(hass, entity_sources(hass)).async_search(item_type, eid)
+    except Exception:  # noqa: BLE001
+        _LOGGER.info("automation_refs failed", exc_info=True)
+        res = {}
+    support = "infra" in _caps(hass, connection.user)
+    builtin_eids = {sc._auto_eid(hass, b) for b in _builtin()} - {None}
+
+    def row(e: str) -> dict[str, Any]:
+        st = hass.states.get(e)
+        return {"entity_id": e, "name": str(st.attributes.get("friendly_name") or e)[:80] if st else e}
+    out: dict[str, list] = {"devices": [], "rules": [], "routines": [], "scenes": []}
+    ents = set(res.get("entity", set())) | set(res.get("automation", set())) | set(res.get("script", set())) \
+        | set(res.get("scene", set()))
+    for e in sorted(ents - {eid}):
+        dom = e.split(".")[0]
+        if dom == "automation":
+            if e in builtin_eids and not support:
+                continue
+            out["rules"].append(row(e))
+        elif dom == "script":
+            out["routines"].append(row(e))
+        elif dom == "scene":
+            out["scenes"].append(row(e))
+        elif dom not in ("zone", "sun"):
+            out["devices"].append(row(e))
+    connection.send_result(msg["id"], out)
+
+
+# ---------------------------------------------------------------- support code view (plan 3.2, D-P3-1; superadmin only)
+
+_infra = _cap("infra", "Tez support only")
+
+
+def _yaml_text(cfg: Any) -> str:
+    from homeassistant.util.yaml import dump
+    return dump(cfg)
+
+
+def _parse_code(text: str) -> Any:
+    """Plain YAML only: no !include, !secret, !env_var or other tags (safe loader refuses them)."""
+    import yaml
+    if len(text) > 100_000:
+        raise ValueError("too_long")
+    return yaml.safe_load(text)
+
+
+def _diff(old: str, new: str) -> str:
+    import difflib
+    return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), "before", "after", n=2))
+
+
+async def _code_get(hass, connection, msg, kind: str) -> None:
+    iid = msg["item_id"]
+    if kind == "automation":
+        _, ap = sc._paths(hass)
+        items = await hass.async_add_executor_job(sc._read, ap)
+        cfg = next((c for c in items if str(c.get("id", "")) == iid), None)
+    else:
+        cfg = (await hass.async_add_executor_job(_read_scripts, hass)).get(iid)
+    if cfg is None:
+        _err(connection, msg, "not_found")
+        return
+    _audit(hass, connection.user, f"{kind}_code_view", iid, "ok")
+    connection.send_result(msg["id"], {"item_id": iid, "yaml": _yaml_text(cfg), "rev": rs.rev(cfg)})
+
+
+async def _code_save(hass, connection, msg, kind: str) -> None:
+    """dry_run (default) -> {diff, valid}; then the same call with dry_run false writes it. rev-checked, HA-validated,
+    rolled back if it does not load, audit-logged with the diff size."""
+    iid = msg["item_id"]
+    try:
+        new = _parse_code(msg["yaml"])
+    except Exception:  # noqa: BLE001
+        _err(connection, msg, "yaml_invalid")
+        return
+    if not isinstance(new, dict):
+        _err(connection, msg, "yaml_invalid")
+        return
+    if kind == "automation":
+        new["id"] = iid
+    async with sc._LOCK:
+        if kind == "automation":
+            _, ap = sc._paths(hass)
+            items = await hass.async_add_executor_job(sc._read, ap)
+            cur = next((c for c in items if str(c.get("id", "")) == iid), None)
+        else:
+            scripts = await hass.async_add_executor_job(_read_scripts, hass)
+            cur = scripts.get(iid)
+        if cur is None:
+            _err(connection, msg, "not_found")
+            return
+        if msg["rev"] != rs.rev(cur):
+            _err(connection, msg, "rev_conflict")
+            return
+        diff = _diff(_yaml_text(cur), _yaml_text(new))
+        valid = await _ha_validate(hass, kind, iid, new)
+        if msg.get("dry_run", True) or not valid:
+            connection.send_result(msg["id"], {"diff": diff, "valid": valid, "saved": False})
+            return
+        await _pre_p3(hass)
+        if kind == "automation":
+            await hass.async_add_executor_job(sc._write, ap, [new if c is cur else c for c in items])
+            await sc._reload(hass, "automation")
+            ok = bool((e := sc._auto_eid(hass, iid)) and hass.states.get(e))
+            if not ok:
+                await hass.async_add_executor_job(sc._write, ap, items)
+                await sc._reload(hass, "automation")
+        else:
+            await hass.async_add_executor_job(_write_scripts, hass, {**scripts, iid: new})
+            await sc._reload(hass, "script")
+            ok = bool((e := _script_eid(hass, iid)) and hass.states.get(e))
+            if not ok:
+                await hass.async_add_executor_job(_write_scripts, hass, scripts)
+                await sc._reload(hass, "script")
+    _audit(hass, connection.user, f"{kind}_code_save", iid, "ok" if ok else "rejected",
+           {"diff_lines": diff.count("\n"), "rev_before": msg["rev"]})
+    if not ok:
+        _err(connection, msg, "rejected")
+        return
+    connection.send_result(msg["id"], {"diff": diff, "valid": True, "saved": True, "rev": rs.rev(new)})
+
+
+_CODE_GET = {vol.Required("item_id"): str}
+_CODE_SAVE = {vol.Required("item_id"): str, vol.Required("rev"): str, vol.Required("yaml"): str,
+              vol.Optional("dry_run", default=True): bool}
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/automation_code", **_CODE_GET})
+@websocket_api.async_response
+@_infra
+async def ws_automation_code(hass, connection, msg):
+    await _code_get(hass, connection, msg, "automation")
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/automation_code_save", **_CODE_SAVE})
+@websocket_api.async_response
+@_infra
+async def ws_automation_code_save(hass, connection, msg):
+    await _code_save(hass, connection, msg, "automation")
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/script_code", **_CODE_GET})
+@websocket_api.async_response
+@_infra
+async def ws_script_code(hass, connection, msg):
+    await _code_get(hass, connection, msg, "script")
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/script_code_save", **_CODE_SAVE})
+@websocket_api.async_response
+@_infra
+async def ws_script_code_save(hass, connection, msg):
+    await _code_save(hass, connection, msg, "script")
+
+
 # ---------------------------------------------------------------- migration report (plan 5, step 1; read-only)
 
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/automation_inventory"})
@@ -765,4 +982,5 @@ async def ws_automation_inventory(hass, connection, msg):
 COMMANDS = (ws_automation_list, ws_automation_get, ws_automation_save, ws_automation_delete, ws_automation_set_enabled,
             ws_automation_run, ws_automation_duplicate, ws_run_list, ws_run_get,
             ws_script_list, ws_script_get, ws_script_save, ws_script_delete, ws_script_run, ws_script_duplicate,
+            ws_automation_catalog, ws_automation_refs, ws_automation_code, ws_automation_code_save, ws_script_code, ws_script_code_save,
             ws_automation_inventory)

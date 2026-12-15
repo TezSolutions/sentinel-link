@@ -137,3 +137,38 @@ def test_script_ids():
     assert rs.new_script_id("Good night!", set()) == "routine_good_night"
     assert rs.new_script_id("Good night", {"routine_good_night"}) == "routine_good_night_2"
     assert rs.valid_script_id("routine_a") and not rs.valid_script_id("Routine") and not rs.valid_script_id("a.b")
+
+
+def test_member_keeps_rules_tab_rules():
+    """Every rule today's Rules tab can make stays editable for a member after conversion (class A)."""
+    su = _load("scene_util_t9", "custom_components/hub_mgmt/scene_util.py")
+    specs = [
+        {"name": "a", "trigger": {"type": "state", "entity_id": "input_boolean.guest", "to": "on"},
+         "actions": [{"type": "entity", "entity_id": "light.hall", "command": "turn_on"}]},
+        {"name": "b", "trigger": {"type": "presence", "entity_id": "person.a", "to": "home"},
+         "actions": [{"type": "entity", "entity_id": "input_boolean.guest", "command": "turn_off"}],
+         "only_between": {"from": "18:00", "to": "23:00"}},
+        {"name": "c", "trigger": {"type": "time", "at": "07:00", "days": ["mon"]},
+         "actions": [{"type": "entity", "entity_id": "cover.blind", "command": "turn_on"},
+                     {"type": "scene", "scene_id": "scene.morning"}]},
+        {"name": "d", "trigger": {"type": "state", "entity_id": "binary_sensor.door", "to": "on", "for_min": 5},
+         "actions": [{"type": "entity", "entity_id": "media_player.tv", "command": "turn_off"}]},
+    ]
+    for raw in specs:
+        m = am.model_from_portal_spec(su.clean_rule(raw))
+        assert not am.needs_automate(m), raw["name"]
+        assert rs.may_change("A", m, MEMBER)
+        assert m == rs.clean_model(m, CMDS)   # and a member's save of it validates
+
+
+def test_catalog_member_vs_owner():
+    owner, member = rs.catalog(CMDS, True), rs.catalog(CMDS, False)
+    assert len(owner["when"]) == 12 and len(owner["only_if"]) == 10 and len(owner["then"]) == 12
+    assert {b["key"] for b in member["when"]} == {"time", "sun", "state", "presence", "helper_changes"}
+    assert {b["key"] for b in member["only_if"]} == {"time_window"}
+    assert {b["key"] for b in member["then"]} == {"device", "scene", "helper_set"}
+    assert "lock" in owner["device_commands"] and "lock" not in member["device_commands"]
+    assert set(member["device_commands"]["light"]) == {"turn_on", "turn_off"}
+    assert member["modes"] == ["single"]
+    for sec in ("when", "only_if", "then"):
+        assert set(rs.CATALOG[sec]) == {b["key"] for b in owner[sec]}

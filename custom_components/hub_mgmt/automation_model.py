@@ -928,7 +928,8 @@ def needs_automate(m: dict[str, Any]) -> bool:
     if m.get("mode", "single") != "single" or m.get("max") is not None or m.get("fields"):
         return True
     for b in m.get("when", []):
-        if b["key"] not in ("time", "sun", "state") and not (b["key"] == "presence" and b["args"]["place"] == "home"):
+        if b["key"] not in ("time", "sun", "state", "helper_changes") \
+                and not (b["key"] == "presence" and b["args"]["place"] == "home"):
             return True
         if b.get("tid"):
             return True
