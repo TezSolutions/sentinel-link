@@ -56,6 +56,19 @@ COMMAND_MAP: dict[tuple[str, str], tuple[str, Any]] = {
 }
 
 
+#: Domains the local model's entity list may hold: what an action maps to, plus sensors for questions.
+#: Short-lived entities (geo_location feeds, device trackers, update, weather, zones) stay out: each one that comes or
+#: goes changes the model's system prompt, and every change costs a cold read of minutes on an N150 (TEZ-675 live run).
+FORM_DOMAINS = frozenset(d for _, d in COMMAND_MAP) | {"sensor", "binary_sensor"}
+
+
+def form_entity(entity_id: Any) -> bool:
+    """True if this entity belongs in the local model's entity list."""
+    if not isinstance(entity_id, str) or "." not in entity_id:
+        return False
+    domain, obj = entity_id.split(".", 1)
+    return bool(obj) and domain in FORM_DOMAINS
+
 class ActionError(ValueError):
     """Bad action request. `code` is a short machine word; the message is safe to show."""
 

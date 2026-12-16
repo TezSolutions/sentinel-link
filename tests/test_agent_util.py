@@ -146,3 +146,20 @@ def test_exposure_sync_runs_after_every_core_start():
     body = agent.split("def async_setup_exposure_sync(", 1)[1]
     assert "async_at_started(hass, _sync)" in body and "await async_sync_exposure(hass)" in body
     assert "except Exception" in body.split("async_at_started(hass, _sync)", 1)[0]     # a failed sync never breaks setup
+
+
+def test_form_entities_skip_short_lived_domains():
+    """TEZ-675 live run: geo_location feed entities came and went, so the local model's prompt changed and the model
+    went back to "Starting" for minutes. Only domains the form can act on or read go into its entity list."""
+    for eid in ("light.kitchen", "switch.socket", "fan.bedroom", "cover.garage", "climate.ac", "lock.front_door",
+                "media_player.tv", "scene.movie", "sensor.kitchen_temperature", "binary_sensor.living_motion"):
+        assert au.form_entity(eid), eid
+    for eid in ("geo_location.earthquake", "device_tracker.phone", "person.owner", "zone.home", "sun.sun",
+                "weather.home", "update.core", "automation.night", "script.party", "camera.door", "input_boolean.x",
+                "", None, 5, "light"):
+        assert not au.form_entity(eid), eid
+    for action, domain in au.COMMAND_MAP:
+        assert au.form_entity(f"{domain}.x"), (action, domain)
+    root = pathlib.Path(__file__).resolve().parent.parent / "custom_components" / "hub_mgmt"
+    body = (root / "agent.py").read_text().split("async def ws_agent_entities(", 1)[1].split("\n\n\n", 1)[0]
+    assert "au.form_entity(t.entity_id)" in body

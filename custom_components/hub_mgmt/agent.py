@@ -241,7 +241,7 @@ async def ws_agent_entities(hass, connection, msg):
     areg = ar.async_get(hass)
     rows = []
     for t in _all_targets(hass, S):
-        if S.decide(member, scope, t, write=False) != S.READ:
+        if not au.form_entity(t.entity_id) or S.decide(member, scope, t, write=False) != S.READ:
             continue
         r = _row(hass, t.entity_id, "see")
         area = areg.async_get_area(t.area_id) if t.area_id else None
