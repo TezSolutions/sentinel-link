@@ -82,7 +82,8 @@ async def ws_system_info(hass, connection, msg):
                     for d, i in custom.items() if d in loaded or d in ("hub_mgmt", "sentinel_link")), key=lambda x: x["domain"])
     connection.send_result(msg["id"], {
         "settings": {"name": c.location_name, "time_zone": c.time_zone, "unit_system": "metric" if c.units is not None and getattr(c.units, "is_metric", True) else "us_customary",
-                     "latitude": c.latitude, "longitude": c.longitude, "elevation": c.elevation, "country": c.country or ""},
+                     "latitude": c.latitude, "longitude": c.longitude, "elevation": c.elevation, "country": c.country or "",
+                     "show_maps": await _show_maps(hass)},
         "versions": {"hub": core_version, "os": stats.get("os_version", ""), "integrations": integ},
         "uptime_s": stats.get("uptime_s"), "storage": store, "time_zones_hint": "Asia/Kolkata, Europe/London, America/New_York ...",
         "update_note": ("Updates are applied by the Sentinel installer, never silently. Create a backup first (Backups tab); if "
@@ -101,9 +102,27 @@ async def ws_settings_save(hass, connection, msg):
     if not clean:
         connection.send_result(msg["id"], {"changed": []})
         return
-    await hass.config.async_update(**clean)
-    _audit(hass, connection.user, "system_settings", ",".join(sorted(clean)), "ok")
-    connection.send_result(msg["id"], {"changed": sorted(clean)})
+    extra = {k: clean.pop(k) for k in su.NON_CORE_SETTINGS if k in clean}
+    changed = sorted(clean)
+    if "show_maps" in extra and extra["show_maps"] != await _show_maps(hass):
+        await _maps_store(hass).async_save({"show_maps": extra["show_maps"]})
+        changed = sorted(changed + ["show_maps"])
+    if clean:
+        await hass.config.async_update(**clean)
+    if changed:
+        _audit(hass, connection.user, "system_settings", ",".join(changed), "ok")
+    connection.send_result(msg["id"], {"changed": changed})
+
+
+def _maps_store(hass):
+    from homeassistant.helpers.storage import Store
+    return Store(hass, 1, su.MAPS_STORE_KEY)
+
+
+async def _show_maps(hass) -> bool:
+    """Off unless the owner turned it on (D-D1 a)."""
+    data = await _maps_store(hass).async_load() or {}
+    return data.get("show_maps") is True
 
 
 # ---------- backups ----------

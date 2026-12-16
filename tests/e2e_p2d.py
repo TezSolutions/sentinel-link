@@ -247,6 +247,14 @@ async def media(adm, mem):
         ok("media_play refuses a missing file", code(await ws(mem, type="hub_mgmt/media_play", path=f"local/e2e-{TAG}.mp3", player=pl)) == "not_found")
 
 
+async def maps_setting(adm, mem):
+    """Read-only on a real node: the owner's "Show maps" choice is never changed here."""
+    d = await ws(adm, type="hub_mgmt/system_info")
+    ok("system_info has show_maps (bool)", d.get("ok") and isinstance(d["result"]["settings"].get("show_maps"), bool), d)
+    ok("show_maps: member refused", code(await ws(mem, type="hub_mgmt/system_settings_save", values={"show_maps": True})) == "unauthorized")
+    ok("show_maps: non-bool refused", code(await ws(adm, type="hub_mgmt/system_settings_save", values={"show_maps": "yes"})) == "invalid")
+
+
 async def main():
     made = {}
     try:
@@ -266,7 +274,7 @@ async def main():
                 ok("member is homeowner with entities, without system", d.get("ok") and "entities" in d["result"]["caps"]
                    and "system" not in d["result"]["caps"], d)
                 for name, fn in (("energy", energy(adm, mem)), ("places", places(adm, mem, made)), ("agenda", agenda(adm, mem, made)),
-                                 ("media", media(adm, mem))):
+                                 ("media", media(adm, mem)), ("maps_setting", maps_setting(adm, mem))):
                     try:
                         await fn
                     except Exception as e:  # noqa: BLE001

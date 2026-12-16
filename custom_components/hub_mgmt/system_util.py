@@ -95,7 +95,18 @@ def validate_settings(d: dict[str, Any], tz_ok: Callable[[str], bool]) -> tuple[
             err["country"] = "Use a two-letter country code such as IN"
         else:
             clean["country"] = v or None
+    if "show_maps" in d:
+        # The owner's "Show maps" choice (P2-D, D-D1 a). Not a hub core setting: the caller stores it under MAPS_STORE_KEY.
+        if not isinstance(d["show_maps"], bool):
+            err["show_maps"] = "Choose on or off"
+        else:
+            clean["show_maps"] = d["show_maps"]
     return clean, err
+
+
+# Read by `tez-update maps install` as .storage/hub_mgmt.maps -> data.show_maps (keep in step with provision/tez-update).
+MAPS_STORE_KEY = "hub_mgmt.maps"
+NON_CORE_SETTINGS = ("show_maps",)
 
 
 # ---------- backups ----------

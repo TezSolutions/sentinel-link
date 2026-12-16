@@ -78,6 +78,22 @@ def test_settings_only_checks_present_fields():
     assert su.validate_settings({}, TZ) == ({}, {})
 
 
+@pytest.mark.parametrize("v", [True, False])
+def test_settings_show_maps(v):
+    assert su.validate_settings({"show_maps": v}, TZ) == ({"show_maps": v}, {})
+
+
+@pytest.mark.parametrize("bad", ["true", 1, None, "on"])
+def test_settings_show_maps_must_be_bool(bad):
+    c, e = su.validate_settings({"show_maps": bad}, TZ)
+    assert "show_maps" in e and not c
+
+
+def test_show_maps_store_key_matches_tez_update():
+    # provision/tez-update (tez-sentinel-image) reads .storage/hub_mgmt.maps -> data.show_maps
+    assert su.MAPS_STORE_KEY == "hub_mgmt.maps" and "show_maps" in su.NON_CORE_SETTINGS
+
+
 def test_fmt_size():
     assert su.fmt_size(512) == "512 B" and su.fmt_size(2048) == "2.0 KB" and su.fmt_size(5 * 1024 ** 2) == "5.0 MB"
     assert su.fmt_size(None) == "?"
