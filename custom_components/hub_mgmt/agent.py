@@ -25,6 +25,7 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
+from homeassistant.core import callback
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
 from homeassistant.helpers.storage import Store
 
@@ -317,3 +318,21 @@ async def ws_agent_scope_set(hass, connection, msg):
 
 
 COMMANDS = (ws_agent_recognize, ws_agent_act, ws_agent_entities, ws_agent_scope_get, ws_agent_scope_set)
+
+
+@callback
+def async_setup_exposure_sync(hass) -> None:
+    """Re-sync HA's `conversation` exposure once the core has started (TEZ-675 step 7). A node that ran HA Assist kept
+    HA's own global exposure; after `tez-update migrate apply p5-agent` restarts the core, the recogniser sees exactly
+    the union of what any enabled role may reach. Errors are logged, never raised: the role check at action time still
+    decides, so a failed sync only means the recogniser knows too few or too many names until the next save."""
+    from homeassistant.helpers.start import async_at_started
+
+    async def _sync(_hass) -> None:
+        try:
+            n = await async_sync_exposure(hass)
+            _LOGGER.info("Sentinel Agent: exposure synced at start (%d entities)", n)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Sentinel Agent: exposure sync at start failed")
+
+    async_at_started(hass, _sync)

@@ -261,6 +261,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         websocket_api.async_register_command(hass, cmd)
     for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS):
         websocket_api.async_register_command(hass, cmd)
+    agent.async_setup_exposure_sync(hass)      # Sentinel Agent: HA exposure = union of the roles, after every start
 
     frontend_dir = Path(__file__).parent / "frontend"
     await hass.http.async_register_static_paths(

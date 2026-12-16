@@ -133,4 +133,16 @@ def test_ha_recognise_only_contract():
     assert "def async_expose_entity(" in ee and "def async_should_expose(" in ee
     init = (src / "conversation" / "__init__.py").read_text()
     assert '"ConversationInput",' in init            # hub_mgmt/agent.py imports it from the package
+    start = (pathlib.Path(HA_SRC) / "homeassistant" / "helpers" / "start.py").read_text()
+    assert "def async_at_started(" in start          # hub_mgmt/agent.py: exposure sync after every core start (step 7)
     # intent names (HassTurnOn, ...) live in the separate intents package; the e2e suite checks them live
+
+
+def test_exposure_sync_runs_after_every_core_start():
+    """TEZ-675 step 7: the p5-agent migration restarts the core; hub_mgmt then re-syncs HA's exposure (union)."""
+    root = pathlib.Path(__file__).resolve().parent.parent / "custom_components" / "hub_mgmt"
+    init, agent = (root / "__init__.py").read_text(), (root / "agent.py").read_text()
+    assert "agent.async_setup_exposure_sync(hass)" in init
+    body = agent.split("def async_setup_exposure_sync(", 1)[1]
+    assert "async_at_started(hass, _sync)" in body and "await async_sync_exposure(hass)" in body
+    assert "except Exception" in body.split("async_at_started(hass, _sync)", 1)[0]     # a failed sync never breaks setup
