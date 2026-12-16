@@ -174,6 +174,11 @@ async def main():
                    and "platform" not in t and t.get("attrs") == {} and t.get("device_id") == "_none", t)
                 r = await i(type="hub_mgmt/home_get", tiles=False)
                 ok("home_get tiles=false leaves tiles out", r.get("success") and "tiles" not in r["result"], r)
+                r = await h(type="hub_mgmt/home_get", tiles=False, candidates=True)
+                cs = (r.get("result") or {}).get("candidates") or []
+                ok("home_get candidates (homeowner): tile domains only, name + room, no platform",
+                   any(c_["entity_id"] == "switch.kitchen_kettle" and c_["area_id"] == kr.get("area_id") for c_ in cs)
+                   and all(c_["domain"] != "sensor" and set(c_) == {"entity_id", "name", "domain", "area_id"} for c_ in cs), cs)
                 r = await i(type="hub_mgmt/home_set", favourites=["input_boolean.hall", "light.gone"])
                 ok("installer saves own favourites", r.get("success") and r["result"]["scope"] == "me", r)
                 x = (await i(type="hub_mgmt/home_get"))["result"]

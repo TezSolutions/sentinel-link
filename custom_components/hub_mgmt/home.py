@@ -157,7 +157,26 @@ def _tiles(hass, user, page: dict[str, Any]) -> dict[str, Any]:
     return tiles
 
 
-@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/home_get", vol.Optional("tiles", default=True): bool})
+def _candidates(hass) -> list[dict[str, Any]]:
+    """What Edit Home offers as favourites: every visible, enabled, primary entity that can be a tile (name, domain, room).
+    Read through home_get so that every portal role can choose its own favourites (D-C2) without the `entities` cap."""
+    from homeassistant.helpers import device_registry as dr
+    from .entities import _ent_name
+    from .areas import _area_of_entity
+    ereg, dreg, vis = er.async_get(hass), dr.async_get(hass), _visible(hass)
+    out = []
+    for e in ereg.entities.values():
+        dom = e.entity_id.split(".", 1)[0]
+        if dom not in hu.ROOM_TILE_DOMAINS or e.disabled_by or e.hidden_by or e.entity_category or not vis(e.entity_id):
+            continue
+        out.append({"entity_id": e.entity_id, "name": ent_util.brand(_ent_name(hass, e)), "domain": dom,
+                    "area_id": _area_of_entity(e, dreg)})
+    out.sort(key=lambda r: (r["name"] or "").casefold())
+    return out[:hu.MAX_TILES]
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/home_get", vol.Optional("tiles", default=True): bool,
+                                  vol.Optional("candidates", default=False): bool})
 @websocket_api.async_response
 @_any_role
 async def ws_home_get(hass, connection, msg):
@@ -169,6 +188,8 @@ async def ws_home_get(hass, connection, msg):
     out: dict[str, Any] = {"scope": scope, **hu.view(lay, areas, vis), "can_household": _has_cap(hass, connection.user, "system")}
     if msg["tiles"]:
         out["tiles"] = _tiles(hass, connection.user, out)
+    if msg["candidates"]:
+        out["candidates"] = _candidates(hass)
     out["sets"] = [{"id": s["id"], "title": s["title"], "favourites": [e for e in s["favourites"] if vis(e)], "rooms": s["rooms"]}
                    for s in home["sets"]]
     if out["can_household"]:
