@@ -91,7 +91,10 @@ def parse_debug(result: Any) -> dict[str, Any]:
     if action is None:
         return {"match": False, "why": "intent_not_supported"}
     targets = result.get("targets") or {}
-    ids = sorted(e for e, t in targets.items() if isinstance(e, str) and isinstance(t, dict) and t.get("matched"))
+    # For a question ("is the back door locked?") HA lists every entity the name/area/domain matched and marks
+    # `matched` only for those already in the asked state. A "no" answer is still an answer: read them all.
+    ids = sorted(e for e, t in targets.items()
+                 if isinstance(e, str) and isinstance(t, dict) and (t.get("matched") or action == "query"))
     if not ids:
         return {"match": False, "why": "no_target"}
     value = None

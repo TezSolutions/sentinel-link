@@ -126,6 +126,8 @@ def test_ha_recognise_only_contract():
     assert "async def async_debug_recognize(" in da
     assert '"targets": targets' in da and '"source": "trigger"' in da
     assert 'state.entity_id: {"matched": is_matched}' in da
+    # questions: `matched` is only the state filter; parse_debug reads every listed target for "query"
+    assert "is_matched = (state_names is None) or (state.state in state_names)" in da
     assert "conversation/agent/homeassistant/debug" in http
     assert "def get_agent_manager(" in am and "self.default_agent: DefaultAgent | None" in am
     for field in ("text=", "context=", "conversation_id=", "device_id=", "satellite_id=", "language=", "agent_id="):
@@ -163,3 +165,13 @@ def test_form_entities_skip_short_lived_domains():
     root = pathlib.Path(__file__).resolve().parent.parent / "custom_components" / "hub_mgmt"
     body = (root / "agent.py").read_text().split("async def ws_agent_entities(", 1)[1].split("\n\n\n", 1)[0]
     assert "au.form_entity(t.entity_id)" in body
+
+
+def test_query_reads_targets_not_in_the_asked_state():
+    """TEZ-675 live check on HA 2026.12.1: 'is the back door locked' while it is unlocked -> HA lists the lock with
+    matched False (state filter). The agent must still answer ("Back Door is unlocked"), not fall to the model."""
+    r = au.parse_debug(dbg("HassGetState", {"lock.back_door": {"matched": False}}, {"name": "back door", "state": "locked"}))
+    assert r == {"match": True, "intent": "HassGetState", "action": "query", "value": None, "entity_ids": ["lock.back_door"]}
+    # writes still use only matched targets
+    r = au.parse_debug(dbg("HassTurnOff", {"lock.back_door": {"matched": False}}, {"name": "back door"}))
+    assert r == {"match": False, "why": "no_target"}
