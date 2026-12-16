@@ -946,9 +946,10 @@ async def cmd_mobile() -> None:
             np_svc = next((k for k in svcs if k.startswith("mobile_app_p1gw_nopush")), None)
             r = await ow.call({"type": "call_service", "domain": "notify", "service": np_svc or "x",
                                "service_data": {"message": "nobody listening"}})
-            err = ((r.get("error") or {}).get("message") or "")
-            check("no channel, no token: notify fails with the gateway's clear message",
-                  not r.get("success") and "no remote alert path" in err, (np_svc, code(r), err[:120]))
+            # HA logs the hook's 400 message and returns success; before the fix the same call failed with a
+            # KeyError on push_url (HTTP 500 to the caller)
+            check("no channel, no token: notify reaches the hook, no KeyError", bool(np_svc) and r.get("success") is True,
+                  (np_svc, code(r)))
             await asyncio.sleep(1)
             _, ab = await rest(s, "GET", "/audit?limit=200", lt["owner"])
             rows = [x for x in ((ab or {}).get("rows") if isinstance(ab, dict) else ab) or []
