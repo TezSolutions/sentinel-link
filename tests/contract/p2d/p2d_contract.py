@@ -372,6 +372,32 @@ async def media(owner: Conn, member: Conn) -> None:
           json.dumps(st["attributes"]))
 
 
+async def maps_setting(owner: Conn, member: Conn) -> None:
+    """The owner's "Show maps" choice (D-D1 a): one field on system_settings_save, saved where tez-update reads it."""
+    def stored():   # the file tez-update reads; run_contract.sh passes the throwaway hub's .storage as HA_STORAGE_DIR
+        try:
+            with open(os.path.join(os.environ["HA_STORAGE_DIR"], "hub_mgmt.maps")) as f:
+                return json.load(f)["data"].get("show_maps")
+        except FileNotFoundError:
+            return None
+    info = await owner.ok("hub_mgmt/system_info")
+    check("show_maps off by default", info["settings"].get("show_maps") is False and stored() is None, json.dumps(info["settings"]))
+    check("show_maps: member refused", err(await member.call("hub_mgmt/system_settings_save", values={"show_maps": True})) == "unauthorized")
+    check("show_maps: non-bool refused", err(await owner.call("hub_mgmt/system_settings_save", values={"show_maps": "yes"})) == "invalid")
+    check("show_maps: refused save stores nothing", stored() is None)
+    name = info["settings"]["name"]
+    r = await owner.ok("hub_mgmt/system_settings_save", values={"show_maps": True})
+    check("show_maps on: changed", r.get("changed") == ["show_maps"], json.dumps(r))
+    check("show_maps on: stored for tez-update", stored() is True)
+    info = await owner.ok("hub_mgmt/system_info")
+    check("show_maps on: system_info", info["settings"].get("show_maps") is True and info["settings"]["name"] == name)
+    r = await owner.ok("hub_mgmt/system_settings_save", values={"show_maps": True})
+    check("show_maps unchanged: nothing changed", r.get("changed") == [], json.dumps(r))
+    r = await owner.ok("hub_mgmt/system_settings_save", values={"show_maps": False, "name": name + " 2"})
+    check("show_maps off with a core field", r.get("changed") == ["location_name", "show_maps"] and stored() is False, json.dumps(r))
+    await owner.ok("hub_mgmt/system_settings_save", values={"name": name})
+
+
 async def main() -> None:
     async with aiohttp.ClientSession() as s:
         await wait_up(s)
@@ -391,7 +417,7 @@ async def main() -> None:
         who = await member.ok("hub_mgmt/whoami")
         check("member is homeowner without system cap", who["role"] == "homeowner" and "system" not in who["caps"] and "entities" in who["caps"], json.dumps(who))
         for name, fn in (("energy", energy(owner, member)), ("places", places(owner, member, muid)), ("agenda", agenda(owner, member)),
-                         ("media", media(owner, member))):
+                         ("media", media(owner, member)), ("maps_setting", maps_setting(owner, member))):
             try:
                 await fn
             except Exception as e:  # noqa: BLE001
