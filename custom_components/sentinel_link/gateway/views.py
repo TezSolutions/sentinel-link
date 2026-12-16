@@ -140,9 +140,14 @@ def _hook_url(hass: HomeAssistant, hook: str) -> str:
 
 
 def _rewrite_app_data(gs: GatewayState, app_data: Any, dev: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    """Keep only HA's app_data keys; a relay push_url is checked, remembered and replaced by the device's hook."""
+    """Keep only HA's app_data keys; a relay push_url is checked, remembered and replaced by the device's hook.
+
+    Every registration gets the hook as its push_url, also a phone with no push token yet (no Firebase, or its token
+    has not arrived). Without one, HA's notify fails with a KeyError when the local channel misses its confirm, and the
+    alert is lost with no trace. With the hook, HA gets a clear "Device has no relay" error and the gateway counts it
+    (TEZ-671 step 10, T6)."""
     if app_data is None:
-        return {}, None
+        app_data = {}
     if not isinstance(app_data, dict):
         return None, "app_data must be an object"
     out = {k: app_data[k] for k in _APP_DATA_KEYS if k in app_data}
@@ -151,7 +156,10 @@ def _rewrite_app_data(gs: GatewayState, app_data: Any, dev: dict[str, Any]) -> t
         if why:
             return None, why
         dev["relay_url"] = out["push_url"]
-        out["push_url"] = _hook_url(gs.hass, dev["hook"])
+    else:
+        dev["relay_url"] = None
+    out["push_url"] = _hook_url(gs.hass, dev["hook"])
+    out.setdefault("push_token", "")    # HA reads it when it posts to push_url; the hook never sends it on
     return out, None
 
 
@@ -280,7 +288,11 @@ class PushHookView(HomeAssistantView):
         if not isinstance(ha_body, dict):
             return web.json_response({"message": "Invalid notification"}, status=400)
         if not dev.get("relay_url"):
-            return web.json_response({"message": "Device has no relay"}, status=400)
+            gs.metrics["push_dropped"] += 1
+            gs.log(actor_id=dev.get("user_id"), actor=None, role=None, kind="push", command="notify/relay",
+                   result="no_relay", detail={"webhook": wid[:8]})
+            return web.json_response({"message": "This phone has no remote alert path. It gets alerts only while "
+                                                 "it is connected to the hub"}, status=400)
         if not gs.relay_credential:
             gs.metrics["push_dropped"] += 1
             return web.json_response({"message": "This node has no push relay credential yet"}, status=503)

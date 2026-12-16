@@ -935,6 +935,26 @@ async def cmd_mobile() -> None:
         check("removed phone: its sensors are gone", not any(k.startswith("sensor.p1gw_phone") for k in states))
         st3, _ = await rest(s, "DELETE", f"/devices/{wid}", lt["adult"])
         check("removing it again -> 404", st3 == 404, st3)
+        # a phone with no push token yet (no Firebase) still gets the gateway hook as push_url: with no local channel
+        # HA gets a clear "no remote alert path" error instead of a KeyError, and the gateway audits it (step 10, T6)
+        st, np_ = await rest(s, "POST", "/mobile_app/registrations", lt["adult"], {
+            **reg, "device_name": "P1GW NoPush Phone", "app_data": {"push_websocket_channel": True}})
+        ok = check("phone with no push token registers", st == 201 and bool((np_ or {}).get("webhook_id")), st)
+        if ok:
+            np_wid = np_["webhook_id"]
+            svcs = (await ow.call({"type": "get_services"}))["result"].get("notify") or {}
+            np_svc = next((k for k in svcs if k.startswith("mobile_app_p1gw_nopush")), None)
+            r = await ow.call({"type": "call_service", "domain": "notify", "service": np_svc or "x",
+                               "service_data": {"message": "nobody listening"}})
+            err = ((r.get("error") or {}).get("message") or "")
+            check("no channel, no token: notify fails with the gateway's clear message",
+                  not r.get("success") and "no remote alert path" in err, (np_svc, code(r), err[:120]))
+            await asyncio.sleep(1)
+            _, ab = await rest(s, "GET", "/audit?limit=200", lt["owner"])
+            rows = [x for x in ((ab or {}).get("rows") if isinstance(ab, dict) else ab) or []
+                    if (x.get("detail") or {}).get("webhook") == np_wid[:8]]
+            check("no-relay push is audited", any(x.get("result") == "no_relay" for x in rows), [x.get("result") for x in rows])
+            await rest(s, "DELETE", f"/devices/{np_wid}", lt["adult"])
         await ow.close()
     await runner.cleanup()
 
