@@ -169,3 +169,41 @@ def test_person_target_sends_to_each_phone_service(monkeypatch):
     with pytest.raises(HomeAssistantError):
         asyncio.run(M.send_to_phones(_Hass(s), ["mobile_app_a", "mobile_app_b"], data))
     assert [c[1] for c in s.calls] == ["mobile_app_b"]                        # a missing service is never called
+
+
+def test_targets_hook_runs_in_the_event_loop(monkeypatch):
+    """Step 10 lab: after a hub restart the STARTED listener was a plain function, so HA ran it in a worker thread and
+    async_register raised there. Person targets were never made and never followed person changes."""
+    import enum
+    import types
+
+    def callback(f):
+        f._hass_callback = True
+        return f
+
+    class CoreState(enum.Enum):
+        not_running = "NOT_RUNNING"
+        running = "RUNNING"
+    core = types.ModuleType("homeassistant.core")
+    core.CoreState, core.callback = CoreState, callback
+    const = types.ModuleType("homeassistant.const")
+    const.EVENT_HOMEASSISTANT_STARTED = "homeassistant_started"
+    ha = types.ModuleType("homeassistant")
+    ha.__path__ = []
+    ha.core, ha.const = core, const
+    monkeypatch.setitem(sys.modules, "homeassistant", ha)
+    monkeypatch.setitem(sys.modules, "homeassistant.core", core)
+    monkeypatch.setitem(sys.modules, "homeassistant.const", const)
+
+    got = []
+
+    class Bus:
+        def async_listen_once(self, event, fn):
+            got.append((event, fn))
+            return lambda: None
+
+    hass = types.SimpleNamespace(state=CoreState.not_running, bus=Bus(), data={},
+                                 config=types.SimpleNamespace(components=set()))
+    M.start_targets(hass, None)
+    assert [e for e, _ in got] == ["homeassistant_started"]
+    assert getattr(got[0][1], "_hass_callback", False), "the STARTED hook must be a @callback"

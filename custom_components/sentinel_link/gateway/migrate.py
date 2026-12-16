@@ -296,9 +296,12 @@ def drop_targets(hass: Any) -> None:
 def start_targets(hass: Any, gs: Any) -> Callable[[], None]:
     """Keep the person targets in step with the person list from now on. Returns the stop callback."""
     from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
-    from homeassistant.core import CoreState
+    from homeassistant.core import CoreState, callback
     stops: list[Callable[[], None]] = []
 
+    # Both must run in the event loop: a plain function given to async_listen_once runs in a worker thread, and
+    # async_register from there raises. That only showed after a hub restart (step 10 lab), not on first setup.
+    @callback
     def _sync(*_a: Any) -> None:
         if "person" in hass.config.components:
             sync_targets(hass, gs)
@@ -306,6 +309,7 @@ def start_targets(hass: Any, gs: Any) -> Callable[[], None]:
     async def _changed(*_a: Any) -> None:
         _sync()
 
+    @callback
     def _hook(*_a: Any) -> None:
         _sync()
         d = _person_data(hass)
