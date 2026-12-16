@@ -175,3 +175,11 @@ def test_query_reads_targets_not_in_the_asked_state():
     # writes still use only matched targets
     r = au.parse_debug(dbg("HassTurnOff", {"lock.back_door": {"matched": False}}, {"name": "back door"}))
     assert r == {"match": False, "why": "no_target"}
+
+
+def test_scope_module_first_import_off_the_event_loop():
+    """TEZ-675 live check: HA logged a blocking import_module in the event loop from hub_mgmt/agent.py."""
+    root = pathlib.Path(__file__).resolve().parent.parent / "custom_components" / "hub_mgmt"
+    agent = (root / "agent.py").read_text()
+    assert "S = _scope_mod()" not in agent and agent.count("await _scope_mod_async(hass)") == 2
+    assert "hass.async_add_executor_job(_scope_mod)" in agent

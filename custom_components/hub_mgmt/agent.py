@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import sys
 from typing import Any
 
 import voluptuous as vol
@@ -40,12 +41,21 @@ _DATA = "hub_mgmt_agent"
 MAX_TEXT = 300
 
 
+_SCOPE_MOD = "custom_components.sentinel_link.gateway.agent_scope"
+
+
 def _scope_mod():
     """agent_scope ships with sentinel_link; without it the agent has no rights (every command refuses)."""
     try:
-        return importlib.import_module("custom_components.sentinel_link.gateway.agent_scope")
+        return importlib.import_module(_SCOPE_MOD)
     except Exception:  # noqa: BLE001
         return None
+
+
+async def _scope_mod_async(hass):
+    """Same, but the first import runs in the executor (HA flags a blocking import in the event loop)."""
+    mod = sys.modules.get(_SCOPE_MOD)
+    return mod if mod is not None else await hass.async_add_executor_job(_scope_mod)
 
 
 def _role(hass, user) -> str:
@@ -72,7 +82,7 @@ async def _store(hass) -> tuple[Store, Any]:
 
 
 async def _scope(hass):
-    S = _scope_mod()
+    S = await _scope_mod_async(hass)
     if S is None:
         return None, None
     _, raw = await _store(hass)
@@ -300,7 +310,7 @@ async def ws_agent_scope_set(hass, connection, msg):
     if not _is_admin(hass, connection.user):
         connection.send_error(msg["id"], "unauthorized", "Only an owner or administrator can change Sentinel Agent")
         return
-    S = _scope_mod()
+    S = await _scope_mod_async(hass)
     if S is None:
         connection.send_error(msg["id"], "unavailable", "Sentinel Agent is not installed on this node")
         return
