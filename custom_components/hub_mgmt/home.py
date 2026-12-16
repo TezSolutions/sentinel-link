@@ -216,24 +216,28 @@ async def ws_home_set(hass, connection, msg):
     if (msg["scope"] == "household" or "banner_dismissed" in msg) and not owner:
         connection.send_error(msg["id"], "unauthorized", "Only the owner can change the household Home")
         return
-    if msg["scope"] == "me":
-        cur = home["users"].get(connection.user.id) or hu.effective(home, connection.user.id)[1]
-    else:
-        cur = home["household"] or {"favourites": [], "rooms": []}
-    new = {"favourites": msg.get("favourites", cur["favourites"]), "rooms": msg.get("rooms", cur["rooms"])}
-    try:
-        lay = hu.clean_layout(new)
-    except ValueError as err:
-        connection.send_error(msg["id"], "invalid", str(err))
-        return
-    if msg["scope"] == "me":
-        if msg["clear"]:
-            home["users"].pop(connection.user.id, None)
+    # a call with only banner_dismissed ("Not now" on Home) must not save a layout: that would turn the owner's
+    # household default into an own copy (scope "me") or rewrite the household default
+    layout = msg["clear"] or "favourites" in msg or "rooms" in msg
+    if layout:
+        if msg["scope"] == "me":
+            cur = home["users"].get(connection.user.id) or hu.effective(home, connection.user.id)[1]
         else:
-            home["users"][connection.user.id] = lay
-    else:
-        home["household"] = None if msg["clear"] else lay
-        _audit(hass, connection.user, "home_household", "home", "ok", {"favourites": len(lay["favourites"]), "clear": msg["clear"]})
+            cur = home["household"] or {"favourites": [], "rooms": []}
+        new = {"favourites": msg.get("favourites", cur["favourites"]), "rooms": msg.get("rooms", cur["rooms"])}
+        try:
+            lay = hu.clean_layout(new)
+        except ValueError as err:
+            connection.send_error(msg["id"], "invalid", str(err))
+            return
+        if msg["scope"] == "me":
+            if msg["clear"]:
+                home["users"].pop(connection.user.id, None)
+            else:
+                home["users"][connection.user.id] = lay
+        else:
+            home["household"] = None if msg["clear"] else lay
+            _audit(hass, connection.user, "home_household", "home", "ok", {"favourites": len(lay["favourites"]), "clear": msg["clear"]})
     if "banner_dismissed" in msg:
         home["banner_dismissed"] = msg["banner_dismissed"]
     await _save(hass)

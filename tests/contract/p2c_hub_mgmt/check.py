@@ -198,6 +198,11 @@ async def main():
                 x = (await o(type="hub_mgmt/home_get"))["result"]
                 ok("owner Home: household + import banner", x["can_household"] and x["household"]["favourites"] == ["input_boolean.fan"]
                    and x["import"] == {"done": False, "banner": True}, x)
+                r = await o(type="hub_mgmt/home_set", banner_dismissed=True)
+                x = (await o(type="hub_mgmt/home_get"))["result"]
+                ok("owner \"Not now\": banner gone, owner still on the household default (no own layout saved)",
+                   r.get("success") and x["import"]["banner"] is False and x["scope"] == "household", x)
+                await o(type="hub_mgmt/home_set", banner_dismissed=False)
 
                 # ---- import old dashboards
                 before = {u: (await o(type="lovelace/config", url_path=u)).get("result") for u in (None, "our-house", "admin")}
