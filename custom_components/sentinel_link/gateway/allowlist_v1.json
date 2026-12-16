@@ -21,7 +21,11 @@
   "http/config",
   "supervisor/",
   "hassio/",
-  "auth/delete_all_refresh_tokens"
+  "auth/delete_all_refresh_tokens",
+  "assist_pipeline/",
+  "conversation/",
+  "homeassistant/expose_",
+  "wyoming/"
  ],
  "event_types": {
   "owner": [

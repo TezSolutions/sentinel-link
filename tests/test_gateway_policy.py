@@ -196,3 +196,18 @@ def test_audit_classes():
     assert not P.needs_audit("owner", "read_states")
     assert P.needs_audit("agent", "read_states")
     assert P.needs_audit("support", "read")
+
+
+P5_NEVER = ("assist_pipeline/pipeline/list", "assist_pipeline/pipeline/create", "assist_pipeline/run", "assist_pipeline/device/list",
+            "conversation/process", "conversation/agent/list", "conversation/agent/homeassistant/debug",
+            "homeassistant/expose_entity", "homeassistant/expose_entity/list", "homeassistant/expose_new_entities/get",
+            "homeassistant/expose_new_entities/set", "wyoming/info")
+
+
+@pytest.mark.parametrize("t", P5_NEVER)
+def test_ha_assist_commands_are_never_for_every_session(t):
+    """TEZ-675 step 8 (TEZ-672 plan rev 1 sections 2 and 6 `ws`): HA Assist is out of every client session."""
+    assert AL.is_refused(t) and AL.command_class(t) is None
+    for role in ("owner", "support", "adult", "child", "guest", "agent"):
+        cls, err = AL.decide(P.Member(role=role), t)
+        assert err == P.NOT_ALLOWED, (role, t)

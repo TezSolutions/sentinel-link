@@ -49,7 +49,10 @@ out = {
     "source": "TEZ-640 S3 capture (17 scenarios, 83 commands) + v0; G1 decisions 3 and 4 (1 Dec 2026)",
     "counts": {"commands": n, "plumbing": len(plumb), "app": 2, "refused": len(refused)},
     "refused": refused,
-    "refused_prefixes": ["cloud/", "http/config", "supervisor/", "hassio/", "auth/delete_all_refresh_tokens"],
+    # P5 (TEZ-675, TEZ-672 plan rev 1 section 2): HA Assist commands are `never` for every client session; the Sentinel Agent
+    # uses hub_mgmt/agent_* in-process instead. Their S3 rows stay in `commands` as the capture record.
+    "refused_prefixes": ["cloud/", "http/config", "supervisor/", "hassio/", "auth/delete_all_refresh_tokens",
+                         "assist_pipeline/", "conversation/", "homeassistant/expose_", "wyoming/"],
     "event_types": {"owner": events, "support": events, "adult": events, "agent": events, "child": household, "guest": household},
     "scoped_event_types": ["entity_registry_updated", "device_registry_updated"],
     "commands": dict(sorted(cmds.items())),
