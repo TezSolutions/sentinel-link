@@ -95,7 +95,69 @@ async def _banner(hass, st: dict[str, Any]) -> bool:
     return has
 
 
-@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/home_get"})
+def _tile(hass, eid: str, e, role: str) -> dict[str, Any]:
+    """One Home tile: what the device-tile header needs (same command gate as the device page). No attributes beyond the
+    control ones, no platform name. `device_id` opens the device sheet (None = no sheet)."""
+    from .api_bridge import commands_for
+    from .entities import NO_DEVICE, _ent_name
+    st = hass.states.get(eid)
+    dom = eid.split(".", 1)[0]
+    ok, _ = ent_util.control_allowed(role, dom, e.platform if e else None)
+    cmds = commands_for(dom) if ok and st is not None and not (e and e.disabled_by) else []
+    if e is not None:
+        name = _ent_name(hass, e)
+        dev = e.device_id or (NO_DEVICE if dom not in ent_util.HARD_DENY_DOMAINS else None)
+    else:
+        name = (st.attributes.get("friendly_name") if st else None) or eid
+        dev = None
+    return {"entity_id": eid, "name": ent_util.brand(name), "domain": dom,
+            "state": st.state if st else None, "ctl": ent_util.control_attrs(st.attributes) if st else {}, "attrs": {},
+            "unit": (st.attributes.get("unit_of_measurement") if st else None), "commands": [c for c in cmds if c != "snapshot"],
+            "device_id": dev, "disabled": bool(e and e.disabled_by), "changed": st.last_changed.isoformat() if st else None}
+
+
+def _tiles(hass, user, page: dict[str, Any]) -> dict[str, Any]:
+    """Live tile data for the favourites and for every shown room (adds `entities` + `temperature` to each room in place)."""
+    from homeassistant.helpers import device_registry as dr
+    from .entities import _role
+    from .areas import _area_of_entity
+    ereg, dreg = er.async_get(hass), dr.async_get(hass)
+    role = _role(hass, user)
+    vis = _visible(hass)
+    shown = {r["area_id"] for r in page["rooms"] if r["shown"]}
+    per_room: dict[str, list[dict[str, Any]]] = {}
+    for e in ereg.entities.values():
+        dom = e.entity_id.split(".", 1)[0]
+        if dom not in hu.ROOM_TILE_DOMAINS and dom != "sensor":
+            continue
+        aid = _area_of_entity(e, dreg)
+        if aid not in shown or not vis(e.entity_id):
+            continue
+        st = hass.states.get(e.entity_id)
+        per_room.setdefault(aid, []).append({
+            "entity_id": e.entity_id, "domain": dom, "name": (e.name or e.original_name or e.entity_id),
+            "primary": e.disabled_by is None and e.hidden_by is None and e.entity_category is None,
+            "device_class": (st.attributes.get("device_class") if st else None) or e.original_device_class})
+    want: list[str] = list(page["favourites"])
+    for r in page["rooms"]:
+        ids, temp = hu.room_pick(per_room.get(r["area_id"], [])) if r["shown"] else ([], None)
+        r["entities"] = ids
+        r["temperature"] = None
+        if temp:
+            s = hass.states.get(temp)
+            try:
+                r["temperature"] = {"value": round(float(s.state), 1), "unit": s.attributes.get("unit_of_measurement") or "°"}
+            except (AttributeError, TypeError, ValueError):
+                pass
+        want += ids
+    tiles: dict[str, Any] = {}
+    for eid in want:
+        if eid not in tiles and len(tiles) < hu.MAX_TILES:
+            tiles[eid] = _tile(hass, eid, ereg.async_get(eid), role)
+    return tiles
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/home_get", vol.Optional("tiles", default=True): bool})
 @websocket_api.async_response
 @_any_role
 async def ws_home_get(hass, connection, msg):
@@ -105,6 +167,8 @@ async def ws_home_get(hass, connection, msg):
     vis, areas = _visible(hass), _areas(hass)
     scope, lay = hu.effective(home, connection.user.id)
     out: dict[str, Any] = {"scope": scope, **hu.view(lay, areas, vis), "can_household": _has_cap(hass, connection.user, "system")}
+    if msg["tiles"]:
+        out["tiles"] = _tiles(hass, connection.user, out)
     out["sets"] = [{"id": s["id"], "title": s["title"], "favourites": [e for e in s["favourites"] if vis(e)], "rooms": s["rooms"]}
                    for s in home["sets"]]
     if out["can_household"]:

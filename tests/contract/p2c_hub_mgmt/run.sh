@@ -10,6 +10,8 @@ NAME=tez-p2c-contract-$$; TMP=$(mktemp -d)
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; docker run --rm --network none -v "$TMP:/t" --entrypoint rm "$IMG" -rf /t/config >/dev/null 2>&1 || true; rm -rf "$TMP"; }
 trap cleanup EXIT
 cp -r "$HERE/config" "$TMP/config"; cp -r "$REPO/custom_components/hub_mgmt" "$TMP/config/custom_components/hub_mgmt"
+# the command gate only (no sentinel_link integration): Home tiles get the same commands as on a node
+mkdir -p "$TMP/config/custom_components/sentinel_link/api"; cp "$REPO/custom_components/sentinel_link/api/commands.py" "$TMP/config/custom_components/sentinel_link/api/"
 docker run -d --name "$NAME" --network none -v "$TMP/config:/config" -v "$HERE:/contract:ro" "$IMG" >/dev/null
 for _ in $(seq 1 120); do
   docker exec "$NAME" python3 -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8123/api/onboarding',timeout=2)" >/dev/null 2>&1 && break; sleep 2

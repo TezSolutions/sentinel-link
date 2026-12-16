@@ -14,5 +14,18 @@ input_boolean:
     name: Hall light
   fan:
     name: Ceiling fan
+template:
+  - switch:
+      - name: Kitchen kettle
+        unique_id: p2c_kettle
+        state: "{{ is_state('input_boolean.fan', 'on') }}"
+        turn_on: {action: input_boolean.turn_on, target: {entity_id: input_boolean.fan}}
+        turn_off: {action: input_boolean.turn_off, target: {entity_id: input_boolean.fan}}
+  - sensor:
+      - name: Kitchen temperature
+        unique_id: p2c_ktemp
+        state: "21.4"
+        unit_of_measurement: "°C"
+        device_class: temperature
 hub_mgmt:
 contract_seed:

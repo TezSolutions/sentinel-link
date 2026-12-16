@@ -71,7 +71,12 @@ async def main():
                                                              "language": "en"}) as r:
             owner_tok = await token_from_code(s, (await r.json())["auth_code"])
         async with WS(s, owner_tok) as o:
-            await o(type="config/area_registry/create", name="Kitchen")
+            # onboarding already creates a "Kitchen" area on some versions: reuse it
+            kit = next((a["area_id"] for a in (await o(type="config/area_registry/list"))["result"] if a["name"] == "Kitchen"), None) \
+                or (await o(type="config/area_registry/create", name="Kitchen"))["result"]["area_id"]
+            for eid in ("switch.kitchen_kettle", "sensor.kitchen_temperature"):
+                r = await o(type="config/entity_registry/update", entity_id=eid, area_id=kit)
+                ok(f"seed: {eid} in Kitchen", r.get("success"), r)
             for u, role in (("inst", "installer"), ("home", "homeowner"), ("plain", "user")):
                 r = await o(type="hub_mgmt/user_create", name=u.title(), username=u, password=PW, role=role)
                 ok(f"create {role}", r.get("success"), r)
@@ -160,10 +165,21 @@ async def main():
                 x = r.get("result") or {}
                 ok("installer Home: default scope, rooms from areas", x.get("scope") == "default" and "Kitchen" in [r_["name"] for r_ in x.get("rooms", [])]
                    and x.get("can_household") is False and "import" not in x and "household" not in x, x)
+                kr = next((r_ for r_ in x.get("rooms", []) if r_["name"] == "Kitchen"), {})
+                t = (x.get("tiles") or {}).get("switch.kitchen_kettle") or {}
+                ok("Home tiles: Kitchen shows the kettle and its temperature", kr.get("entities") == ["switch.kitchen_kettle"]
+                   and kr.get("temperature") == {"value": 21.4, "unit": "°C"}, kr)
+                ok("Home tiles: name, state, device-page gate commands, no platform or attributes",
+                   t.get("name") == "Kitchen kettle" and t.get("state") in ("on", "off") and "turn_on" in t.get("commands", [])
+                   and "platform" not in t and t.get("attrs") == {} and t.get("device_id") == "_none", t)
+                r = await i(type="hub_mgmt/home_get", tiles=False)
+                ok("home_get tiles=false leaves tiles out", r.get("success") and "tiles" not in r["result"], r)
                 r = await i(type="hub_mgmt/home_set", favourites=["input_boolean.hall", "light.gone"])
                 ok("installer saves own favourites", r.get("success") and r["result"]["scope"] == "me", r)
                 x = (await i(type="hub_mgmt/home_get"))["result"]
                 ok("...and sees them (missing entities hidden)", x["scope"] == "me" and x["favourites"] == ["input_boolean.hall"], x)
+                ok("...with a read-only tile for the favourite", x["tiles"].get("input_boolean.hall", {}).get("name") == "Hall light"
+                   and x["tiles"]["input_boolean.hall"]["commands"] == [], x.get("tiles"))
                 r = await i(type="hub_mgmt/home_set", favourites=["not an id"])
                 ok("bad favourites -> invalid", code(r) == "invalid", r)
                 r = await h(type="hub_mgmt/home_set", scope="household", favourites=["input_boolean.fan"])

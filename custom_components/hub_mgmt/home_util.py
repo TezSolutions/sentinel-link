@@ -153,6 +153,27 @@ def view(layout: dict[str, Any], areas: list[tuple[str, str]], visible: Callable
     return {"favourites": favs, "rooms": rooms}
 
 
+# ------------------------------------------------------------------------------------------------- Home tiles
+# What a room panel on Home shows: the controllable entities of the room, in this domain order, then by name.
+# Read-only entities (sensors) are reached through the device sheet; the room line shows the first temperature.
+ROOM_TILE_DOMAINS = ("light", "switch", "fan", "cover", "climate", "media_player", "lock", "scene", "script", "button")
+MAX_ROOM_TILES = 48
+MAX_TILES = 400
+
+
+def room_pick(rows: list[dict[str, Any]]) -> tuple[list[str], str | None]:
+    """rows: one per entity in a room {entity_id, name, domain, primary, device_class}. Returns (tile entity ids, temperature entity id).
+
+    `primary` = enabled, not hidden, no entity category. Only primary entities are picked."""
+    order = {d: i for i, d in enumerate(ROOM_TILE_DOMAINS)}
+    prim = [r for r in rows if r.get("primary")]
+    tiles = sorted((r for r in prim if r["domain"] in order),
+                   key=lambda r: (order[r["domain"]], str(r.get("name") or "").casefold(), r["entity_id"]))
+    temp = sorted((r for r in prim if r["domain"] == "sensor" and r.get("device_class") == "temperature"),
+                  key=lambda r: (str(r.get("name") or "").casefold(), r["entity_id"]))
+    return [r["entity_id"] for r in tiles[:MAX_ROOM_TILES]], (temp[0]["entity_id"] if temp else None)
+
+
 # ------------------------------------------------------------------------------------------------- dashboard import
 def is_vendor(url_path: str | None, config: Any) -> bool:
     if url_path in VENDOR_KEYS:

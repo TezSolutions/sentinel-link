@@ -146,3 +146,27 @@ def test_apply_import_household_and_sets():
     assert not none["import_done"] and res["dashboards"] == 0
     with pytest.raises(ValueError):
         hu.apply_import(hu.empty_store(), [row], "weird")
+
+
+# ------------------------------------------------------------------------------------------------- Home tiles (room_pick)
+def _r(eid, name, primary=True, dc=None):
+    return {"entity_id": eid, "domain": eid.split(".")[0], "name": name, "primary": primary, "device_class": dc}
+
+
+def test_room_pick_orders_by_domain_then_name_and_skips_non_primary():
+    rows = [_r("switch.kettle", "Kettle"), _r("light.b", "b lamp"), _r("light.a", "A lamp"), _r("sensor.power", "Power"),
+            _r("light.diag", "Diag", primary=False), _r("lock.door", "Door"), _r("binary_sensor.m", "Motion")]
+    tiles, temp = hu.room_pick(rows)
+    assert tiles == ["light.a", "light.b", "switch.kettle", "lock.door"]
+    assert temp is None
+
+
+def test_room_pick_temperature_is_first_primary_temperature_sensor():
+    rows = [_r("sensor.t2", "Zed temp", dc="temperature"), _r("sensor.t1", "Air temp", dc="temperature"),
+            _r("sensor.t0", "Hidden temp", primary=False, dc="temperature"), _r("sensor.h", "Humidity", dc="humidity")]
+    assert hu.room_pick(rows) == ([], "sensor.t1")
+
+
+def test_room_pick_caps_tiles():
+    rows = [_r(f"light.l{i:03d}", f"L{i:03d}") for i in range(hu.MAX_ROOM_TILES + 10)]
+    assert len(hu.room_pick(rows)[0]) == hu.MAX_ROOM_TILES
