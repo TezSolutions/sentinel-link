@@ -1,0 +1,2 @@
+{"config": {"step": {"user": {"title": "Frigate", "description": "Connect Frigate (go2rtc inside) to Home Assistant. Docs: [frigate.video](https://docs.frigate.video).",
+  "data": {"url": "Frigate URL"}}}}}

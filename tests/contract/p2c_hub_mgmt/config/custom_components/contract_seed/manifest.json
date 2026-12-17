@@ -1,0 +1,1 @@
+{"domain": "contract_seed", "name": "Contract seed", "version": "1.0.0", "dependencies": ["hub_mgmt"], "codeowners": [], "iot_class": "local_push", "documentation": "https://example.invalid"}

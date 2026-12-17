@@ -42,6 +42,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from . import logins as logins_cmds
 from . import agent, user_api, areas, debug, entities, integrations, scenes, setup, system, training, user_util, users
+from . import discovery_util, flow_text_util, home, home_util
 
 DOMAIN = "hub_mgmt"
 CONF_ALLOWED = "allowed_users"
@@ -133,7 +134,8 @@ def _manageable_roles(hass, caller) -> set[str]:
 async def _save(hass) -> None:
     st = hass.data[DOMAIN]
     await st["store"].async_save(
-        {"ignored": sorted(st["ignored"]), "user_roles": st["user_roles"], "seeded": True}
+        {"ignored": sorted(st["ignored"]), "user_roles": st["user_roles"], "seeded": True,
+         "flows_seen": st.get("flows_seen", {}), "home": st.get("home") or home_util.empty_store()}
     )
 
 
@@ -193,6 +195,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         for uid in state["allowed"]:
             roles.setdefault(uid, "installer")
     state["user_roles"] = roles
+    state["flows_seen"] = saved.get("flows_seen") if isinstance(saved.get("flows_seen"), dict) else {}
+    state["home"] = home_util.load_store(saved.get("home"))     # per-user Home layout + household default (P2-C)
     hass.data[DOMAIN] = state
     from .user_api import UserApi
     state["user_api"] = UserApi(hass)   # called in-process by the Link API (/users); same rules as the portal
@@ -254,12 +258,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.async_create_task(_subscribe())
 
     for cmd in (ws_status, ws_zigbee_permit, ws_devices, ws_update_device,
-                ws_matter_commission, ws_flows, ws_flow_configure, ws_flow_abort, ws_areas,
+                ws_matter_commission, ws_flows, ws_flow_configure, ws_flow_abort, ws_flow_ignore, ws_flow_ignored,
+                ws_flow_unignore, ws_areas,
                 ws_set_ignored, ws_remove_device, ws_whoami, ws_hub_stats, ws_network,
                 ws_users_list, ws_user_create, ws_user_remove,
                 ws_user_password, ws_user_set_role):
         websocket_api.async_register_command(hass, cmd)
-    for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS):
+    for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS, *home.COMMANDS):
         websocket_api.async_register_command(hass, cmd)
     agent.async_setup_exposure_sync(hass)      # Sentinel Agent: HA exposure = union of the roles, after every start
 
@@ -449,14 +454,34 @@ async def ws_matter_commission(hass, connection, msg):
 
 
 # ---------- discovered integrations (config flows) ----------
-def _flow_summary(flow) -> dict[str, Any]:
-    ctx = flow["context"]
-    return {
-        "flow_id": flow["flow_id"],
-        "handler": flow["handler"],
-        "source": ctx.get("source"),
-        "title": ctx.get("title_placeholders", {}).get("name") or flow["handler"],
-    }
+# "New devices found" (TEZ-636 P2-C): every discovery waits here for the owner or installer. Names come from
+# discovery_util's map (never the raw handler, except for the vendor account); every step text is sanitised server-side.
+def _is_super(hass, user) -> bool:
+    return _role(hass, user) == "superadmin"
+
+
+def _flow_summary(flow, first_seen=None, superadmin=False) -> dict[str, Any]:
+    return discovery_util.flow_view(flow, first_seen, superadmin)
+
+
+def _discovered_flows(hass) -> list[dict[str, Any]]:
+    return [f for f in hass.config_entries.flow.async_progress()
+            if f["context"].get("source") not in HIDDEN_SOURCES and f["context"].get("source") != "reauth"]
+
+
+async def _flow_rows(hass, user) -> list[dict[str, Any]]:
+    """Discovered flows for the inbox, with first-seen times kept across restarts (by handler + unique id)."""
+    st = hass.data[DOMAIN]
+    flows = _discovered_flows(hass)
+    keys = [discovery_util.flow_key(f) for f in flows]
+    seen, changed = discovery_util.track_first_seen(st.get("flows_seen", {}), keys, int(time.time()))
+    st["flows_seen"] = seen
+    if changed:
+        await _save(hass)
+    sup = _is_super(hass, user)
+    rows = [_flow_summary(f, (seen.get(k) or [None])[0], sup) for f, k in zip(flows, keys)]
+    rows.sort(key=lambda r: -(r["first_seen"] or 0))
+    return rows
 
 
 def _prepare(result) -> dict[str, Any]:
@@ -471,15 +496,44 @@ def _prepare(result) -> dict[str, Any]:
     return json.loads(json.dumps(r, default=str))
 
 
+async def _flow_out(hass, user, result, domain: str | None = None) -> dict[str, Any]:
+    """A flow result as the portal gets it: prepared, with sanitised `texts`, placeholders and titles; no backend links.
+    The raw handler is only kept for the vendor account."""
+    from homeassistant.helpers.translation import async_get_translations
+
+    out = _prepare(result)
+    dom = domain or str(out.get("handler") or "")
+    fields, sections = flow_text_util.schema_keys(out.get("data_schema"))
+    try:
+        tr = await async_get_translations(hass, hass.config.language or "en", "config", [dom]) if dom else {}
+    except Exception:  # noqa: BLE001 - texts are best effort, the form still works with field names
+        _LOGGER.debug("flow translations unavailable for %s", dom, exc_info=True)
+        tr = {}
+    raw = {**out, "fields": fields, "sections": sections}
+    out["texts"] = flow_text_util.flow_texts(tr, dom, raw)
+    key = discovery_util.OVERRIDE_KEYS.get((dom, out.get("step_id") or ""))
+    if key:
+        out["texts"]["key"] = key
+    out["description_placeholders"] = flow_text_util.clean_placeholders(out.get("description_placeholders"))
+    if out.get("title") is not None:
+        out["title"] = flow_text_util.sanitize(out["title"])[:80] or discovery_util.type_name(dom, discovery_util.kind(None, dom))
+    sup = _is_super(hass, user)
+    vendor_form = dom in discovery_util.SUPPORT_ONLY and not sup and out.get("type") in ("form", "menu", "external")
+    if vendor_form or (out.get("type") == "external" and flow_text_util.needs_support(out.get("url"))):
+        for k in ("url", "data_schema", "menu_options"):
+            out.pop(k, None)
+        out["needs_support"] = True
+        out["texts"].update(description="This device needs setup by support.", fields={}, sections={}, menu={})
+    if not sup:
+        out.pop("handler", None)
+    return out
+
+
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/flows"})
+@websocket_api.async_response
 @_authorized
-def ws_flows(hass, connection, msg):
-    flows = [
-        _flow_summary(f)
-        for f in hass.config_entries.flow.async_progress()
-        if f["context"].get("source") not in HIDDEN_SOURCES
-    ]
-    connection.send_result(msg["id"], flows)
+async def ws_flows(hass, connection, msg):
+    connection.send_result(msg["id"], await _flow_rows(hass, connection.user))
 
 
 def _is_discovered(hass, flow_id) -> bool:
@@ -508,9 +562,9 @@ async def ws_flow_configure(hass, connection, msg):
         connection.send_error(msg["id"], "not_found", "Flow no longer exists")
         return
     except Exception as err:  # noqa: BLE001
-        connection.send_error(msg["id"], "flow_error", str(err))
+        connection.send_error(msg["id"], "flow_error", flow_text_util.sanitize(integrations.iu.clean_reason(err)) or "Something went wrong")
         return
-    connection.send_result(msg["id"], _prepare(result))
+    connection.send_result(msg["id"], await _flow_out(hass, connection.user, result))
 
 
 
@@ -523,6 +577,67 @@ def ws_flow_abort(hass, connection, msg):
         connection.send_error(msg["id"], "forbidden", "Not a discovered flow")
         return
     hass.config_entries.flow.async_abort(msg["flow_id"])
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "hub_mgmt/flow_ignore", vol.Required("flow_id"): str}
+)
+@websocket_api.async_response
+@_authorized
+async def ws_flow_ignore(hass, connection, msg):
+    """Ignore a discovered device for good (an "ignored" entry for its unique id, as the hub core's own ignore does)."""
+    from homeassistant import config_entries
+
+    flow = next((f for f in _discovered_flows(hass) if f["flow_id"] == msg["flow_id"]), None)
+    if flow is None:
+        connection.send_error(msg["id"], "not_found", "That device is no longer waiting")
+        return
+    ctx = flow["context"]
+    if not ctx.get("unique_id"):
+        connection.send_error(msg["id"], "not_supported", "This device cannot be ignored. It will go away when it is no longer found")
+        return
+    name = _flow_summary(flow)["name"]
+    context = config_entries.ConfigFlowContext(source=config_entries.SOURCE_IGNORE)
+    if "discovery_key" in ctx:
+        context["discovery_key"] = ctx["discovery_key"]
+    try:
+        await hass.config_entries.flow.async_init(flow["handler"], context=context, data={"unique_id": ctx["unique_id"], "title": name})
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "ignore_failed", flow_text_util.sanitize(integrations.iu.clean_reason(err)) or "Could not ignore")
+        return
+    entities._audit(hass, connection.user, "discovery_ignore", name, "ok")
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/flow_ignored"})
+@_authorized
+def ws_flow_ignored(hass, connection, msg):
+    sup = _is_super(hass, connection.user)
+    rows = []
+    for e in hass.config_entries.async_entries():
+        if e.source != "ignore":
+            continue
+        created = getattr(e, "created_at", None)
+        rows.append(discovery_util.ignored_view(e.entry_id, e.domain, e.title, created.timestamp() if created else None, sup))
+    rows.sort(key=lambda r: -(r["ignored_at"] or 0))
+    connection.send_result(msg["id"], rows)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "hub_mgmt/flow_unignore", vol.Required("entry_id"): str}
+)
+@websocket_api.async_response
+@_authorized
+async def ws_flow_unignore(hass, connection, msg):
+    """Show again: remove the ignored entry (only `ignore` entries); the hub core then looks for the device again."""
+    e = hass.config_entries.async_get_entry(msg["entry_id"])
+    if e is None or e.source != "ignore":
+        connection.send_error(msg["id"], "not_found", "Not an ignored device")
+        return
+    name = discovery_util.ignored_view(e.entry_id, e.domain, e.title, None)["name"]
+    await hass.config_entries.async_remove(e.entry_id)
+    entities._audit(hass, connection.user, "discovery_unignore", name, "ok")
     connection.send_result(msg["id"], {"ok": True})
 
 

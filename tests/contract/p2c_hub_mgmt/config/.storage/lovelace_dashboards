@@ -1,0 +1,36 @@
+{
+ "version": 1,
+ "minor_version": 1,
+ "key": "lovelace_dashboards",
+ "data": {
+  "items": [
+   {
+    "id": "admin",
+    "url_path": "admin",
+    "mode": "storage",
+    "title": "Admin",
+    "icon": "mdi:shield-account",
+    "show_in_sidebar": true,
+    "require_admin": true
+   },
+   {
+    "id": "dashboard_music",
+    "url_path": "dashboard-music",
+    "title": "Music",
+    "icon": "mdi:music",
+    "show_in_sidebar": true,
+    "require_admin": false,
+    "mode": "storage"
+   },
+   {
+    "id": "our_house",
+    "url_path": "our-house",
+    "title": "Our house",
+    "icon": "mdi:home",
+    "show_in_sidebar": true,
+    "require_admin": false,
+    "mode": "storage"
+   }
+  ]
+ }
+}

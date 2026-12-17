@@ -1,0 +1,26 @@
+{
+ "version": 1,
+ "minor_version": 1,
+ "key": "lovelace.dashboard_music",
+ "data": {
+  "config": {
+   "views": [
+    {
+     "type": "panel",
+     "path": "music",
+     "title": "Music",
+     "icon": "mdi:music",
+     "tez_managed": true,
+     "cards": [
+      {
+       "type": "custom:mass-player-card",
+       "entities": [
+        "media_player.x"
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ }
+}
