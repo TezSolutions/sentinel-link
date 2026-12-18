@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TEZ-640 P2-D contract run: hub_mgmt 0.14.0 against a real HA release (plan TEZ-636 p2d-plan rev 1 §9 step 1).
+"""TEZ-640 P2-D contract run: hub_mgmt 0.15.0 against a real HA release (plan TEZ-636 p2d-plan rev 1 §9 step 1).
 
 Runs against a throwaway HA (run_contract.sh starts it on 127.0.0.1:18640 with configuration.yaml from this folder).
 Owner = HA administrator (`admin`, caps incl. `system`); member = hub_mgmt `homeowner`. Every new command is called
@@ -423,7 +423,7 @@ async def main() -> None:
             except Exception as e:  # noqa: BLE001
                 check(f"{name}: no exception", False, repr(e))
     failed = [r["check"] for r in RESULTS if not r["ok"]]
-    print("CONTRACT " + json.dumps({"ha": ver, "hub_mgmt": "0.14.0", "checks": len(RESULTS), "failed": failed, "pass": not failed}))
+    print("CONTRACT " + json.dumps({"ha": ver, "hub_mgmt": "0.15.0", "checks": len(RESULTS), "failed": failed, "pass": not failed}))
     sys.exit(1 if failed else 0)
 
 

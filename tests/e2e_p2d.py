@@ -261,7 +261,7 @@ async def main():
         async with jar() as adm:
             st, me = await post(adm, "/portal/login", {"username": ADMIN, "password": P}); ok("admin login", st == 200, (st, me))
             d = await ws(adm, type="hub_mgmt/whoami")
-            ok("hub_mgmt answers (0.14.0 or later)", d.get("ok"), d)
+            ok("hub_mgmt answers (0.15.0 or later)", d.get("ok"), d)
             d = await ws(adm, type="hub_mgmt/users_list")
             for u in d["result"]["users"]:
                 if (u.get("username") or "").startswith("e2ep2d"):

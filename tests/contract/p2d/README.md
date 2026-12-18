@@ -1,6 +1,6 @@
 # P2-D contract run (TEZ-640, plan TEZ-636 p2d-plan rev 1 §9 step 1)
 
-Checks hub_mgmt 0.14.0 (Energy, People & places, Calendar, To-do, Media) against a real HA release before it is pinned.
+Checks hub_mgmt 0.15.0 (Energy, People & places, Calendar, To-do, Media) against a real HA release before it is pinned.
 Not part of `run_all.sh` and not shipped to nodes (`tools/sync-regression.sh` drops `tests/contract`).
 
     PY=/path/to/python-with-aiohttp tests/contract/p2d/run_contract.sh 2026.12.1
@@ -28,7 +28,7 @@ The one expected error in the HA log is hub_mgmt's Zigbee2MQTT subscription, as 
     tests/contract/p2d/run_e2e_portal.sh <tez-sentinel-image>/stack/portal/portal.py [2026.12.1]
 
 Runs `tests/e2e_p2d.py` (the node suite that `run_all.sh` also runs) through the real `portal.py`, before any node has
-hub_mgmt 0.14.0. Same throwaway HA as above (`bootstrap_owner.py` onboards an owner), `portal.py` on a unix socket, and
+hub_mgmt 0.15.0. Same throwaway HA as above (`bootstrap_owner.py` onboards an owner), `portal.py` on a unix socket, and
 `portal_front.py`, a self-signed TLS front on 127.0.0.1:18641 in place of the node's nginx (sets `X-Real-IP`; the HA
 config trusts 127.0.0.1 as a proxy, as on nodes). Loopback only; containers and state are removed at the end.
 Results: `results/e2e-portal-<tag>.txt`, the full HA log and its error lines (git-ignored).

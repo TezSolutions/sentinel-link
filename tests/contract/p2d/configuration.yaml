@@ -1,4 +1,4 @@
-# TEZ-640 P2-D contract HA (hub_mgmt 0.14.0). Loopback only, no default_config (no discovery on the LAN, no cloud).
+# TEZ-640 P2-D contract HA (hub_mgmt 0.15.0). Loopback only, no default_config (no discovery on the LAN, no cloud).
 # Fixed test location in the open ocean, far from any customer (plan §7 `customer`).
 homeassistant:
   name: P2D contract
