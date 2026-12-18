@@ -76,6 +76,37 @@ def downsample(points: list[list[Any]], limit: int = 240) -> list[list[Any]]:
     return [points[i] for i in idx]
 
 
+MINIMAL_POINTS, MINIMAL_CHANGES = 60, 30
+
+
+def history_result(series: dict[str, list[tuple[float, str]]], *, entity_id: str | None = None, hours: int | None = None,
+                   start: str | None = None, end: str | None = None, minimal: bool = False) -> dict[str, Any]:
+    """Answer of hub_mgmt/entity_history.
+
+    Old call shape ({entity_id, hours}) -> exactly {"kind", "points", "hours"} as before (the Devices detail page uses it).
+    {entity_id, start/end}               -> {"kind", "points", "start", "end"}
+    {entity_ids: [...]}                  -> {"series": {entity_id: {"kind", "points"}}, "start", "end"} (+ "hours" when given)
+    minimal: fewer points (sparklines): at most 60 numeric points / the last 30 state changes.
+    """
+    def one(rows):
+        out = history_points(rows)
+        if minimal:
+            out["points"] = downsample(out["points"], MINIMAL_POINTS) if out["kind"] == "number" else out["points"][-MINIMAL_CHANGES:]
+        return out
+
+    if entity_id is not None:
+        out = one(series.get(entity_id, []))
+        if start is None:
+            out["hours"] = hours
+        else:
+            out["start"], out["end"] = start, end
+        return out
+    res: dict[str, Any] = {"series": {eid: one(rows) for eid, rows in series.items()}, "start": start, "end": end}
+    if hours is not None:
+        res["hours"] = hours
+    return res
+
+
 def history_points(rows: list[tuple[float, str]]) -> dict[str, Any]:
     """rows = [(unix_seconds, state)] -> numeric series when every real state is a number, else state changes."""
     rows = [(t, s) for t, s in rows if s not in ("unknown", "unavailable", "", None)]

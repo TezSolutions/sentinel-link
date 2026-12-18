@@ -226,7 +226,7 @@ async def ws_scene_activate(hass, connection, msg):
         connection.send_error(msg["id"], "not_found", "Unknown scene")
         return
     try:
-        await hass.services.async_call("scene", "turn_on", {"entity_id": eid}, blocking=True)
+        await hass.services.async_call("scene", "turn_on", {"entity_id": eid}, blocking=True, context=connection.context(msg))
     except Exception as err:  # noqa: BLE001
         _audit(hass, connection.user, "scene_activate", msg["scene_id"], "error")
         connection.send_error(msg["id"], "failed", f"Could not run the scene ({type(err).__name__})")
@@ -318,7 +318,7 @@ async def ws_rule_set_enabled(hass, connection, msg):
         if cfg is not None:
             connection.send_error(msg["id"], "not_found", "Rule is not loaded")
         return
-    await hass.services.async_call("automation", "turn_on" if msg["enabled"] else "turn_off", {"entity_id": eid}, blocking=True)
+    await hass.services.async_call("automation", "turn_on" if msg["enabled"] else "turn_off", {"entity_id": eid}, blocking=True, context=connection.context(msg))
     _audit(hass, connection.user, "rule_enable" if msg["enabled"] else "rule_disable", msg["rule_id"], "ok")
     connection.send_result(msg["id"], {"ok": True})
 
@@ -333,7 +333,7 @@ async def ws_rule_run(hass, connection, msg):
             connection.send_error(msg["id"], "not_found", "Rule is not loaded")
         return
     try:
-        await hass.services.async_call("automation", "trigger", {"entity_id": eid, "skip_condition": True}, blocking=True)
+        await hass.services.async_call("automation", "trigger", {"entity_id": eid, "skip_condition": True}, blocking=True, context=connection.context(msg))
     except Exception as err:  # noqa: BLE001
         _audit(hass, connection.user, "rule_run", msg["rule_id"], "error")
         connection.send_error(msg["id"], "failed", f"The rule could not run ({type(err).__name__})")

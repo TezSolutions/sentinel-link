@@ -298,7 +298,7 @@ async def ws_entity_control(hass, connection, msg):
         connection.send_error(msg["id"], err.code, err.message)
         return
     try:
-        await hass.services.async_call(domain, service, {**data, "entity_id": eid}, blocking=True)
+        await hass.services.async_call(domain, service, {**data, "entity_id": eid}, blocking=True, context=connection.context(msg))
     except Exception as err:  # noqa: BLE001
         _audit(hass, connection.user, "entity_control", eid, "error", {"command": msg["command"]})
         connection.send_error(msg["id"], "failed", f"The device did not accept the command ({type(err).__name__})")
@@ -310,49 +310,91 @@ async def ws_entity_control(hass, connection, msg):
 
 @websocket_api.websocket_command({
     vol.Required("type"): "hub_mgmt/entity_history",
-    vol.Required("entity_id"): str,
+    vol.Optional("entity_id"): str,
     vol.Optional("hours", default=24): vol.All(int, vol.Range(min=1, max=168)),
+    vol.Optional("start"): vol.Any(None, str),
+    vol.Optional("end"): vol.Any(None, str),
+    vol.Optional("entity_ids"): vol.All([str], vol.Length(min=1, max=4)),
+    vol.Optional("minimal", default=False): bool,
 })
 @websocket_api.async_response
 @_entities
 async def ws_entity_history(hass, connection, msg):
-    eid = msg["entity_id"]
-    if er.async_get(hass).async_get(eid) is None and hass.states.get(eid) is None:
-        connection.send_error(msg["id"], "not_found", "Unknown entity")
+    """History of one entity ({entity_id, hours}: the original shape, answer unchanged) or of up to 4 entities.
+
+    Optional: start/end (ISO-8601; window at most 31 days, end defaults to now; replaces `hours`), entity_ids (1..4, answer
+    {"series": {...}}), minimal (fewer points, for sparklines).  See ent_util.history_result for the answer shapes.
+    """
+    single = msg.get("entity_id")
+    multi = msg.get("entity_ids")
+    if (single is None) == (multi is None):
+        connection.send_error(msg["id"], "invalid", "Give entity_id or entity_ids (not both)")
         return
+    eids = [single] if single is not None else list(dict.fromkeys(multi))
+    ereg = er.async_get(hass)
+    for eid in eids:
+        if ereg.async_get(eid) is None and hass.states.get(eid) is None:
+            connection.send_error(msg["id"], "not_found", "Unknown entity")
+            return
+    end = dt_util.utcnow()
+    start_iso = end_iso = None
+    if msg.get("start") or msg.get("end"):
+        now = end
+        s = dt_util.parse_datetime(msg["start"]) if msg.get("start") else None
+        e = dt_util.parse_datetime(msg["end"]) if msg.get("end") else now
+        if (msg.get("start") and s is None) or e is None:
+            connection.send_error(msg["id"], "invalid", "start and end must be ISO-8601 times")
+            return
+        end = min(dt_util.as_utc(e), now)
+        start = dt_util.as_utc(s) if s is not None else end - timedelta(hours=msg["hours"])
+        if start >= end:
+            connection.send_error(msg["id"], "invalid", "start must be before end")
+            return
+        if end - start > timedelta(days=31):
+            start = end - timedelta(days=31)
+        start_iso, end_iso = start.isoformat(), end.isoformat()
+    else:
+        start = end - timedelta(hours=msg["hours"])
+        if multi is not None:
+            start_iso, end_iso = start.isoformat(), end.isoformat()
+    window = bool(msg.get("start") or msg.get("end"))
+    kw = {"entity_id": single, "hours": None if window else msg["hours"], "start": start_iso if (window or multi is not None) else None,
+          "end": end_iso, "minimal": msg["minimal"]}
+    legacy = single is not None and not window and not msg["minimal"]     # the original call shape
     try:
         from homeassistant.components.recorder import get_instance, history
     except Exception:  # noqa: BLE001
-        connection.send_result(msg["id"], {"kind": "none", "points": []})
+        connection.send_result(msg["id"], {"kind": "none", "points": []} if legacy
+                               else eu.history_result({e: [] for e in eids}, **kw))
         return
-    end = dt_util.utcnow()
-    start = end - timedelta(hours=msg["hours"])
 
     def _query():
         return history.get_significant_states(
-            hass, start, end, [eid], include_start_time_state=True,
+            hass, start, end, eids, include_start_time_state=True,
             significant_changes_only=False, minimal_response=True, no_attributes=True)
 
     try:
         res = await get_instance(hass).async_add_executor_job(_query)
     except Exception:  # noqa: BLE001
-        connection.send_result(msg["id"], {"kind": "none", "points": []})
+        connection.send_result(msg["id"], {"kind": "none", "points": []} if legacy
+                               else eu.history_result({e: [] for e in eids}, **kw))
         return
-    rows: list[tuple[float, str]] = []
-    for item in res.get(eid, []):
-        if isinstance(item, dict):
-            state, ts = item.get("state"), item.get("last_changed") or item.get("last_updated")
-        else:
-            state, ts = item.state, item.last_changed
-        if isinstance(ts, str):
-            ts = dt_util.parse_datetime(ts)
-        if isinstance(ts, (int, float)):
-            rows.append((float(ts), state))
-        elif isinstance(ts, datetime):
-            rows.append((ts.timestamp(), state))
-    out = eu.history_points(rows)
-    out["hours"] = msg["hours"]
-    connection.send_result(msg["id"], out)
+    series: dict[str, list[tuple[float, str]]] = {}
+    for eid in eids:
+        rows: list[tuple[float, str]] = []
+        for item in res.get(eid, []):
+            if isinstance(item, dict):
+                state, ts = item.get("state"), item.get("last_changed") or item.get("last_updated")
+            else:
+                state, ts = item.state, item.last_changed
+            if isinstance(ts, str):
+                ts = dt_util.parse_datetime(ts)
+            if isinstance(ts, (int, float)):
+                rows.append((float(ts), state))
+            elif isinstance(ts, datetime):
+                rows.append((ts.timestamp(), state))
+        series[eid] = rows
+    connection.send_result(msg["id"], eu.history_result(series, **kw))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/device_diagnostics", vol.Required("device_id"): str})
