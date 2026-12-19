@@ -407,6 +407,45 @@ NEG = [
     ("guest_statistics", {"type": "recorder/statistics_during_period", "statistic_ids": ["sensor.outside_temperature"],
                           "start_time": H0, "period": "hour"}, {"guest": UN}),
 ]
+# Allowlist 1.1 (TEZ-670 P3, plan 3.4): G-1 traces, G-2 blueprints owner/support only; G-3/G-4 refused for everyone;
+# R6 (G-5): a scoped role may run a routine only if everything it acts on is in scope. `nscope` is an adult limited to
+# the living area. gw_lights_off turns off ALL lights (also kids/garage); gw_living_off (made by r6_fixture) only
+# the living-room ceiling lights. The agent has no script/automation control, so R6's confirmation branch is covered
+# by the unit tests until P5 gives it one.
+NEG += [
+    ("g1_trace_list", {"type": "trace/list", "domain": "automation"}, {"owner": OK, "support": OK, "adult": UN,
+                                                                       "agent": UN}),
+    ("g1_trace_contexts", {"type": "trace/contexts", "domain": "automation"}, {"owner": OK, "adult": UN}),
+    ("g2_blueprint_list", {"type": "blueprint/list", "domain": "automation"}, {"owner": OK, "adult": UN, "agent": UN}),
+    ("g3_trigger_platforms", {"type": "trigger_platforms/subscribe"}, {"owner": NA, "support": NA}),
+    ("g3_condition_platforms", {"type": "condition_platforms/subscribe"}, {"owner": NA, "support": NA}),
+    ("g4_blueprint_import", {"type": "blueprint/import", "url": "https://example.invalid/a.yaml"},
+     {"owner": NA, "support": NA}),
+    ("g4_blueprint_save", {"type": "blueprint/save", "domain": "automation", "path": "x/y.yaml", "yaml": "a: 1"},
+     {"owner": NA}),
+    ("r6_script_all_lights_scoped", svc("script", "turn_on", entity_id="script.gw_lights_off"),
+     {"nscope": NA, "adult": OK, "owner": OK}),
+    ("r6_script_in_scope", svc("script", "turn_on", entity_id="script.gw_living_off"), {"nscope": OK, "adult": OK}),
+    ("r6_script_own_service", {"type": "call_service", "domain": "script", "service": "gw_lights_off",
+                               "target": {"entity_id": "script.gw_lights_off"}}, {"nscope": NA}),
+]
+
+
+async def r6_fixture(s: aiohttp.ClientSession) -> None:
+    """script.gw_living_off (in the living area only), written as the owner through the hub core's own config API."""
+    tok = await owner_ha(s)
+    body = {"alias": "GW living off", "sequence": [{"action": "light.turn_off",
+                                                    "target": {"entity_id": "light.ceiling_lights"}}]}
+    async with s.post(f"{BASE}/api/config/script/config/gw_living_off", json=body,
+                      headers={"Authorization": f"Bearer {tok}"}) as r:
+        check("r6 fixture script saved", r.status == 200, r.status)
+    await asyncio.sleep(2)
+    # both scripts in the living area, so nscope's scope check passes the script itself and R6 decides
+    res = await native_cmds(s, tok, [{"type": "config/entity_registry/update", "entity_id": e, "area_id": "living"}
+                                     for e in ("script.gw_living_off", "script.gw_lights_off")])
+    check("r6 fixture scripts in the living area", all(x.get("success") for x in res), [x.get("success") for x in res])
+
+
 VIS = ("lock.", "camera.", "cover.garage_door", "alarm_control_panel.", "person.", "light.bed_light", "light.kitchen_lights")
 
 
@@ -443,6 +482,7 @@ async def cmd_rbac() -> None:
             v["subscribe_lock_only"] = len((ev or {}).get("a", {}))
             res["visible"][role] = v
             await gw.close()
+        await r6_fixture(s)
         for who in ("owner", "support", "adult", "child", "guest", "agent", "nscope"):
             res["neg"][who] = await run_cases(s, lt[who], who, NEG, who)
     cells = 0

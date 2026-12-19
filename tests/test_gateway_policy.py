@@ -11,9 +11,10 @@ import policy as P  # noqa: E402
 
 AL = P.Allowlist.load(str(GW / "allowlist_v1.json")).for_ha("2026.11.3")
 RAW = json.loads((GW / "allowlist_v1.json").read_text())
-UNROLED = {"brands/access_token", "map_tiles/access_token", "condition_platforms/subscribe",
-           "trigger_platforms/subscribe", "persistent_notification/subscribe", "usage_prediction/common_control",
-           "diagnostics/list", "diagnostics/get", "network", "usb/scan", "homeassistant/expose_new_entities/get"}
+UNROLED = {"brands/access_token", "map_tiles/access_token", "persistent_notification/subscribe",
+           "usage_prediction/common_control", "diagnostics/list", "diagnostics/get", "network", "usb/scan",
+           "homeassistant/expose_new_entities/get"}   # G1 decision 4; the two *_platforms/subscribe moved to refused (1.1 G-3)
+P3 = json.loads((pathlib.Path(__file__).parents[1] / "tools/p3_0_capture.json").read_text())
 
 
 def M(role, **kw):
@@ -21,12 +22,55 @@ def M(role, **kw):
 
 
 # ------------------------------------------------------------------ allowlist v1 shape (G1 freeze)
-def test_allowlist_has_82_commands_3_plumbing_3_refused():
+def test_allowlist_1_1_has_80_commands_3_plumbing_6_refused():   # TEZ-670 plan rev 1 section 3.4
+    assert RAW["version"] == "1.1"
     cls = [e["class"] for e in RAW["commands"].values()]
-    assert sum(c not in ("plumb", "app_push") for c in cls) == 82
+    assert sum(c not in ("plumb", "app_push") for c in cls) == 80
     assert sum(c == "plumb" for c in cls) == 3
-    assert set(RAW["refused"]) == {"cloud/status", "cloud/subscribe_events", "http/config"}
-    assert RAW["counts"] == {"commands": 82, "plumbing": 3, "app": 2, "refused": 3}
+    assert set(RAW["refused"]) == {"cloud/status", "cloud/subscribe_events", "http/config", "blueprint/import",
+                                   "trigger_platforms/subscribe", "condition_platforms/subscribe"}
+    assert RAW["counts"] == {"commands": 80, "plumbing": 3, "app": 2, "refused": 6}
+
+
+@pytest.mark.parametrize("role", P.ROLES)
+def test_g1_g2_traces_and_blueprints_owner_and_support_only(role):
+    for t in ("trace/list", "trace/contexts", "blueprint/list"):
+        want = None if role in ("owner", "support") else P.UNAUTHORIZED
+        assert AL.decide(M(role), t)[1] == want, t
+
+
+@pytest.mark.parametrize("t", ["trigger_platforms/subscribe", "condition_platforms/subscribe", "blueprint/import",
+                               "blueprint/save", "blueprint/delete", "blueprint/substitute", "blueprint/anything"])
+@pytest.mark.parametrize("role", P.ROLES)
+def test_g3_g4_refused_for_owner_too(t, role):
+    assert AL.is_refused(t)
+    assert AL.decide(M(role), t) == (None, P.NOT_ALLOWED)
+
+
+def test_g4_prefix_rule_keeps_blueprint_list():
+    assert not AL.is_refused("blueprint/list")
+    assert AL.decide(M("owner"), "blueprint/list") == ("admin_read", None)
+
+
+def test_g6_validate_config_is_p3():
+    assert RAW["commands"]["validate_config"]["phase"] == "P3"
+    assert RAW["commands"]["validate_config"]["roles"] == ["owner", "support"]
+
+
+def test_g7_no_editor_command_on_the_app_path():
+    editor = [t for t in P3["in_process"] if t.split("/")[0] in (
+        "automation", "script", "input_boolean", "input_number", "input_select", "input_text", "input_datetime",
+        "input_button", "counter", "timer", "schedule", "device_automation")]
+    editor += ["blueprint/save", "blueprint/delete", "blueprint/substitute", "execute_script"]
+    assert "device_automation/trigger/list" in editor   # decision b6f1bf64 (a): in-process only
+    for t in editor:
+        assert t not in RAW["commands"], t
+        assert AL.decide(M("owner"), t)[1] == P.NOT_ALLOWED, t
+
+
+def test_p3_0_capture_fully_accounted():   # second generator source: every editor type has a decision
+    for t in set(P3["observed_ws"]) | set(P3["bundle_ws"]):
+        assert t in RAW["commands"] or AL.is_refused(t) or t in P3["in_process"] or t in P3["not_used"], t
 
 
 def test_every_command_has_class_roles_phase():
@@ -38,7 +82,7 @@ def test_every_command_has_class_roles_phase():
 def test_unroled_11_are_owner_and_support_only():   # G1 decision 4
     for t in UNROLED:
         assert RAW["commands"][t]["roles"] == ["owner", "support"], t
-    assert sum(1 for e in RAW["commands"].values() if e["phase"] == "unreviewed") == 11
+    assert sum(1 for e in RAW["commands"].values() if e["phase"] == "unreviewed") == 9
 
 
 @pytest.mark.parametrize("t", ["cloud/status", "cloud/subscribe_events", "http/config", "http/config/update",

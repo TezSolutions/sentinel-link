@@ -108,3 +108,36 @@ def test_describe():
     s = su.clean_rule(rule(trigger={"type": "sun", "event": "sunset", "offset_min": -30}, actions=[{"type": "scene", "scene_id": "scene.movie"}]))
     assert su.describe(s, {"scene.movie": "Movie"}) == "30 min before sunset: run Movie"
     assert su.describe(su.clean_rule(rule())).startswith("At 07:30 (every day)")
+
+
+# ---------------------------------------------------------------- P3 (TEZ-673): more values, adoption
+
+def test_p3_more_scene_values():
+    c = su.capture("climate", "heat", {"temperature": 21, "preset_mode": "eco", "fan_mode": "auto", "hvac_modes": ["x"]})
+    assert c == {"state": "heat", "temperature": 21, "preset_mode": "eco", "fan_mode": "auto"}
+    c = su.capture("cover", "open", {"current_position": 40, "current_tilt_position": 10})
+    assert c == {"state": "open", "current_position": 40, "current_tilt_position": 10}
+    ents = su.clean_scene_entities({"climate.lr": {"state": "heat_cool", "target_temp_low": 19, "target_temp_high": 24}})
+    assert ents["climate.lr"]["target_temp_high"] == 24
+    with pytest.raises(su.Invalid):
+        su.clean_scene_entities({"light.a": {"state": "on", "preset_mode": "eco"}})
+    assert su.clean_scene_entities({"light.a": {"state": "on", "effect": "rainbow"}}) == {"light.a": {"state": "on"}}
+
+
+def test_p3_adoption():
+    ha_ui = {"id": "1734000000123", "name": "Movie", "entities": {
+        "light.tv": {"state": "on", "brightness": 60, "color_mode": "brightness", "friendly_name": "TV light",
+                     "supported_features": 40, "supported_color_modes": ["brightness"]},
+        "cover.lr": {"state": "closed", "current_position": 0, "friendly_name": "Blind", "device_class": "blind"},
+    }, "metadata": {}}
+    ents, why = su.adoptable(ha_ui)
+    assert why == "" and ents == {"light.tv": {"state": "on", "brightness": 60},
+                                  "cover.lr": {"state": "closed", "current_position": 0}}
+    lossy = {"id": "1", "name": "x", "entities": {"light.tv": {"state": "on", "effect": "rainbow"}}}
+    assert su.adoptable(lossy) == (None, "value")
+    assert su.adoptable({"id": "1", "name": "x", "entities": {"lock.door": {"state": "locked"}}}) == (None, "device")
+    assert su.adoptable({"id": "1", "name": "x", "entities": {"light.a": "on"}})[0] == {"light.a": {"state": "on"}}
+    v = su.scene_view(ha_ui)
+    assert v["editable"] is False and v["adoptable"] is True and v["entities"] is None
+    v = su.scene_view(ha_ui, {"1734000000123"})
+    assert v["editable"] is True and "light.tv" in v["entities"]

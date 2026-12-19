@@ -19,6 +19,7 @@ RULE_ACTION_DOMAINS = ("light", "switch", "fan", "cover", "input_boolean", "medi
 _EID = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 _STATE = re.compile(r"^[a-z_]{1,24}$")
 _TOSTATE = re.compile(r"^[A-Za-z0-9_ .:-]{1,40}$")
+_MODE = re.compile(r"^[A-Za-z0-9_ .-]{1,32}$")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 NAME_MAX = 60
@@ -63,10 +64,17 @@ def capture(domain: str, state: str, attrs: dict[str, Any]) -> dict[str, Any] | 
     elif domain == "fan" and state == "on":
         if isinstance(a.get("percentage"), (int, float)):
             out["percentage"] = a["percentage"]
-    elif domain == "cover" and isinstance(a.get("current_position"), (int, float)):
-        out["current_position"] = a["current_position"]
-    elif domain == "climate" and isinstance(a.get("temperature"), (int, float)):
-        out["temperature"] = a["temperature"]
+    elif domain == "cover":
+        for k in ("current_position", "current_tilt_position"):
+            if isinstance(a.get(k), (int, float)) and not isinstance(a.get(k), bool):
+                out[k] = a[k]
+    elif domain == "climate":
+        for k in ("temperature", "target_temp_low", "target_temp_high"):
+            if isinstance(a.get(k), (int, float)) and not isinstance(a.get(k), bool):
+                out[k] = a[k]
+        for k in ("preset_mode", "fan_mode"):
+            if isinstance(a.get(k), str) and _MODE.match(a[k]):
+                out[k] = a[k]
     return out
 
 
@@ -83,9 +91,15 @@ def clean_scene_entities(raw: Any) -> dict[str, dict[str, Any]]:
             raise Invalid(f"Bad state for {eid}")
         item: dict[str, Any] = {"state": spec["state"]}
         for k, lo, hi in (("brightness", 1, 255), ("color_temp_kelvin", 1000, 12000), ("percentage", 0, 100),
-                          ("current_position", 0, 100), ("temperature", -30, 100)):
+                          ("current_position", 0, 100), ("current_tilt_position", 0, 100), ("temperature", -30, 100),
+                          ("target_temp_low", -30, 100), ("target_temp_high", -30, 100)):
             if k in spec and spec[k] is not None:
                 item[k] = _num(spec[k], lo, hi, k.replace("_", " "))
+        for k in ("preset_mode", "fan_mode"):
+            if spec.get(k) is not None:
+                if eid.split(".")[0] != "climate" or not isinstance(spec[k], str) or not _MODE.match(spec[k]):
+                    raise Invalid(f"Bad {k.replace('_', ' ')} for {eid}")
+                item[k] = spec[k]
         if spec.get("rgb_color") is not None:
             rgb = spec["rgb_color"]
             if not (isinstance(rgb, list) and len(rgb) == 3):
@@ -99,12 +113,54 @@ def scene_config(scene_id: str, name: str, entities: dict[str, dict[str, Any]]) 
     return {"id": scene_id, "name": name, "entities": entities}
 
 
-def scene_view(cfg: dict[str, Any]) -> dict[str, Any]:
+def scene_view(cfg: dict[str, Any], adopted: set[str] | frozenset[str] = frozenset()) -> dict[str, Any]:
     sid = str(cfg.get("id", ""))
     ents = cfg.get("entities") if isinstance(cfg.get("entities"), dict) else {}
-    return {"id": sid, "name": str(cfg.get("name", ""))[:NAME_MAX * 2], "editable": sid.startswith(PREFIX),
-            "entities": {k: v for k, v in ents.items() if isinstance(v, (dict, str))} if sid.startswith(PREFIX) else None,
-            "count": len(ents)}
+    ed = sid.startswith(PREFIX) or sid in adopted
+    v = {"id": sid, "name": str(cfg.get("name", ""))[:NAME_MAX * 2], "editable": ed,
+         "entities": {k: x for k, x in ents.items() if isinstance(x, (dict, str))} if ed else None, "count": len(ents)}
+    if not ed:
+        v["adoptable"] = adoptable(cfg)[0] is not None
+    return v
+
+
+# Attributes HA's scene editor stores that describe the device, not the scene (dropped on adoption).
+_DESCRIPTIVE = {
+    "friendly_name", "icon", "entity_id", "supported_features", "supported_color_modes", "color_mode", "min_mireds",
+    "max_mireds", "min_color_temp_kelvin", "max_color_temp_kelvin", "effect_list", "hs_color", "xy_color", "color_temp",
+    "current_temperature", "current_humidity", "hvac_modes", "min_temp", "max_temp", "target_temp_step", "fan_modes",
+    "preset_modes", "swing_modes", "hvac_action", "percentage_step", "device_class", "assumed_state", "attribution",
+    "unit_of_measurement", "last_triggered", "restored", "editable", "source_list", "sound_mode_list",
+}
+
+
+def adoptable(cfg: dict[str, Any]) -> tuple[dict[str, dict[str, Any]] | None, str]:
+    """A scene made in the HA UI -> (catalog values, "") when every device and every value that matters fits the scene
+    catalog; else (None, reason key). Descriptive attributes are dropped; a value that matters is never dropped."""
+    ents = cfg.get("entities") if isinstance(cfg, dict) else None
+    if not isinstance(ents, dict) or not ents or len(ents) > MAX_SCENE_ENTITIES:
+        return None, "shape"
+    if set(cfg) - {"id", "name", "entities", "icon", "metadata"}:
+        return None, "options"
+    out: dict[str, Any] = {}
+    for eid, spec in ents.items():
+        if isinstance(spec, str):
+            spec = {"state": spec}
+        if not isinstance(eid, str) or not _EID.match(eid) or eid.split(".")[0] not in SCENE_DOMAINS \
+                or not isinstance(spec, dict) or not isinstance(spec.get("state"), str):
+            return None, "device"
+        dom = eid.split(".")[0]
+        keep = capture(dom, spec["state"], spec)
+        if keep is None:
+            return None, "state"
+        lost = {k for k in set(spec) - set(keep) - _DESCRIPTIVE - {"state"} if spec[k] is not None}
+        if lost:
+            return None, "value"
+        out[eid] = keep
+    try:
+        return clean_scene_entities(out), ""
+    except Invalid:
+        return None, "value"
 
 
 # ---------------------------------------------------------------- rules

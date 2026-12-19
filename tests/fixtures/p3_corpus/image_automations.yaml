@@ -1,0 +1,138 @@
+# UPS Monitoring Automations
+
+# Alert when UPS goes on battery
+- id: 'ups_on_battery_alert'
+  alias: 'UPS: On Battery Alert'
+  description: 'Send notification when UPS switches to battery power'
+  trigger:
+    - platform: state
+      entity_id: sensor.tezsentinel_ups_status
+      to: 'OB'  # On Battery
+  action:
+    - service: persistent_notification.create
+      data:
+        title: "⚠️ UPS On Battery"
+        message: "Power failure detected! UPS is running on battery. Battery: {{ states('sensor.tezsentinel_ups_battery_charge') }}%"
+    - service: notify.persistent_notification
+      data:
+        title: "UPS Power Failure"
+        message: "TezSentinel UPS switched to battery power at {{ now().strftime('%H:%M:%S') }}"
+
+# Alert when power is restored
+- id: 'ups_power_restored'
+  alias: 'UPS: Power Restored'
+  description: 'Send notification when AC power is restored'
+  trigger:
+    - platform: state
+      entity_id: sensor.tezsentinel_ups_status
+      to: 'OL'  # Online
+  action:
+    - service: persistent_notification.create
+      data:
+        title: "✅ UPS Power Restored"
+        message: "AC power has been restored. UPS is back online. Battery: {{ states('sensor.tezsentinel_ups_battery_charge') }}%"
+
+# Warning at 30% battery
+- id: 'ups_battery_30_percent'
+  alias: 'UPS: Battery 30% Warning'
+  description: 'Warn when battery drops to 30%'
+  trigger:
+    - platform: numeric_state
+      entity_id: sensor.tezsentinel_ups_battery_charge
+      below: 30
+  condition:
+    - condition: state
+      entity_id: sensor.tezsentinel_ups_status
+      state: 'OB'  # Only if on battery
+  action:
+    - service: persistent_notification.create
+      data:
+        title: "⚠️ UPS Battery Low - 30%"
+        message: "UPS battery at {{ states('sensor.tezsentinel_ups_battery_charge') }}%. Estimated runtime: {{ states('sensor.tezsentinel_ups_battery_runtime') }} minutes"
+
+# Critical alert at 20% battery with shutdown preparation
+- id: 'ups_battery_20_percent_critical'
+  alias: 'UPS: Battery 20% Critical - Prepare Shutdown'
+  description: 'Critical alert at 20% battery and prepare for shutdown'
+  trigger:
+    - platform: numeric_state
+      entity_id: sensor.tezsentinel_ups_battery_charge
+      below: 20
+  condition:
+    - condition: state
+      entity_id: sensor.tezsentinel_ups_status
+      state: 'OB'  # Only if on battery
+  action:
+    - service: persistent_notification.create
+      data:
+        title: "🚨 CRITICAL: UPS Battery at 20%"
+        message: "CRITICAL! Battery at {{ states('sensor.tezsentinel_ups_battery_charge') }}%. System shutdown imminent! Estimated runtime: {{ states('sensor.tezsentinel_ups_battery_runtime') }} minutes"
+    # Add your shutdown script/command here if desired
+    # Example: Call a script that gracefully shuts down services
+    # - service: shell_command.graceful_shutdown
+
+# Low battery runtime warning (5 minutes remaining)
+- id: 'ups_low_runtime'
+  alias: 'UPS: Low Runtime Warning'
+  description: 'Alert when less than 5 minutes of runtime remains'
+  trigger:
+    - platform: numeric_state
+      entity_id: sensor.tezsentinel_ups_battery_runtime
+      below: 5
+  condition:
+    - condition: state
+      entity_id: sensor.tezsentinel_ups_status
+      state: 'OB'  # Only if on battery
+  action:
+    - service: persistent_notification.create
+      data:
+        title: "🚨 UPS: Less than 5 Minutes Remaining"
+        message: "Critical! Only {{ states('sensor.tezsentinel_ups_battery_runtime') }} minutes of battery runtime remaining. Battery charge: {{ states('sensor.tezsentinel_ups_battery_charge') }}%"
+
+# Battery needs replacement
+- id: 'ups_replace_battery'
+  alias: 'UPS: Replace Battery Warning'
+  description: 'Alert when UPS reports battery needs replacement'
+  trigger:
+    - platform: state
+      entity_id: sensor.tezsentinel_ups_status
+      to: 'RB'  # Replace Battery
+  action:
+    - service: persistent_notification.create
+      data:
+        title: "🔋 UPS Battery Needs Replacement"
+        message: "The UPS has detected that the battery needs to be replaced. Please schedule maintenance."
+
+# Communication lost with UPS
+- id: 'ups_communication_lost'
+  alias: 'UPS: Communication Lost'
+  description: 'Alert when communication with UPS is lost'
+  trigger:
+    - platform: state
+      entity_id: sensor.tezsentinel_ups_status
+      to: 'unavailable'
+      for:
+        minutes: 2
+  action:
+    - service: persistent_notification.create
+      data:
+        title: "❌ UPS Communication Lost"
+        message: "Lost communication with TezSentinel UPS. Check NUT service and USB connection."
+
+# Daily UPS status report (optional)
+- id: 'ups_daily_status'
+  alias: 'UPS: Daily Status Report'
+  description: 'Daily UPS health report at 9 AM'
+  trigger:
+    - platform: time
+      at: '09:00:00'
+  action:
+    - service: persistent_notification.create
+      data:
+        title: "📊 Daily UPS Status Report"
+        message: |
+          UPS Status: {{ states('sensor.tezsentinel_ups_status') }}
+          Battery Charge: {{ states('sensor.tezsentinel_ups_battery_charge') }}%
+          UPS Load: {{ states('sensor.tezsentinel_ups_load') }}%
+          Input Voltage: {{ states('sensor.tezsentinel_ups_input_voltage') }}V
+          Output Voltage: {{ states('sensor.tezsentinel_ups_output_voltage') }}V

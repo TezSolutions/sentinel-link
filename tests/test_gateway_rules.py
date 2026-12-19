@@ -109,3 +109,88 @@ def test_r5_registry_events_name_only_in_scope_items():
     assert R.registry_event_visible("device_registry_updated", {"device_id": "dev-kids"}, ok, dev_ok)
     assert not R.registry_event_visible("device_registry_updated", {"device_id": "dev-garage"}, ok, dev_ok)
     assert R.registry_event_visible("themes_updated", {}, ok, dev_ok)
+
+
+# ------------------------------------------------------------------ R6 (P3 Finding 3, allowlist 1.1 G-5)
+ITEMS = {
+    "script.bedtime": {"entities": ["light.bed_light", "script.kids_off"], "raw": {"sequence": []}},
+    "script.kids_off": {"entities": ["light.kitchen"], "raw": {"sequence": []}},
+    "script.lock_up": {"entities": ["light.kitchen"], "devices": ["dev_front_lock"], "raw": {"sequence": []}},
+    "script.whole_floor": {"entities": [], "floors": ["ground"], "raw": {"sequence": []}},
+    "script.templated": {"entities": ["light.kitchen"], "raw": {"sequence": [{"action": "light.turn_on",
+                                                                              "target": {"entity_id": "{{ x }}"}}]}},
+    "script.loop_a": {"entities": ["script.loop_b", "light.kitchen"], "raw": {}},
+    "script.loop_b": {"entities": ["script.loop_a"], "raw": {}},
+    "automation.night": {"entities": ["scene.night"], "areas": ["kids"], "raw": {"id": "1"}},
+    "scene.night": {"entities": ["light.bed_light"], "raw": None},
+    "script.all_lights_off": {"entities": [], "raw": {"sequence": [{"action": "light.turn_off",
+                                                                     "target": {"entity_id": "all"}}]}},
+    "script.everything_off": {"entities": [], "raw": {"sequence": [{"action": "homeassistant.turn_off",
+                                                                     "target": {"entity_id": "all"}}]}},
+    "automation.from_ha_blueprint": {"entities": ["light.kitchen"],
+                                     "raw": {"use_blueprint": {"path": "homeassistant/motion_light.yaml"}}},
+    "automation.from_tez_template": {"entities": ["light.kitchen"],
+                                     "raw": {"use_blueprint": {"path": "sentinel/motion_light.yaml"}}},
+}
+DEVICES = {"dev_front_lock": ["lock.front_door"]}
+AREAS = {"kids": ["sensor.kids_temp"]}
+
+
+STATES = {"light": ["light.bed_light", "light.kitchen", "light.garage"], "lock": ["lock.front_door"]}
+
+
+def collect(item):
+    return R.r6_collect(item, ITEMS.get, lambda d: DEVICES.get(d, []), lambda a: AREAS.get(a, []),
+                        lambda d: STATES.get(d, []))
+
+
+def no_confirm(_e):
+    return False
+
+
+def test_r6_applies_and_items():
+    assert R.r6_applies("script", "turn_on") and R.r6_applies("script", "good_night")
+    assert R.r6_applies("automation", "trigger") and R.r6_applies("automation", "turn_off")
+    assert not R.r6_applies("automation", "reload") and not R.r6_applies("light", "turn_on")
+    assert R.r6_items("script", "turn_on", {"script.a", "light.x"}) == {"script.a"}
+    assert R.r6_items("script", "bedtime", set()) == {"script.bedtime"}
+
+
+def test_r6_follows_nested_scripts_scenes_devices_areas():
+    ents, opaque = collect("script.bedtime")
+    assert not opaque and ents == {"light.bed_light", "script.kids_off", "light.kitchen"}
+    ents, _ = collect("script.lock_up")
+    assert "lock.front_door" in ents
+    ents, _ = collect("automation.night")
+    assert ents == {"scene.night", "light.bed_light", "sensor.kids_temp"}
+    ents, opaque = collect("script.loop_a")      # a cycle ends
+    assert not opaque and "light.kitchen" in ents
+
+
+def test_r6_all_targets_expand_to_the_domain():
+    ents, opaque = collect("script.all_lights_off")
+    assert not opaque and ents == set(STATES["light"])
+    assert R.r6_verdict(ents, opaque, ok, no_confirm) == R.R6_NOT_ALLOWED      # light.garage is outside SCOPE
+    assert R.r6_all_domains({"sequence": [{"service": "light.turn_on", "data": {"area_id": ["all"]}}]}) == {"light"}
+    assert R.r6_all_domains({"sequence": [{"action": "light.turn_on", "target": {"area_id": "kids"}}]}) == set()
+
+
+def test_r6_fails_closed():
+    for item in ("script.everything_off", "script.whole_floor", "script.templated", "automation.from_ha_blueprint", "script.unknown"):
+        assert collect(item)[1] is True, item
+    assert collect("automation.from_tez_template")[1] is False
+
+
+def test_r6_verdicts():
+    scope = SCOPE | {"script.kids_off", "script.lock_up", "lock.front_door", "scene.night"}
+    in_scope = scope.__contains__
+    ents, op = collect("script.bedtime")
+    assert R.r6_verdict(ents, op, in_scope, no_confirm) is None
+    # adult runs a script that acts outside the scope -> not_allowed (Finding 3)
+    assert R.r6_verdict(ents, op, ok, no_confirm) == R.R6_NOT_ALLOWED
+    # agent: a script that unlocks a lock -> confirmation_required, even when everything is in scope
+    ents, op = collect("script.lock_up")
+    assert R.r6_verdict(ents, op, in_scope, lambda e: e.startswith("lock.")) == R.R6_CONFIRM
+    # out of scope wins over confirmation
+    assert R.r6_verdict(ents | {"light.garage"}, op, in_scope, lambda e: e.startswith("lock.")) == R.R6_NOT_ALLOWED
+    assert R.r6_verdict(set(), True, in_scope, no_confirm) == R.R6_NOT_ALLOWED

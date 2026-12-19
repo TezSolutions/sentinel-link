@@ -1,0 +1,23 @@
+blueprint:
+  name: Low battery alert
+  description: Send a notification when a device battery drops below a level.
+  domain: automation
+  author: Tez Solutions
+  input:
+    battery:
+      name: Battery level
+      selector: {entity: {filter: [{domain: sensor, device_class: [battery]}]}}
+    below:
+      name: Below (%)
+      default: 20
+      selector: {number: {min: 5, max: 50, step: 5}}
+    message:
+      name: Message
+      selector: {text: {}}
+triggers:
+  - trigger: numeric_state
+    entity_id: !input battery
+    below: !input below
+actions:
+  - action: persistent_notification.create
+    data: {message: !input message}

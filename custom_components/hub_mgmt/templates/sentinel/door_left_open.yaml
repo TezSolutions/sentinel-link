@@ -1,0 +1,24 @@
+blueprint:
+  name: Door left open
+  description: Send a notification when a door or window stays open too long.
+  domain: automation
+  author: Tez Solutions
+  input:
+    door:
+      name: Door or window sensor
+      selector: {entity: {filter: [{domain: binary_sensor, device_class: [door, window, garage_door, opening]}]}}
+    minutes:
+      name: Open for (minutes)
+      default: 10
+      selector: {number: {min: 1, max: 240, step: 1}}
+    message:
+      name: Message
+      selector: {text: {}}
+triggers:
+  - trigger: state
+    entity_id: !input door
+    to: "on"
+    for: {minutes: !input minutes}
+actions:
+  - action: persistent_notification.create
+    data: {message: !input message}

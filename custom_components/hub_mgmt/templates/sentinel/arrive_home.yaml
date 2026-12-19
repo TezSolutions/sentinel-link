@@ -1,0 +1,19 @@
+blueprint:
+  name: Arrive home
+  description: Run a scene when a person arrives home.
+  domain: automation
+  author: Tez Solutions
+  input:
+    person:
+      name: Person
+      selector: {entity: {filter: [{domain: person}]}}
+    scene:
+      name: Scene
+      selector: {entity: {filter: [{domain: scene}]}}
+triggers:
+  - trigger: state
+    entity_id: !input person
+    to: home
+actions:
+  - action: scene.turn_on
+    target: {entity_id: !input scene}
