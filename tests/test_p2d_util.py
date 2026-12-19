@@ -85,7 +85,7 @@ def test_no_fossil_or_map_token_calls():
 
 def test_manifest_version():
     import json
-    assert json.loads((HM / "manifest.json").read_text())["version"] == "0.15.0"
+    assert json.loads((HM / "manifest.json").read_text())["version"] == "0.16.0"
 
 
 # ---------------------------------------------------------------- energy
