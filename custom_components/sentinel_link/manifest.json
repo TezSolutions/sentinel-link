@@ -14,12 +14,14 @@
   ],
   "documentation": "https://github.com/TezSolutions/sentinel-link",
   "issue_tracker": "https://github.com/TezSolutions/sentinel-link/issues",
-  "homeassistant": "2026.6.0",
   "after_dependencies": [
     "mobile_app",
     "webhook",
     "logbook",
     "history",
-    "recorder"
+    "recorder",
+    "mqtt",
+    "network",
+    "zeroconf"
   ]
 }
