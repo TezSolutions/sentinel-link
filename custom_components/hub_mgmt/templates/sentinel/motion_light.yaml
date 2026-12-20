@@ -1,6 +1,6 @@
 blueprint:
   name: Motion light
-  description: Turn a light on when motion is seen and off again after the room is quiet.
+  description: Turn a light on when there is motion, and off when the room is quiet.
   domain: automation
   author: Tez Solutions
   input:

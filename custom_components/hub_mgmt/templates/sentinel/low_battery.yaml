@@ -1,6 +1,6 @@
 blueprint:
-  name: Low battery alert
-  description: Send a notification when a device battery drops below a level.
+  name: Low battery
+  description: Send a notice when a device battery drops below a level.
   domain: automation
   author: Tez Solutions
   input:

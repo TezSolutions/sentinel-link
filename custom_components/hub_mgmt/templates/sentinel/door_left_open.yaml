@@ -1,6 +1,6 @@
 blueprint:
   name: Door left open
-  description: Send a notification when a door or window stays open too long.
+  description: Send a notice when a door or window stays open too long.
   domain: automation
   author: Tez Solutions
   input:
