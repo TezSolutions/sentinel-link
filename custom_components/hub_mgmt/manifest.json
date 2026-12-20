@@ -1,11 +1,11 @@
 {
   "domain": "hub_mgmt",
   "name": "Hub Mgmt",
-  "version": "0.16.0",
-  "documentation": "https://tezsolutions.in",
-  "dependencies": ["http", "frontend", "panel_custom", "websocket_api"],
   "after_dependencies": ["mqtt", "matter", "zha", "energy", "recorder", "logbook", "search", "trace", "person", "zone", "calendar", "todo", "media_source", "backup", "usb", "network"],
   "codeowners": [],
+  "dependencies": ["http", "frontend", "panel_custom", "websocket_api"],
+  "documentation": "https://tezsolutions.in",
+  "iot_class": "local_push",
   "requirements": [],
-  "iot_class": "local_push"
+  "version": "0.16.0"
 }
