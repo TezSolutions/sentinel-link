@@ -1,6 +1,6 @@
 blueprint:
-  name: Night check
-  description: At a set time, send a notification if a lock is still unlocked.
+  name: Night lock check
+  description: At a set time, send a notice if a lock is still open.
   domain: automation
   author: Tez Solutions
   input:

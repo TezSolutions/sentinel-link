@@ -1,5 +1,5 @@
 blueprint:
-  name: Away mode lights
+  name: Lights off when leaving
   description: Turn a light off when a person leaves home.
   domain: automation
   author: Tez Solutions

@@ -1,6 +1,6 @@
 blueprint:
   name: Leak alert
-  description: Send a notification when a leak sensor detects water.
+  description: Send a notice when a leak sensor finds water.
   domain: automation
   author: Tez Solutions
   input:
