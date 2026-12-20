@@ -1,6 +1,5 @@
 # Sentinel Link
 
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![GitHub Release](https://img.shields.io/github/release/TezSolutions/sentinel-link.svg)](https://github.com/TezSolutions/sentinel-link/releases)
 
 A Home Assistant custom integration that bridges external scripts into HA entities and forwards availability, system metrics, and notifications to a cloud MQTT broker (Flespi).
@@ -14,13 +13,25 @@ A Home Assistant custom integration that bridges external scripts into HA entiti
 - **Notification forwarding** — HA notifications relayed to the cloud broker
 - **Bundled scripts** — ships with `vigi_alarm.py` (TP-Link VIGI camera sound alarm control)
 
-## Installation via HACS
+## Installation
 
-1. In Home Assistant → HACS → Integrations → ⋮ → Custom repositories
-2. Add `https://github.com/TezSolutions/sentinel-link` (category: Integration)
-3. Install **Sentinel Link**
-4. Restart Home Assistant
-5. Settings → Integrations → Add Integration → **Sentinel Link**
+Sentinel Link ships inside the TezSentinel node image: the image build (`tools/sync-regression.sh` in
+`tez-sentinel-image`) copies `custom_components/sentinel_link`, `hub_mgmt` and the `zeroconf` shim from this repo.
+Nodes need nothing else.
+
+This repo is **not** a HACS repository. It holds three integrations (`hub_mgmt`, `sentinel_link` and the `zeroconf`
+shim), and HACS installs only the first folder under `custom_components`, which is `hub_mgmt`. Do not add it to HACS as a
+custom repository.
+
+To install by hand on another Home Assistant (2026.6.0 or later):
+
+1. Copy `custom_components/sentinel_link` into the `custom_components` folder of your Home Assistant config.
+   Copy `custom_components/zeroconf` only on a Sentinel node: it replaces the core zeroconf integration.
+2. Restart Home Assistant.
+3. Settings → Integrations → Add Integration → **Sentinel Link**
+
+CI runs hassfest on `sentinel_link` and `hub_mgmt`. The `zeroconf` shim is left out of hassfest on purpose: it takes the
+core `zeroconf` domain.
 
 ## Configuration
 

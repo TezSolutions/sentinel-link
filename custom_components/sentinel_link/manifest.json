@@ -1,25 +1,27 @@
 {
   "domain": "sentinel_link",
   "name": "Sentinel Link",
-  "version": "1.10.0",
-  "iot_class": "local_push",
-  "config_flow": true,
-  "dependencies": [
-    "http",
-    "websocket_api"
-  ],
-  "requirements": [],
-  "codeowners": [
-    "@VignanTej"
-  ],
-  "documentation": "https://github.com/TezSolutions/sentinel-link",
-  "issue_tracker": "https://github.com/TezSolutions/sentinel-link/issues",
-  "homeassistant": "2026.6.0",
   "after_dependencies": [
     "mobile_app",
     "webhook",
     "logbook",
     "history",
-    "recorder"
-  ]
+    "recorder",
+    "mqtt",
+    "network",
+    "zeroconf"
+  ],
+  "codeowners": [
+    "@VignanTej"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "http",
+    "websocket_api"
+  ],
+  "documentation": "https://github.com/TezSolutions/sentinel-link",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/TezSolutions/sentinel-link/issues",
+  "requirements": [],
+  "version": "1.10.0"
 }

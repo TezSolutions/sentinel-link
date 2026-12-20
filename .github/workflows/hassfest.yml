@@ -5,10 +5,24 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: home-assistant/actions/hassfest@master
+      - uses: actions/checkout@v7
+      # hassfest validates every custom_components/*/manifest.json it finds. The zeroconf folder is
+      # not ours to validate: it is the mDNS shim (TEZ-640, TEZ-669) that deliberately takes the core
+      # zeroconf domain and imports the core module. So hassfest gets a copy of the workspace that
+      # holds only our own integrations (TEZ-768).
+      - name: Stage the integrations hassfest checks
+        run: |
+          mkdir -p "$RUNNER_TEMP/hassfest/custom_components"
+          for c in sentinel_link hub_mgmt; do
+            cp -r "custom_components/$c" "$RUNNER_TEMP/hassfest/custom_components/$c"
+          done
+      - name: hassfest
+        run: |
+          echo "::add-matcher::$GITHUB_WORKSPACE/.github/hassfest-matcher.json"
+          docker run --rm -v "$RUNNER_TEMP/hassfest:/github/workspace" ghcr.io/home-assistant/hassfest
