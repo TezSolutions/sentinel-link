@@ -421,7 +421,7 @@ async def t3(s: aiohttp.ClientSession, fx: dict) -> None:
     hub.ip = "203.0.113.36"
     st, out, tr = await hub.full("apple", sub)
     check("another address still signs in", st == 200 and bool(tr) and tr.get("access_token"), (st, out))
-    check("keys fetched over HTTPS from the (fake) provider endpoints", FETCHES["apple"] >= 0, FETCHES)
+    check("keys fetched over HTTPS from the (fake) provider endpoints", FETCHES["apple"] >= 1 and FETCHES["google"] >= 1, FETCHES)
 
 
 async def restart_check(s: aiohttp.ClientSession, fx: dict) -> None:
