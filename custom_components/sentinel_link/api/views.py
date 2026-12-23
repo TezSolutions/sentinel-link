@@ -606,13 +606,20 @@ class LoginsView(_LoginsBase):
             return _err(400, "invalid_query", "since, until, limit and before must be numbers")
         if not 1 <= limit <= 1000:
             return _err(400, "invalid_query", "limit must be 1-1000")
-        for key, allowed in (("door", svc.log.DOORS), ("outcome", svc.log.OUTCOMES)):
+        for key, allowed in (("door", svc.log.DOORS), ("outcome", svc.log.OUTCOMES), ("method", ll_methods(svc))):
             if key in q and q[key] not in allowed:
                 return _err(400, "invalid_query", f"{key} must be one of: {', '.join(allowed)}")
         alerts_only = q.get("alerts_only", "").lower() in ("1", "true", "yes")
         res = svc.log.query(user.id, svc.role_of(user), role, user=q.get("user"), door=q.get("door"), outcome=q.get("outcome"),
-                            since=since, until=until, alerts_only=alerts_only, limit=limit, before=before)
+                            method=q.get("method"), since=since, until=until, alerts_only=alerts_only, limit=limit, before=before)
         return web.json_response(res, headers=_JSON_HEADERS)
+
+
+def ll_methods(svc) -> tuple[str, ...]:
+    """Sign-in methods the hub's login log knows (older hub_mgmt without TEZ-790: none, so the filter is refused)."""
+    import sys
+    mod = sys.modules.get(type(svc.log).__module__)
+    return tuple(getattr(mod, "METHODS", ()) or ())
 
 
 class LoginsSummaryView(_LoginsBase):

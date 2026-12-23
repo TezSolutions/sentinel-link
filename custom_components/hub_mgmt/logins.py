@@ -33,7 +33,7 @@ def _role(hass, user):
 
 @websocket_api.websocket_command({
     vol.Required("type"): "hub_mgmt/login_list",
-    vol.Optional("user"): vol.All(str, vol.Length(max=80)), vol.Optional("door"): vol.In(ll.DOORS), vol.Optional("outcome"): vol.In(ll.OUTCOMES),
+    vol.Optional("user"): vol.All(str, vol.Length(max=80)), vol.Optional("door"): vol.In(ll.DOORS), vol.Optional("outcome"): vol.In(ll.OUTCOMES), vol.Optional("method"): vol.In(ll.METHODS),
     vol.Optional("since"): vol.Coerce(float), vol.Optional("until"): vol.Coerce(float), vol.Optional("alerts_only", default=False): bool,
     vol.Optional("limit", default=100): vol.All(int, vol.Range(min=1, max=1000)), vol.Optional("before"): int})
 @websocket_api.async_response
@@ -44,7 +44,7 @@ async def ws_login_list(hass, connection, msg):
         connection.send_error(msg["id"], "unavailable", "Sign-in history is not available")
         return
     u = connection.user
-    q = {k: msg[k] for k in ("user", "door", "outcome", "since", "until", "before") if k in msg}
+    q = {k: msg[k] for k in ("user", "door", "outcome", "method", "since", "until", "before") if k in msg}
     connection.send_result(msg["id"], s.log.query(u.id, _role(hass, u), None, alerts_only=msg["alerts_only"], limit=msg["limit"], **q))
 
 

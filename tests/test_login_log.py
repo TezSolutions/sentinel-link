@@ -160,7 +160,7 @@ def test_no_secret_fields_exist():
     lg = log_with_people()
     blob = json.dumps(lg.dump())
     assert not re.search(r"(?i)password\"\s*:|token\"\s*:|\"code\"", blob)
-    assert set(lg.entries[0]) <= {"seq", "ts", "kind", "user_id", "username", "name", "role", "door", "outcome", "ip", "device", "flags", "prev", "hash"}
+    assert set(lg.entries[0]) <= {"seq", "ts", "kind", "user_id", "username", "name", "role", "door", "outcome", "ip", "device", "flags", "prev", "hash", "v", "method"}
 
 
 # ------------------------------------------------------------------ query

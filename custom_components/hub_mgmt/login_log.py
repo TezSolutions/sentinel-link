@@ -21,8 +21,14 @@ import time
 from typing import Any
 
 DOORS = ("portal", "hub", "link_app", "link_token", "support")
-OUTCOMES = ("success", "wrong_password", "wrong_2fa", "blocked", "downloaded")
-KINDS = ("signin", "support_bundle")
+OUTCOMES = ("success", "wrong_password", "wrong_2fa", "blocked", "downloaded",
+            # TEZ-790: Google / Apple / WhatsApp sign-in, and sign-in method changes (kind "identity")
+            "wrong_provider_token", "not_linked", "keys_unavailable", "code_sent", "wrong_code", "code_limit", "bridge_down",
+            "link", "link_pending", "unlink")
+FAILED = ("wrong_password", "wrong_2fa", "blocked", "wrong_provider_token", "not_linked", "wrong_code", "code_limit")
+KINDS = ("signin", "support_bundle", "identity")
+METHODS = ("password", "passkey", "google", "apple", "whatsapp", "token")
+FORMAT = 2       # v2 adds "method" to the hashed fields; v1 entries (no "v") keep their old hash and still verify
 FLAGS = ("new_ip", "failed_burst", "support", "bundle")
 FULL_ROLES = ("homeowner", "admin", "superadmin")
 FULL_LINK_ROLES = (None, "manager", "admin")     # a token capped below manager only ever sees its own user's entries
@@ -40,6 +46,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "notify_services": [],            # extra Home Assistant notify services (e.g. "mobile_app_phone") that also get every alert
 }
 _HASHED = ("seq", "ts", "kind", "user_id", "username", "name", "role", "door", "outcome", "ip", "device", "flags")
+_HASHED_V2 = (*_HASHED, "v", "method")
 
 
 def device_label(ua: str | None) -> str:
@@ -56,7 +63,8 @@ def device_label(ua: str | None) -> str:
 
 
 def _digest(prev: str, entry: dict[str, Any]) -> str:
-    body = json.dumps({k: entry.get(k) for k in _HASHED}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    fields = _HASHED_V2 if entry.get("v") == 2 else _HASHED
+    body = json.dumps({k: entry.get(k) for k in fields}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256((prev + body).encode()).hexdigest()
 
 
@@ -89,11 +97,13 @@ class LoginLog:
 
     # ------------------------------------------------------------------ writing
     def append(self, *, now: float | None = None, kind: str = "signin", user_id: str | None, username: str | None, name: str | None,
-               role: str | None, door: str, outcome: str, ip: str | None, device: str | None = None) -> dict[str, Any]:
+               role: str | None, door: str, outcome: str, ip: str | None, device: str | None = None,
+               method: str | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
         kind = kind if kind in KINDS else "signin"
         door = door if door in DOORS else "hub"
         outcome = outcome if outcome in OUTCOMES else "blocked"
+        method = method if method in METHODS else ("password" if kind == "signin" and door != "support" else None)
         flags: list[str] = []
         if kind == "signin" and outcome == "success" and user_id and ip:
             seen = self.known_ips.setdefault(user_id, [])
@@ -102,9 +112,9 @@ class LoginLog:
             if ip not in seen:
                 seen.append(ip)
                 del seen[:-MAX_IPS_PER_USER]
-        if kind == "signin" and outcome in ("wrong_password", "wrong_2fa", "blocked"):
+        if kind == "signin" and outcome in FAILED:
             recent = 1 + sum(1 for e in self.entries[-200:] if e["ts"] >= now - BURST_WINDOW_S and e["kind"] == "signin"
-                             and e["outcome"] in ("wrong_password", "wrong_2fa", "blocked")
+                             and e["outcome"] in FAILED
                              and ((username and e.get("username") == username) or (ip and e.get("ip") == ip)))
             if recent == BURST_COUNT or (recent > BURST_COUNT and recent % 10 == 0):
                 flags.append("failed_burst")
@@ -113,7 +123,7 @@ class LoginLog:
         if kind == "support_bundle":
             flags.append("bundle")
         e = {"seq": self.next_seq, "ts": round(now, 3), "kind": kind, "user_id": user_id, "username": username, "name": name, "role": role,
-             "door": door, "outcome": outcome, "ip": ip, "device": (device or "unknown")[:60], "flags": flags}
+             "door": door, "outcome": outcome, "ip": ip, "device": (device or "unknown")[:60], "flags": flags, "v": FORMAT, "method": method}
         prev = self.entries[-1]["hash"] if self.entries else self.anchor
         e["prev"] = prev
         e["hash"] = _digest(prev, e)
@@ -190,7 +200,7 @@ class LoginLog:
 
     @staticmethod
     def present(e: dict[str, Any], viewer_role: str | None) -> dict[str, Any]:
-        out = {k: e.get(k) for k in ("seq", "ts", "kind", "user_id", "username", "name", "role", "door", "outcome", "ip", "device", "flags")}
+        out = {k: e.get(k) for k in ("seq", "ts", "kind", "user_id", "username", "name", "role", "door", "outcome", "ip", "device", "flags", "method")}
         out["id"] = out["seq"]
         if e.get("role") == "superadmin" and viewer_role != "superadmin":
             out.update(user_id=None, username="tez-solutions-support", name=SUPPORT_NAME, role="support")
@@ -202,7 +212,7 @@ class LoginLog:
         return bool(viewer_id) and e.get("user_id") == viewer_id
 
     def query(self, viewer_id: str | None, viewer_role: str | None, link_role: str | None = None, *, user: str | None = None,
-              door: str | None = None, outcome: str | None = None, since: float | None = None, until: float | None = None,
+              door: str | None = None, outcome: str | None = None, method: str | None = None, since: float | None = None, until: float | None = None,
               alerts_only: bool = False, limit: int = 100, before: int | None = None) -> dict[str, Any]:
         limit = max(1, min(int(limit or 100), 1000))
         rows = []
@@ -216,6 +226,8 @@ class LoginLog:
             if door and p["door"] != door:
                 continue
             if outcome and p["outcome"] != outcome:
+                continue
+            if method and (p.get("method") or "password") != method:
                 continue
             if since is not None and p["ts"] < since:
                 continue
@@ -244,7 +256,7 @@ class LoginLog:
                     continue
                 if e["kind"] == "signin" and e["outcome"] == "success":
                     c["success"] += 1
-                elif e["kind"] == "signin":
+                elif e["kind"] == "signin" and e["outcome"] in FAILED:
                     c["failed"] += 1
                 c["new_ip"] += "new_ip" in e["flags"]
                 c["support"] += ("support" in e["flags"] or "bundle" in e["flags"])
@@ -261,6 +273,8 @@ def alert_text(e: dict[str, Any], kind: str, node: str = "") -> tuple[str, str]:
     where = f" from {e['ip']}" if e.get("ip") else ""
     how = {"portal": "the portal", "hub": "the hub", "link_app": "an app", "link_token": "the token page"}.get(e.get("door"), "the system")
     site = f" on {node}" if node else ""
+    via = {"google": " with Google", "apple": " with Apple", "whatsapp": " with a WhatsApp code"}.get(e.get("method") or "", "")
+    how = how + via
     if kind == "failed":
         return "Repeated failed sign-ins", f"Several failed sign-in attempts{site} for {who}{where} via {how}."
     if kind == "new_ip":

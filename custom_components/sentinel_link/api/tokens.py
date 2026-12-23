@@ -249,14 +249,14 @@ class TokenBook:
 
     # ------------------------------------------------------------------ OAuth: codes, access, refresh
     def new_code(self, client_id: str, redirect_uri: str, challenge: str, user_id: str,
-                 now: float | None = None) -> str:
+                 now: float | None = None, method: str = "password") -> str:
         now = time.time() if now is None else now
         self.codes = {h: c for h, c in self.codes.items() if c["exp"] > now}   # purge
         if len(self.codes) > 500:
             self.codes.clear()
         code = secrets.token_urlsafe(32)
         self.codes[_hash(code)] = {"client_id": client_id, "redirect_uri": redirect_uri, "challenge": challenge,
-                                   "user_id": user_id, "exp": now + CODE_TTL}
+                                   "user_id": user_id, "exp": now + CODE_TTL, "method": method}
         return code
 
     def redeem_code(self, code: str, client_id: str, redirect_uri: str, verifier: str,
@@ -293,14 +293,15 @@ class TokenBook:
                             "max_role": max_role, "expires": now + ttl, "created": now, "scopes": ["cloud"], "relay": True}
         return tok
 
-    def issue_session(self, user_id: str, client_id: str, now: float | None = None) -> dict[str, Any]:
+    def issue_session(self, user_id: str, client_id: str, now: float | None = None, method: str = "password") -> dict[str, Any]:
         """Create a refresh token (never expires, rotates on use) + its first access token."""
         now = time.time() if now is None else now
         rid, rh, rtok = new_token_string(KIND_REFRESH)
         name = (self.clients.get(client_id) or {}).get("name") or client_id
         self.tokens[rid] = {"id": rid, "kind": KIND_REFRESH, "hash": rh, "prev_hash": None, "prev_until": 0,
                             "user_id": user_id, "client_id": client_id, "name": name, "created": now,
-                            "last_used": now, "expires": None, "max_role": None, "created_by": user_id}
+                            "last_used": now, "expires": None, "max_role": None, "created_by": user_id,
+                            "method": method}
         self.dirty = True
         atok, arec = self._issue_access(user_id, client_id, rid, None, now)
         return {"access_token": atok, "refresh_token": rtok, "token_type": "Bearer",
@@ -388,6 +389,13 @@ class TokenBook:
             gone += self.revoke(tid)
         return gone
 
+    def revoke_user_method(self, user_id: str, method: str) -> list[str]:
+        """End the sessions this person started with one sign-in method (e.g. after unlinking Google)."""
+        gone: list[str] = []
+        for tid in [t for t, r in self.tokens.items() if r["user_id"] == user_id and r.get("method") == method]:
+            gone += self.revoke(tid)
+        return gone
+
     def purge(self, now: float | None = None) -> list[str]:
         """Drop expired access/long-lived tokens and codes; return ids that were live-expired."""
         now = time.time() if now is None else now
@@ -404,7 +412,7 @@ class TokenBook:
     @staticmethod
     def public(rec: dict[str, Any]) -> dict[str, Any]:
         return {"id": rec["id"], "kind": rec["kind"], "name": rec.get("name"), "user_id": rec["user_id"],
-                "client_id": rec.get("client_id"), "created": rec.get("created"), "last_used": rec.get("last_used"),
+                "client_id": rec.get("client_id"), "method": rec.get("method"), "created": rec.get("created"), "last_used": rec.get("last_used"),
                 "expires": rec.get("expires"), "max_role": rec.get("max_role"), "scopes": rec.get("scopes") or []}
 
     def list(self, user_id: str | None = None) -> list[dict[str, Any]]:

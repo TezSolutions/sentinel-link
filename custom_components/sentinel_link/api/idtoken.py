@@ -1,0 +1,411 @@
+"""Google / Apple sign-in on the hub (TEZ-790 H1).
+
+The phone app (native Google / Apple sign-in) or the portal helper page gets an ID token for a nonce this hub issued, and
+posts it here.  The hub checks it with ``tez_idtoken`` (signature with the provider's cached keys, issuer, audience, age,
+nonce), maps the provider account id (``sub``) to a linked person, and then issues the SAME one-time authorisation code the
+password page issues.  The app redeems it at ``/auth/token`` with its PKCE verifier, so there is no second token path.
+
+Routes (all under /api/sentinel_link/v1/auth):
+  POST idtoken/nonce   {client_id, redirect_uri, code_challenge}                               -> {nonce_id, nonce, expires_in}
+  POST idtoken         {client_id, redirect_uri, code_challenge, state?, provider, id_token, nonce_id} -> {code, state?}
+  GET  methods                                                                                  -> which sign-in methods this hub offers
+  GET  identities[?user_id=]                     own links (admin: anyone's)
+  POST identities      {action: nonce | link_self | link_email | unlink | allow, ...}          link management (password step-up)
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from typing import Any
+
+from aiohttp import web
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.storage import Store
+
+from .. import const
+from . import identity as idn
+from . import tez_idtoken as tit
+from . import tokens as tok
+from .auth import AUTH, _form, _ip, _json_err, _record, check_password, mfa_modules
+from .views import _JSON_HEADERS, _Base, _api, _err
+
+_LOGGER = logging.getLogger(__name__)
+DATA = "sentinel_link_identity"
+STORE_KEY = "sentinel_link.identities"
+_ERR_TEXT = {
+    "already_linked": "This person already has an account of that kind linked. Unlink it first.",
+    "used_by_other": "This account is already used by another person here.",
+    "email_pending_for_other": "That e-mail is already waiting to be linked to another person here.",
+    "email_link_google_only": "Apple accounts can only be linked by the person, from their own phone.",
+    "bad_email": "Enter a valid e-mail address.",
+    "bad_provider": "Unknown sign-in provider.",
+    "too_many": "Too many linked accounts on this hub.",
+}
+
+
+class IdentityState:
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self.store = idn.IdentityStore()
+        self.nonces = idn.NonceBook()
+        self._store = Store(hass, 1, STORE_KEY)
+        self.keys: dict[str, tit.KeyCache] = {}
+        self.cfg: dict[str, Any] = {}
+        self._unsub = None
+
+    async def async_load(self) -> None:
+        self.store.load(await self._store.async_load())
+        self.cfg = await self.hass.async_add_executor_job(self._read_cfg)
+        storage = self.hass.config.path(".storage")
+        for name, prov in tit.PROVIDERS.items():
+            url = (self.cfg.get("jwks_urls") or {}).get(name)
+            self.keys[name] = await self.hass.async_add_executor_job(
+                lambda p=prov, n=name, u=url: tit.KeyCache(p, cache_path=os.path.join(storage, f"sentinel_link.jwks_{n}.json"), jwks_url=u))
+        self._unsub = self.hass.bus.async_listen("hub_mgmt_user_changed", self._on_user_changed)
+
+    def unload(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+
+    def _read_cfg(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {"google_audiences": list(const.SIGNIN_GOOGLE_AUDIENCES),
+                               "apple_audiences": list(const.SIGNIN_APPLE_AUDIENCES), "jwks_urls": {}}
+        path = self.hass.config.path(const.SIGNIN_CONFIG_FILE)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return cfg
+        except (OSError, ValueError):
+            _LOGGER.warning("sign-in config %s is not valid JSON; using the built-in values", path)
+            return cfg
+        for k in ("google_audiences", "apple_audiences"):
+            v = data.get(k)
+            if isinstance(v, list) and all(isinstance(x, str) and 0 < len(x) < 200 for x in v):
+                cfg[k] = v
+        urls = data.get("jwks_urls")
+        if isinstance(urls, dict):
+            cfg["jwks_urls"] = {k: v for k, v in urls.items() if k in tit.PROVIDERS and isinstance(v, str) and v.startswith("https://")}
+        return cfg
+
+    def audiences(self, provider: str) -> list[str]:
+        return list(self.cfg.get(f"{provider}_audiences") or [])
+
+    def enabled(self, provider: str) -> bool:
+        return provider in tit.PROVIDERS and bool(self.audiences(provider))
+
+    @callback
+    def persist(self) -> None:
+        if self.store.dirty:
+            self.store.dirty = False
+            self._store.async_delay_save(self.store.to_dict, 2)
+
+    async def check(self, provider: str, token: str, nonce: str) -> tit.Identity:
+        """Runs in the executor (key fetch is blocking urllib)."""
+        return await self.hass.async_add_executor_job(
+            lambda: tit.verify(provider, token, self.audiences(provider), nonce, self.keys[provider]))
+
+    @callback
+    def _on_user_changed(self, event) -> None:
+        if event.data.get("action") in ("removed", "deleted", "delete") and event.data.get("user_id"):
+            if self.store.forget_user(event.data["user_id"]):
+                self.persist()
+
+
+def _ids(hass: HomeAssistant) -> IdentityState | None:
+    return hass.data.get(DATA)
+
+
+def household_role(hass: HomeAssistant, user: Any) -> str | None:
+    gs = hass.data.get("sentinel_link_gateway")
+    m = gs.member_for(user) if gs is not None else None
+    if m is not None:
+        return getattr(m, "role", None)
+    return "owner" if getattr(user, "is_owner", False) else ("adult" if getattr(user, "is_admin", False) else None)
+
+
+def _username(user: Any) -> str | None:
+    for cred in getattr(user, "credentials", []) or []:
+        if cred.auth_provider_type == "homeassistant":
+            return cred.data.get("username")
+    return None
+
+
+# ------------------------------------------------------------------------------------------------ public: nonce, sign-in, methods
+class _AppParams:
+    @staticmethod
+    def parse(st, f: dict[str, Any]) -> tuple[dict[str, str], web.Response | None]:
+        p = {k: str(f.get(k, "") or "") for k in ("client_id", "redirect_uri", "code_challenge", "state")}
+        if not st.book.clients.get(p["client_id"]) or not st.book.redirect_ok(p["client_id"], p["redirect_uri"]):
+            return p, _json_err(401, "invalid_client", "Unknown app or return address")
+        if not tok.valid_challenge(p["code_challenge"]):
+            return p, _json_err(400, "invalid_request", "PKCE is required: send code_challenge (S256, base64url, 43 characters)")
+        if len(p["state"]) > 500:
+            return p, _json_err(400, "invalid_request", "state is too long")
+        return p, None
+
+
+class IdTokenNonceView(HomeAssistantView):
+    url = f"{AUTH}/idtoken/nonce"
+    name = "api:sentinel_link:auth:idtoken_nonce"
+    requires_auth = False
+    cors_allowed = True
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        st, ids = _api(hass), _ids(hass)
+        if st is None or ids is None:
+            return _json_err(404, "api_disabled", "Sentinel Link API is disabled on this node")
+        if st.throttle.locked(f"ip:{_ip(request)}"):
+            return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
+        p, bad = _AppParams.parse(st, await _form(request))
+        if bad:
+            return bad
+        nid, nonce = ids.nonces.issue(idn.app_binding(p["client_id"], p["code_challenge"]))
+        return web.json_response({"nonce_id": nid, "nonce": nonce, "expires_in": idn.NONCE_TTL}, headers=_JSON_HEADERS)
+
+
+class IdTokenView(HomeAssistantView):
+    url = f"{AUTH}/idtoken"
+    name = "api:sentinel_link:auth:idtoken"
+    requires_auth = False
+    cors_allowed = True
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        st, ids = _api(hass), _ids(hass)
+        if st is None or ids is None:
+            return _json_err(404, "api_disabled", "Sentinel Link API is disabled on this node")
+        ip = _ip(request)
+        if st.throttle.locked(f"ip:{ip}"):
+            await _record(hass, request, "link_app", "blocked")
+            return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
+        f = await _form(request)
+        p, bad = _AppParams.parse(st, f)
+        if bad:
+            st.throttle.fail(f"ip:{ip}")
+            return bad
+        provider = str(f.get("provider", ""))
+        if not ids.enabled(provider):
+            return _json_err(400, "provider_disabled", "This sign-in method is not available on this hub. Use your password.")
+        nonce = ids.nonces.consume(str(f.get("nonce_id", "")), idn.app_binding(p["client_id"], p["code_challenge"]))
+        if nonce is None:
+            st.throttle.fail(f"ip:{ip}")
+            await _record(hass, request, "link_app", "wrong_provider_token", method=provider)
+            st.persist()
+            return _json_err(400, "invalid_nonce", "The sign-in expired or was already used. Start again.")
+        try:
+            who = await ids.check(provider, str(f.get("id_token", "")), nonce)
+        except tit.IdTokenError as e:
+            if e.code == "keys_unavailable":
+                await _record(hass, request, "link_app", "keys_unavailable", method=provider)
+                return _json_err(503, "keys_unavailable", "Google or Apple can't be reached from this hub. Sign in with your password.")
+            st.throttle.fail(f"ip:{ip}")
+            st.log(None, None, "auth:idtoken", p["client_id"], "failed", {"provider": provider, "reason": e.code})
+            await _record(hass, request, "link_app", "wrong_provider_token", method=provider)
+            st.persist()
+            return _json_err(401, "invalid_token", "That sign-in could not be checked. Try again or use your password.")
+
+        uid = ids.store.find(provider, who.sub)
+        if uid is None and provider == "google":
+            uid = ids.store.bind_pending(provider, who.sub, who.email, who.email_verified)
+            if uid is not None:
+                ids.persist()
+                u = await hass.auth.async_get_user(uid)
+                await _record(hass, request, "link_app", "link", user=u, method=provider)
+                st.log(u, None, "identity:link", provider, "ok", {"email_hint": idn.email_hint(who.email), "how": "email"})
+        if uid is None:
+            st.throttle.fail(f"ip:{ip}")
+            await _record(hass, request, "link_app", "not_linked", method=provider)
+            st.persist()
+            return _json_err(401, "not_linked", "This account is not linked to anyone on this hub. Sign in with your password, "
+                                                "or ask the home owner to link it.")
+        user = await hass.auth.async_get_user(uid)
+        if user is None or user.system_generated or not user.is_active:
+            await _record(hass, request, "link_app", "blocked", user=user, method=provider)
+            return _json_err(403, "inactive", "This account is disabled.")
+        ukey = f"u:{(_username(user) or uid).casefold()}"
+        if st.throttle.locked(ukey):
+            await _record(hass, request, "link_app", "blocked", user=user, method=provider)
+            return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
+        if not ids.store.allowed(uid, household_role(hass, user)):
+            await _record(hass, request, "link_app", "blocked", user=user, method=provider)
+            return _json_err(403, "not_allowed", "Google and Apple sign-in are turned off for this person. Ask the home owner.")
+        if await mfa_modules(hass, user):
+            # the authenticator code is checked only on the password page; keep it simple and safe
+            return _json_err(403, "mfa_required", "This account uses two-step verification. Sign in with your password.")
+        code = st.book.new_code(p["client_id"], p["redirect_uri"], p["code_challenge"], uid, method=provider)
+        st.log(user, st.role_for(user), "auth:authorize", p["client_id"], "ok", {"method": provider})
+        await _record(hass, request, "link_app", "success", user=user, method=provider)
+        st.persist()
+        out = {"code": code}
+        if p["state"]:
+            out["state"] = p["state"]
+        return web.json_response(out, headers=_JSON_HEADERS)
+
+
+class MethodsView(HomeAssistantView):
+    """Which sign-in methods this hub offers.  Per hub, never per person (that would tell who has a link)."""
+
+    url = f"{AUTH}/methods"
+    name = "api:sentinel_link:auth:methods"
+    requires_auth = False
+    cors_allowed = True
+
+    async def get(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        ids = _ids(hass)
+        out: dict[str, Any] = {"password": True, "google": False, "apple": False, "whatsapp": False}
+        if _api(hass) is not None and ids is not None:
+            for name in tit.PROVIDERS:
+                k = ids.keys.get(name)
+                out[name] = ids.enabled(name) and k is not None and k.status()["state"] != "unavailable"
+        return web.json_response(out, headers=_JSON_HEADERS)
+
+
+# ------------------------------------------------------------------------------------------------ signed in: link management
+class IdentitiesView(_Base):
+    url = f"{AUTH}/identities"
+    name = "api:sentinel_link:auth:identities"
+
+    async def _ctx2(self, request: web.Request):
+        c = await self._ctx(request)
+        if isinstance(c, web.Response):
+            return c
+        ids = _ids(c[0])
+        if ids is None:
+            return _err(404, "unavailable", "Sign-in links are not available")
+        return (*c, ids)
+
+    @staticmethod
+    def _is_admin(st, role: str | None, request: web.Request) -> bool:
+        return st.rbac().is_admin_role(role) and "users:write" in ((request.get("sl_token") or {}).get("scopes") or [])
+
+    async def get(self, request: web.Request) -> web.Response:
+        c = await self._ctx2(request)
+        if isinstance(c, web.Response):
+            return c
+        hass, st, user, role, ids = c
+        target = request.query.get("user_id") or user.id
+        if target != user.id and not st.rbac().is_admin_role(role):
+            return _err(403, "forbidden", "Admin role required")
+        tu = await hass.auth.async_get_user(target)
+        if tu is None:
+            return _err(404, "not_found", "No such person")
+        return web.json_response({"user_id": target, "links": ids.store.for_user(target),
+                                  "allowed": ids.store.allowed(target, household_role(hass, tu)),
+                                  "providers": {n: ids.enabled(n) for n in tit.PROVIDERS}}, headers=_JSON_HEADERS)
+
+    async def _step_up(self, hass, st, user, password: Any, request: web.Request) -> web.Response | None:
+        """Linking, unlinking and allowing need the acting person's own password, every time."""
+        ip, uname = _ip(request), _username(user)
+        ukey = f"u:{(uname or user.id).casefold()}"
+        if st.throttle.locked(ukey) or st.throttle.locked(f"ip:{ip}"):
+            return _err(429, "slow_down", "Too many failed attempts. Try again later.")
+        ok, _why = (await check_password(hass, uname, str(password or ""))) if uname else (None, "bad")
+        if ok is None or ok.id != user.id:
+            st.throttle.fail(ukey)
+            st.throttle.fail(f"ip:{ip}")
+            await _record(hass, request, "link_app", "wrong_password", user=user)
+            st.persist()
+            return _err(401, "step_up_failed", "Enter your own password to change sign-in methods.")
+        return None
+
+    async def post(self, request: web.Request) -> web.Response:
+        c = await self._ctx2(request)
+        if isinstance(c, web.Response):
+            return c
+        hass, st, user, role, ids = c
+        try:
+            b = await request.json()
+        except ValueError:
+            return _err(400, "invalid_body", "Body must be JSON")
+        if not isinstance(b, dict):
+            return _err(400, "invalid_body", "Body must be an object")
+        action = b.get("action")
+        rec = request.get("sl_token") or {}
+        binding = idn.session_binding(rec.get("refresh_id") or rec.get("id") or "")
+
+        if action == "nonce":           # for a self-link: bound to this session
+            nid, nonce = ids.nonces.issue(binding)
+            return web.json_response({"nonce_id": nid, "nonce": nonce, "expires_in": idn.NONCE_TTL}, headers=_JSON_HEADERS)
+
+        target = str(b.get("user_id") or user.id)
+        if target != user.id and not self._is_admin(st, role, request):
+            return _err(403, "forbidden", "Admin role and the 'users:write' scope are needed to change another person's sign-in")
+        tu = await hass.auth.async_get_user(target)
+        if tu is None or tu.system_generated:
+            return _err(404, "not_found", "No such person")
+        provider = str(b.get("provider") or "")
+        if action in ("link_self", "link_email", "unlink") and provider not in idn.PROVIDERS:
+            return _err(400, "bad_provider", _ERR_TEXT["bad_provider"])
+        if action not in ("link_self", "link_email", "unlink", "allow"):
+            return _err(400, "invalid_action", "action must be nonce, link_self, link_email, unlink or allow")
+        if action == "allow" and target == user.id:
+            return _err(403, "forbidden", "Only the home owner or an admin can turn this on for a person")
+        if action == "allow" and not self._is_admin(st, role, request):
+            return _err(403, "forbidden", "Admin role required")
+        if action == "link_self" and target != user.id:
+            return _err(400, "invalid_action", "A person links their own account; use link_email for someone else")
+
+        if action == "link_self":
+            # check the provider token BEFORE asking for the password, so a bad token never costs a password try
+            if not ids.enabled(provider):
+                return _err(400, "provider_disabled", "This sign-in method is not available on this hub")
+            nonce = ids.nonces.consume(str(b.get("nonce_id", "")), binding)
+            if nonce is None:
+                return _err(400, "invalid_nonce", "The link request expired or was already used. Start again.")
+            try:
+                who = await ids.check(provider, str(b.get("id_token", "")), nonce)
+            except tit.IdTokenError as e:
+                st.log(user, role, "identity:link", provider, "failed", {"reason": e.code})
+                await _record(hass, request, "link_app", "keys_unavailable" if e.code == "keys_unavailable" else "wrong_provider_token",
+                              user=user, method=provider)
+                return _err(503 if e.code == "keys_unavailable" else 401, e.code, "That sign-in could not be checked. Try again.")
+        bad = await self._step_up(hass, st, user, b.get("password"), request)
+        if bad:
+            return bad
+
+        if action == "link_self":
+            err = ids.store.link_self(user.id, provider, who.sub, who.email)
+            outcome, info = "link", {"email_hint": idn.email_hint(who.email), "how": "self"}
+        elif action == "link_email":
+            err = ids.store.link_pending(target, provider, str(b.get("email") or ""), user.id)
+            outcome, info = "link_pending", {"how": "email"}
+        elif action == "unlink":
+            gone = ids.store.unlink(target, provider)
+            err = None if gone else "not_linked"
+            if gone:
+                st.close_tokens(st.book.revoke_user_method(target, provider))
+            outcome, info = "unlink", {}
+        else:
+            ids.store.set_allowed(target, bool(b.get("allowed")))
+            err, outcome, info = None, None, {"allowed": bool(b.get("allowed"))}
+        if err:
+            st.log(user, role, f"identity:{action}", target, "failed", {"provider": provider, "reason": err})
+            st.persist()
+            status = 404 if err == "not_linked" else 409 if err in ("already_linked", "used_by_other", "email_pending_for_other") else 400
+            return _err(status, err, _ERR_TEXT.get(err, "Nothing is linked for that provider."))
+        ids.persist()
+        st.log(user, role, f"identity:{action}", target, "ok", {"provider": provider or None, **info})
+        if outcome:
+            await _record(hass, request, "link_app", outcome, user=tu, method=provider, kind="identity")
+        st.persist()
+        return web.json_response({"user_id": target, "links": ids.store.for_user(target),
+                                  "allowed": ids.store.allowed(target, household_role(hass, tu))}, headers=_JSON_HEADERS)
+
+
+IDTOKEN_VIEWS = (IdTokenNonceView, IdTokenView, MethodsView, IdentitiesView)
+
+
+async def async_setup_identity(hass: HomeAssistant) -> IdentityState:
+    ids = hass.data.get(DATA)
+    if ids is None:
+        ids = IdentityState(hass)
+        await ids.async_load()
+        hass.data[DATA] = ids
+    return ids
+
