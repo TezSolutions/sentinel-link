@@ -29,7 +29,7 @@ from . import identity as idn
 from . import tez_idtoken as tit
 from . import tokens as tok
 from .auth import AUTH, _form, _ip, _json_err, _record, check_password, mfa_modules
-from .views import _JSON_HEADERS, _Base, _api, _err
+from .views import _JSON_HEADERS, _Base, _api, _bearer, _err
 
 _LOGGER = logging.getLogger(__name__)
 DATA = "sentinel_link_identity"
@@ -102,6 +102,23 @@ class IdentityState:
         if self.store.dirty:
             self.store.dirty = False
             self._store.async_delay_save(self.store.to_dict, 2)
+
+    async def keys_ok(self, provider: str) -> bool:
+        """Keys usable (fresh or inside the 48 h grace)?  When not, try one fetch; KeyCache allows at most one per 5 min,
+        so this public route can't be used to hammer Google or Apple."""
+        k = self.keys.get(provider)
+        if k is None:
+            return False
+        if k.status()["state"] != "unavailable":
+            return True
+
+        def warm() -> None:
+            try:
+                k.get(None)
+            except tit.IdTokenError:
+                pass
+        await self.hass.async_add_executor_job(warm)
+        return k.status()["state"] != "unavailable"
 
     async def check(self, provider: str, token: str, nonce: str) -> tit.Identity:
         """Runs in the executor (key fetch is blocking urllib)."""
@@ -261,8 +278,7 @@ class MethodsView(HomeAssistantView):
         out: dict[str, Any] = {"password": True, "google": False, "apple": False, "whatsapp": False}
         if _api(hass) is not None and ids is not None:
             for name in tit.PROVIDERS:
-                k = ids.keys.get(name)
-                out[name] = ids.enabled(name) and k is not None and k.status()["state"] != "unavailable"
+                out[name] = ids.enabled(name) and await ids.keys_ok(name)
         return web.json_response(out, headers=_JSON_HEADERS)
 
 
@@ -272,9 +288,22 @@ class IdentitiesView(_Base):
     name = "api:sentinel_link:auth:identities"
 
     async def _ctx2(self, request: web.Request):
-        c = await self._ctx(request)
-        if isinstance(c, web.Response):
-            return c
+        """Like _Base._ctx, but a household member (gateway v2 role, no Link v1 role) may manage their OWN links."""
+        hass: HomeAssistant = request.app["hass"]
+        st = _api(hass)
+        if st is None:
+            return _err(404, "api_disabled", "Sentinel Link API is disabled on this node")
+        token = _bearer(request)
+        auth = await st.authenticate(token) if token else None
+        if auth is None:
+            resp = _err(401, "unauthorized", "Missing, invalid, expired or revoked Sentinel Link token")
+            resp.headers["WWW-Authenticate"] = 'Bearer realm="Sentinel Link"'
+            return resp
+        user, rec, role = auth
+        request["sl_token"] = rec
+        if role is None and not st.may_hold_tokens(user):
+            return _err(403, "no_role", "No API role is assigned to this user")
+        c = (hass, st, user, role)
         ids = _ids(c[0])
         if ids is None:
             return _err(404, "unavailable", "Sign-in links are not available")

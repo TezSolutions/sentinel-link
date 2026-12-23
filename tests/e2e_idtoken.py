@@ -248,8 +248,8 @@ async def t2(s: aiohttp.ClientSession, fx: dict) -> None:
     g_sess = tr or {}
     st, out, tr = await hub.full("google", sub_a, email="changed.address@lab.test")
     check("after binding, the Google account id counts, not the e-mail", st == 200 and bool(tr) and tr.get("access_token"), (st, out))
-    st, out = await hub.call("GET", f"{AUTH}/tokens", g_sess.get("access_token"))
-    meths = {t.get("method") for t in (out or {}).get("tokens", [])}
+    st, out = await hub.call("GET", f"{AUTH}/tokens?all=1", O["link"])
+    meths = {t.get("method") for t in (out or {}).get("tokens", []) if t.get("user_id") == A["user_id"]}
     check("session records method google", st == 200 and "google" in meths, (st, meths))
 
     # one Google account -> one person
