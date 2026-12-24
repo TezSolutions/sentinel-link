@@ -39,7 +39,7 @@ _ERR_TEXT = {
     "already_linked": "This person already has an account of that kind linked. Unlink it first.",
     "used_by_other": "This account is already used by another person here.",
     "email_pending_for_other": "That e-mail is already waiting to be linked to another person here.",
-    "email_link_google_only": "Apple accounts can only be linked by the person, from their own phone.",
+    "email_link_google_only": "Apple accounts can only be linked by the person, from the Home Sentinel app on their iPhone.",
     "bad_email": "Enter a valid e-mail address.",
     "bad_provider": "Unknown sign-in provider.",
     "too_many": "Too many linked accounts on this hub.",
@@ -270,7 +270,7 @@ class IdTokenView(HomeAssistantView):
             return _json_err(403, "not_allowed", "Google and Apple sign-in are turned off for this person. Ask the home owner.")
         if await mfa_modules(hass, user):
             # the authenticator code is checked only on the password page; keep it simple and safe
-            return _json_err(403, "mfa_required", "This account uses two-step verification. Sign in with your password.")
+            return _json_err(403, "mfa_required", "This account uses two-step sign-in. Sign in with your password and code.")
         code = st.book.new_code(p["client_id"], p["redirect_uri"], p["code_challenge"], uid, method=provider)
         st.log(user, st.role_for(user), "auth:authorize", p["client_id"], "ok", {"method": provider})
         await _record(hass, request, "link_app", "success", user=user, method=provider)

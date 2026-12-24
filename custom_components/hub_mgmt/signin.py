@@ -35,7 +35,7 @@ ERR_TEXT = {
     "already_linked": "This person already has an account of that kind linked. Unlink it first.",
     "used_by_other": "This account is already used by another person here.",
     "email_pending_for_other": "That e-mail is already waiting to be linked to another person here.",
-    "email_link_google_only": "Apple accounts can only be linked by the person, from their own phone or browser.",
+    "email_link_google_only": "Apple accounts can only be linked by the person, from the Home Sentinel app on their iPhone.",
     "bad_email": "Enter a valid e-mail address.",
     "bad_provider": "Unknown sign-in provider.",
     "too_many": "Too many linked accounts on this hub.",
