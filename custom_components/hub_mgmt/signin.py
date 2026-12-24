@@ -47,7 +47,7 @@ def _ids(hass):
     return hass.data.get(IDS)
 
 
-def _view(hass, ids, user, *, manage: bool, self_: bool) -> dict[str, Any]:
+async def _view(hass, ids, user, *, manage: bool, self_: bool) -> dict[str, Any]:
     role = ids.household_role(user)          # same rule as the app's sign-in (Sentinel Link owns it)
     links = ids.store.for_user(user.id)
     allowed = ids.store.allowed(user.id, role)
@@ -56,6 +56,9 @@ def _view(hass, ids, user, *, manage: bool, self_: bool) -> dict[str, Any]:
         "user_id": user.id, "self": self_, "manage": manage,
         "providers": {p: ids.enabled(p) for p in PROVIDERS},
         "links": links, "allowed": allowed,
+        # Google/Apple refuse accounts with an authenticator app for now (the hub answers "use your password"), so the
+        # panel says that instead of showing the link as working (TEZ-790 G3 finding)
+        "two_step": bool(await hass.auth.async_get_enabled_mfa(user)),
         # the switch only matters for people who are not allowed by default (Children, Guests, no household role)
         "allow_switch": manage and not self_ and role not in default_ok and role not in never,
     }
@@ -123,7 +126,7 @@ async def ws_signin_methods(hass, connection, msg):
     if r is None:
         return
     ids, user, manage, self_ = r
-    connection.send_result(msg["id"], _view(hass, ids, user, manage=manage, self_=self_))
+    connection.send_result(msg["id"], await _view(hass, ids, user, manage=manage, self_=self_))
 
 
 # ------------------------------------------------------------------ owner/admin: link by e-mail, allow switch
@@ -146,7 +149,7 @@ async def ws_signin_link_email(hass, connection, msg):
     ids.persist()
     _audit(hass, connection.user, "signin_link_email", user.id, "ok", {"name": user.name, "provider": "google"})
     await _record(hass, user, "link_pending", "google")
-    connection.send_result(msg["id"], _view(hass, ids, user, manage=True, self_=self_))
+    connection.send_result(msg["id"], await _view(hass, ids, user, manage=True, self_=self_))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/signin_allow", vol.Required("user_id"): str,
@@ -166,7 +169,7 @@ async def ws_signin_allow(hass, connection, msg):
     ids.store.set_allowed(user.id, msg["allowed"])
     ids.persist()
     _audit(hass, connection.user, "signin_allow", user.id, "ok", {"name": user.name, "allowed": msg["allowed"]})
-    connection.send_result(msg["id"], _view(hass, ids, user, manage=True, self_=False))
+    connection.send_result(msg["id"], await _view(hass, ids, user, manage=True, self_=False))
 
 
 # ------------------------------------------------------------------ own account: link through the helper pop-up
@@ -220,7 +223,7 @@ async def ws_signin_link_self(hass, connection, msg):
     ids.persist()
     _audit(hass, user, "signin_link_self", user.id, "ok", {"provider": provider, "email_hint": ids.email_hint(who.email)})
     await _record(hass, user, "link", provider)
-    connection.send_result(msg["id"], _view(hass, ids, user, manage=False, self_=True))
+    connection.send_result(msg["id"], await _view(hass, ids, user, manage=False, self_=True))
 
 
 # ------------------------------------------------------------------ unlink (own, or a manageable person's)
@@ -250,7 +253,7 @@ async def ws_signin_unlink(hass, connection, msg):
     ids.persist()
     _audit(hass, connection.user, "signin_unlink", user.id, "ok", {"name": user.name, "provider": provider, "portal_sessions": ended})
     await _record(hass, user, "unlink", provider)
-    connection.send_result(msg["id"], _view(hass, ids, user, manage=manage, self_=self_))
+    connection.send_result(msg["id"], await _view(hass, ids, user, manage=manage, self_=self_))
 
 
 COMMANDS = (ws_signin_methods, ws_signin_link_email, ws_signin_allow, ws_signin_self_nonce, ws_signin_link_self, ws_signin_unlink)
