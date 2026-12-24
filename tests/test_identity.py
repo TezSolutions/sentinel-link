@@ -236,3 +236,32 @@ def test_hub_copy_of_the_verifier_matches_the_pin():
     r = subprocess.run([sys.executable, str(ROOT / "tools" / "tez_idtoken" / "check_copy.py"), str(API / "tez_idtoken.py"),
                         str(ROOT / "tools" / "tez_idtoken" / "tez_idtoken.sha256")], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+# ---------------------------------------------------------------- TEZ-790 H2: portal sessions started with a provider
+def test_portal_sessions_kept_capped_and_taken_once():
+    s = I.IdentityStore()
+    for i in range(I.MAX_PORTAL_SESSIONS + 5):
+        s.note_portal_session("u1", "google", f"rt{i}")
+    s.note_portal_session("u1", "apple", "rtA")
+    got = s.take_portal_sessions("u1", "google")
+    assert len(got) == I.MAX_PORTAL_SESSIONS and got[-1] == f"rt{I.MAX_PORTAL_SESSIONS + 4}"
+    assert s.take_portal_sessions("u1", "google") == []
+    assert s.take_portal_sessions("u1", "apple") == ["rtA"] and "u1" not in s.portal
+
+
+def test_portal_sessions_survive_reload_and_forget_user():
+    s = I.IdentityStore()
+    s.note_portal_session("u1", "google", "rt1")
+    s2 = I.IdentityStore()
+    s2.load(s.to_dict())
+    assert s2.portal == {"u1": {"google": ["rt1"]}}
+    s2.load({"links": {}, "portal": {"u1": {"google": "not-a-list", "bogus": ["x"]}}})
+    assert s2.portal == {"u1": {}}
+    s.forget_user("u1")
+    assert s.portal == {}
+    I.IdentityStore().load({"links": {}})          # stores written by H1 (no "portal") still load
+
+
+def test_portal_binding_differs_from_app_and_session():
+    assert I.session_binding("portal:" + "a" * 64) != I.session_binding("ha:" + "a" * 64)

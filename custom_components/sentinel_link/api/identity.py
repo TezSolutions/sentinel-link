@@ -22,6 +22,7 @@ PENDING_TTL = 7 * 86400
 NONCE_TTL = 300
 MAX_NONCES = 1000
 MAX_LINKS = 500
+MAX_PORTAL_SESSIONS = 20
 _EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}$")
 
 # Household roles (gateway v2) that may use provider sign-in without the owner turning it on, and roles that never may.
@@ -55,11 +56,12 @@ class IdentityStore:
     def __init__(self) -> None:
         self.links: dict[str, dict[str, dict[str, Any]]] = {}
         self.allow: dict[str, bool] = {}
+        self.portal: dict[str, dict[str, list[str]]] = {}     # user_id -> provider -> HA refresh token ids (portal sessions)
         self.dirty = False
 
     # ------------------------------------------------------------------ persistence
     def to_dict(self) -> dict[str, Any]:
-        return {"version": 1, "links": self.links, "allow": self.allow}
+        return {"version": 1, "links": self.links, "allow": self.allow, "portal": self.portal}
 
     def load(self, data: dict[str, Any] | None) -> None:
         data = data or {}
@@ -68,6 +70,11 @@ class IdentityStore:
             if isinstance(per, dict):
                 self.links[uid] = {p: dict(r) for p, r in per.items() if p in PROVIDERS and isinstance(r, dict)}
         self.allow = {k: bool(v) for k, v in (data.get("allow") or {}).items()}
+        self.portal = {}
+        for uid, per in (data.get("portal") or {}).items():
+            if isinstance(per, dict):
+                self.portal[uid] = {p: [str(x) for x in v][-MAX_PORTAL_SESSIONS:] for p, v in per.items()
+                                    if p in PROVIDERS and isinstance(v, list)}
 
     # ------------------------------------------------------------------ policy
     def allowed(self, user_id: str, household_role: str | None) -> bool:
@@ -186,8 +193,27 @@ class IdentityStore:
             self.dirty = True
         return r
 
+    # ------------------------------------------------------------------ portal sessions started with a provider
+    def note_portal_session(self, user_id: str, provider: str, rt_id: str) -> None:
+        """The node portal keeps an HA refresh token per session; remember which ones a provider started, so unlinking
+        the provider can end them (the app's own sessions record ``method`` in the token book instead)."""
+        lst = self.portal.setdefault(user_id, {}).setdefault(provider, [])
+        lst.append(rt_id)
+        del lst[:-MAX_PORTAL_SESSIONS]
+        self.dirty = True
+
+    def take_portal_sessions(self, user_id: str, provider: str) -> list[str]:
+        per = self.portal.get(user_id) or {}
+        out = per.pop(provider, [])
+        if not per:
+            self.portal.pop(user_id, None)
+        if out:
+            self.dirty = True
+        return out
+
     def forget_user(self, user_id: str) -> bool:
         gone = self.links.pop(user_id, None) is not None
+        self.portal.pop(user_id, None)
         self.allow.pop(user_id, None)
         self.dirty = self.dirty or gone
         return gone

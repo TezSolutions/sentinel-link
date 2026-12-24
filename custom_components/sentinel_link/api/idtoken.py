@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any
 
 from aiohttp import web
@@ -124,6 +125,22 @@ class IdentityState:
         """Runs in the executor (key fetch is blocking urllib)."""
         return await self.hass.async_add_executor_job(
             lambda: tit.verify(provider, token, self.audiences(provider), nonce, self.keys[provider]))
+
+    # ---- helpers for hub_mgmt (the portal's commands), so that package never imports this one
+    NONCE_TTL = idn.NONCE_TTL
+    IdTokenError = tit.IdTokenError
+    email_hint = staticmethod(idn.email_hint)
+
+    def household_role(self, user: Any) -> str | None:
+        return household_role(self.hass, user)
+
+    @staticmethod
+    def role_rules() -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return tuple(idn.DEFAULT_ALLOWED_ROLES), tuple(idn.NEVER_ROLES)
+
+    @staticmethod
+    def portal_binding(refresh_token_id: str) -> str:
+        return idn.session_binding("ha:" + refresh_token_id)
 
     @callback
     def _on_user_changed(self, event) -> None:
@@ -427,7 +444,143 @@ class IdentitiesView(_Base):
                                   "allowed": ids.store.allowed(target, household_role(hass, tu))}, headers=_JSON_HEADERS)
 
 
-IDTOKEN_VIEWS = (IdTokenNonceView, IdTokenView, MethodsView, IdentitiesView)
+# ------------------------------------------------------------------------------------------------ node portal (TEZ-790 H2)
+_PORTAL_CLIENT_RE = re.compile(r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?/$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _from_portal(request: web.Request) -> bool:
+    """The node portal runs on the host network and calls the loopback core directly.  Everything nginx forwards carries
+    X-Sentinel-Client-IP (ha-proxy.inc), and nginx also answers 404 for these paths, so only the portal gets through."""
+    return request.remote in ("127.0.0.1", "::1") and not request.headers.get("X-Sentinel-Client-IP")
+
+
+def _portal_ip(request: web.Request) -> str:
+    """The real browser address, as the portal reports it (only used for history and lockouts)."""
+    v = request.headers.get("X-Tez-Client-IP", "")
+    try:
+        import ipaddress
+        return str(ipaddress.ip_address(v))
+    except ValueError:
+        return "portal"
+
+
+class PortalNonceView(HomeAssistantView):
+    """POST {binding}: binding = sha256 hex of a secret only the portal holds (it never reaches the browser)."""
+
+    url = f"{AUTH}/portal/nonce"
+    name = "api:sentinel_link:auth:portal_nonce"
+    requires_auth = False
+    cors_allowed = False
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        ids = _ids(hass)
+        if ids is None or not _from_portal(request):
+            return web.json_response({"message": "Not found"}, status=404)
+        f = await _form(request)
+        binding = str(f.get("binding", ""))
+        if not _HEX64.fullmatch(binding):
+            return _json_err(400, "invalid_request", "binding must be 64 hex characters")
+        provider = str(f.get("provider", "google"))
+        if not ids.enabled(provider) or not await ids.keys_ok(provider):
+            return _json_err(404, "provider_disabled", "This sign-in method is not available on this hub. Use your password.")
+        nid, nonce = ids.nonces.issue(idn.session_binding("portal:" + binding))
+        return web.json_response({"nonce_id": nid, "nonce": nonce, "expires_in": idn.NONCE_TTL}, headers=_JSON_HEADERS)
+
+
+class PortalIdTokenView(HomeAssistantView):
+    """POST {secret, nonce_id, provider, id_token, client_id} -> {refresh_token, access_token, expires_in, username}.
+
+    The portal's password sign-in ends with HA tokens for the portal's client id (HA login flow); a portal session is
+    always an HA refresh token held by the portal, never by the browser.  This route ends the same way, for a person
+    whose Google/Apple account is linked, so the portal keeps one session type and hub_mgmt keeps enforcing roles."""
+
+    url = f"{AUTH}/portal/idtoken"
+    name = "api:sentinel_link:auth:portal_idtoken"
+    requires_auth = False
+    cors_allowed = False
+
+    async def post(self, request: web.Request) -> web.Response:
+        import hashlib
+        from datetime import timedelta
+        hass: HomeAssistant = request.app["hass"]
+        st, ids = _api(hass), _ids(hass)
+        if ids is None or st is None or not _from_portal(request):
+            return web.json_response({"message": "Not found"}, status=404)
+        ip = _portal_ip(request)
+        f = await _form(request)
+        provider, client_id = str(f.get("provider", "")), str(f.get("client_id", ""))
+        if not _PORTAL_CLIENT_RE.fullmatch(client_id):
+            return _json_err(400, "invalid_client", "Unknown portal client")
+        if st.throttle.locked(f"ip:{ip}"):
+            return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
+        if not ids.enabled(provider):
+            return _json_err(400, "provider_disabled", "This sign-in method is not available on this hub. Use your password.")
+        binding = hashlib.sha256(str(f.get("secret", "")).encode()).hexdigest()
+        nonce = ids.nonces.consume(str(f.get("nonce_id", "")), idn.session_binding("portal:" + binding))
+        hist = _PortalReq(request, ip)
+        if nonce is None:
+            st.throttle.fail(f"ip:{ip}")
+            await _record(hass, hist, "portal", "wrong_provider_token", method=provider)
+            st.persist()
+            return _json_err(400, "invalid_nonce", "The sign-in expired or was already used. Start again.")
+        try:
+            who = await ids.check(provider, str(f.get("id_token", "")), nonce)
+        except tit.IdTokenError as e:
+            if e.code == "keys_unavailable":
+                await _record(hass, hist, "portal", "keys_unavailable", method=provider)
+                return _json_err(503, "keys_unavailable", "Google can't be reached from this hub. Sign in with your password.")
+            st.throttle.fail(f"ip:{ip}")
+            await _record(hass, hist, "portal", "wrong_provider_token", method=provider)
+            st.persist()
+            return _json_err(401, "invalid_token", "That sign-in could not be checked. Try again or use your password.")
+        uid = ids.store.find(provider, who.sub)
+        if uid is None and provider == "google":
+            uid = ids.store.bind_pending(provider, who.sub, who.email, who.email_verified)
+            if uid is not None:
+                ids.persist()
+                await _record(hass, hist, "portal", "link", user=await hass.auth.async_get_user(uid), method=provider, kind="identity")
+        if uid is None:
+            st.throttle.fail(f"ip:{ip}")
+            await _record(hass, hist, "portal", "not_linked", method=provider)
+            st.persist()
+            return _json_err(401, "not_linked", "This Google account is not linked to anyone on this hub. Sign in with your "
+                                                "password, or ask the home owner to link it.")
+        user = await hass.auth.async_get_user(uid)
+        if user is None or user.system_generated or not user.is_active:
+            await _record(hass, hist, "portal", "blocked", user=user, method=provider)
+            return _json_err(403, "inactive", "This account is disabled.")
+        ukey = f"u:{(_username(user) or uid).casefold()}"
+        if st.throttle.locked(ukey):
+            await _record(hass, hist, "portal", "blocked", user=user, method=provider)
+            return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
+        if not ids.store.allowed(uid, household_role(hass, user)):
+            await _record(hass, hist, "portal", "blocked", user=user, method=provider)
+            return _json_err(403, "not_allowed", "Google sign-in is turned off for this person. Ask the home owner.")
+        if await mfa_modules(hass, user):
+            return _json_err(403, "mfa_required", "This account uses two-step sign-in. Sign in with your password.")
+        rt = await hass.auth.async_create_refresh_token(user, client_id=client_id, access_token_expiration=timedelta(minutes=30))
+        access = hass.auth.async_create_access_token(rt, ip if ip != "portal" else None)
+        ids.store.note_portal_session(uid, provider, rt.id)
+        ids.persist()
+        await _record(hass, hist, "portal", "success", user=user, method=provider)
+        st.log(user, st.role_for(user), "auth:portal", "portal", "ok", {"method": provider})
+        st.persist()
+        return web.json_response({"refresh_token": rt.token, "access_token": access, "expires_in": 1800,
+                                  "username": _username(user) or ""}, headers=_JSON_HEADERS)
+
+
+class _PortalReq:
+    """What _record needs from a request, with the browser address the portal reported."""
+
+    def __init__(self, request: web.Request, ip: str) -> None:
+        self.headers = {"User-Agent": request.headers.get("X-Tez-User-Agent", "")[:300],
+                        "X-Sentinel-Client-IP": ip if ip != "portal" else ""}
+        self.remote = "127.0.0.1"
+
+
+IDTOKEN_VIEWS = (IdTokenNonceView, IdTokenView, MethodsView, IdentitiesView, PortalNonceView, PortalIdTokenView)
 
 
 async def async_setup_identity(hass: HomeAssistant) -> IdentityState:
