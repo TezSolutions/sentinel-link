@@ -15,7 +15,7 @@ Deploy (needs its own G6 card): replace `@@GOOGLE_WEB_CLIENT_ID@@` in `helper.js
 "home-sentinel" project (setup values, S3), add `https://signin.tezsolutions.in` as an authorised JavaScript origin of that
 client, and serve the four files with:
 
-* `Content-Security-Policy` as in the `<meta>` tag (header form preferred), `Referrer-Policy: no-referrer`
+* `Content-Security-Policy` as in the `<meta>` tag (header form preferred). Google's button needs `style-src 'unsafe-inline'` and `img-src data:` (found in the G3 run); scripts stay limited to `'self'` and Google's script. `Referrer-Policy: no-referrer`
 * **no** `Cross-Origin-Opener-Policy: same-origin` (it would cut `window.opener`); `same-origin-allow-popups` is fine
 * `X-Frame-Options: DENY`, `Cache-Control: no-cache` for `index.html`
 
