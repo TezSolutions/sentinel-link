@@ -14,7 +14,7 @@ PIN_B = "sha256/" + "B" * 43 + "="
 # Same vector as Home Sentinel CoreTest.qrTextMatchesTheHub
 QR = ("in.tezsolutions.homesentinel://pair?id=mz6pe8&h=192.168.1.20&p=443"
       "&fp=sha256%2FXPUrw75McGV2cZLz1A3IaBjOwWp6%2BjlwTteN8jvF5uI%3D"
-      "&fp2=sha256%2FBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB%3D"
+      "&fp2=sha256%2F" + "B" * 43 + "%3D"
       "&c=q7Hk2mPz9xWcLr4tYb8n&api=%2Fapi%2Fsentinel_link%2Fv1")
 
 
