@@ -331,7 +331,10 @@ def build_spec(version: str, server_url: str = "") -> dict[str, Any]:
                     "refresh_token": {"type": "string"}}},
                 "TokenResponse": {"type": "object", "properties": {
                     "access_token": {"type": "string"}, "refresh_token": {"type": "string"}, "token_type": {"type": "string", "example": "Bearer"},
-                    "expires_in": {"type": "integer", "example": 1800}, "role": {"type": "string"}, "user": {"type": "object"}}},
+                    "expires_in": {"type": "integer", "example": 1800}, "role": {"type": "string"},
+                    "household_role": {"type": "string", "nullable": True, "enum": ["owner", "adult", "child", "guest", "support", "agent"],
+                                       "description": "Gateway v2 household role; null when the user has none"},
+                    "user": {"type": "object"}}},
                 "NewToken": {"type": "object", "required": ["name"], "properties": {
                     "name": {"type": "string", "example": "Kitchen wall panel"},
                     "expires_in_days": {"type": "integer", "nullable": True, "description": "Omit or null = never expires"},

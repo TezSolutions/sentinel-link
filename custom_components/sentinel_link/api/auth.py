@@ -161,6 +161,9 @@ class AuthorizeView(HomeAssistantView):
     @staticmethod
     def _params(src: Any) -> tuple[dict[str, str], str | None]:
         p = {k: str(src.get(k, "")) for k in ("client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "response_type")}
+        inv = str(src.get("invite", ""))
+        if inv:
+            p["invite"] = inv[:100]
         if p["response_type"] != "code":
             return p, "response_type must be 'code'"
         if p["code_challenge_method"] != "S256" or not tok.valid_challenge(p["code_challenge"]):
@@ -187,7 +190,28 @@ class AuthorizeView(HomeAssistantView):
             return _page("Unknown app", "<h1>Unknown app</h1><p class='s'>This app is not registered on this hub, or its return address does not match. Ask the hub administrator to register it.</p>", 400)
         if err:
             return self._redirect_error(p, "invalid_request", err)
+        if p.get("invite"):
+            return await self._invite_page(hass, st, name, p)
         return _page("Sign in", _login_form(name, p))
+
+    # ---- TEZ-671: "Add phone" invite (gateway/phones.py). Only the Home Sentinel app, one member, one use.
+    @staticmethod
+    def _invite_ok(p: dict[str, str]) -> bool:
+        from ..gateway.phones import HS_CLIENT_ID
+        return p.get("client_id") == HS_CLIENT_ID
+
+    async def _invite_page(self, hass: HomeAssistant, st: ApiState, name: str, p: dict[str, str], err: str | None = None) -> web.Response:
+        rec = st.book.peek_invite(p["invite"]) if self._invite_ok(p) else None
+        user = await hass.auth.async_get_user(rec["user_id"]) if rec else None
+        if user is None or not user.is_active:
+            return _page("Setup code", '<h1>Sentinel Hub</h1><p class="s">This setup code has expired or was already used. '
+                                        'Ask the owner of the home for a new one.</p>', 400)
+        fields = "".join(f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">' for k, v in p.items())
+        e = f'<div class="e">{html.escape(err)}</div>' if err else ""
+        return _page("Connect this phone", f'<h1>Sentinel Hub</h1><p class="s">Connect this phone as {html.escape(user.name or "")}?</p>{e}'
+                     f'<form method="post">{fields}<input type="hidden" name="confirm" value="1">'
+                     f'<button type="submit">Connect</button></form>'
+                     f'<p class="s" style="margin-top:14px">{html.escape(name)} wants to connect to this hub.</p>')
 
     def _redirect_error(self, p: dict[str, str], error: str, desc: str) -> web.Response:
         q = {"error": error, "error_description": desc}
@@ -208,6 +232,23 @@ class AuthorizeView(HomeAssistantView):
         if err:
             return self._redirect_error(p, "invalid_request", err)
         ip = _ip(request)
+
+        # ---- phone invite: the one-time code stands in for the password (single use, bound to one member)
+        if p.get("invite"):
+            if st.throttle.locked(f"ip:{ip}"):
+                return _page("Sign in", "<h1>Sentinel Hub</h1><p class='s'>Too many attempts. Try again later.</p>", 429)
+            rec = st.book.redeem_invite(p["invite"]) if self._invite_ok(p) and f.get("confirm") == "1" else None
+            user = await hass.auth.async_get_user(rec["user_id"]) if rec else None
+            if user is None or not user.is_active or not st.may_hold_tokens(user):
+                st.throttle.fail(f"ip:{ip}")
+                st.log(None, None, "auth:invite", p["client_id"], "failed")
+                await _record(hass, request, "link_app", "wrong_password")
+                st.persist()
+                return _page("Setup code", '<h1>Sentinel Hub</h1><p class="s">This setup code has expired or was already used. '
+                                            'Ask the owner of the home for a new one.</p>', 401)
+            p.pop("invite", None)
+            await _record(hass, request, "link_app", "success", user=user)
+            return self._finish(st, user, p)
 
         # ---- step 2: second factor
         ticket = f.get("ticket")
@@ -315,6 +356,11 @@ class TokenView(HomeAssistantView):
         st.persist()
         body = {k: out[k] for k in ("access_token", "refresh_token", "token_type", "expires_in")}
         body["role"] = st.role_for(user)
+        # Gateway v2 household role (owner/adult/child/guest/support/agent), so a phone app knows it at sign-in and
+        # on every refresh without opening the gateway WebSocket first (TEZ-671). None: no household role.
+        gs = hass.data.get("sentinel_link_gateway")
+        m = gs.member_for(user) if gs is not None else None
+        body["household_role"] = m.role if m is not None else None
         body["user"] = {"id": user.id, "name": user.name}
         return web.json_response(body, headers=_JSON_HEADERS)
 
