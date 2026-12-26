@@ -66,16 +66,27 @@ def test_size_fits_fcm_for_about_2_9kb():
 
 
 @pytest.mark.parametrize("url,ok", [
-    ("https://api.tezsolutions.in/push/v1/send", True),
-    ("http://api.tezsolutions.in/push", False),
+    ("https://push.tezsolutions.in/v1/push", True),   # what the app registers
+    ("https://api.tezsolutions.in/push/v1/send", False),   # retired default
+    ("http://push.tezsolutions.in/push", False),
     ("https://evil.example/push", False),
-    ("https://user:pw@api.tezsolutions.in/push", False),
-    ("https://api.tezsolutions.in.evil.example/push", False),
+    ("https://user:pw@push.tezsolutions.in/push", False),
+    ("https://push.tezsolutions.in.evil.example/push", False),
     ("https://127.0.0.1/push", False),
     (None, False),
 ])
 def test_relay_url_allowlist(url, ok):
     assert (push.relay_url_ok(url, push.DEFAULT_RELAY_HOSTS) is None) == ok
+
+
+@pytest.mark.parametrize("saved,want", [
+    (["api.tezsolutions.in"], ["push.tezsolutions.in"]),                       # a hub that saved the old default
+    (["api.tezsolutions.in", "push.tezsolutions.in"], ["push.tezsolutions.in"]),
+    (["relay.p1gw.test"], ["relay.p1gw.test"]),                                # set by hand: unchanged
+    ([], []),                                                                  # relay turned off: stays off
+])
+def test_saved_retired_relay_host_is_replaced(saved, want):
+    assert push.current_relay_hosts(saved) == want
 
 
 def test_credential_format():
