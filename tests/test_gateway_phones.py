@@ -65,3 +65,17 @@ def test_invite_targets():
     assert phones.invite_target_error(None, U())                                  # not a household member
     assert phones.invite_target_error(M("adult"), U(active=False))
     assert phones.invite_target_error(M("adult"), U(system=True))
+
+
+def test_remote_host_file(tmp_path):
+    """Only a DNS name gets into the pairing code: the app refuses a code whose `r` is anything else."""
+    f = tmp_path / "remote_host"
+    assert phones.read_remote_host(str(f)) is None
+    for raw, want in (("villa.home.tezsolutions.in\n", "villa.home.tezsolutions.in"), ("", None), ("x", None),
+                      ("a.in&c=1", None), ("a.in:8443", None), ("1.2.3.4", None), ("a..in", None), ("-a.in", None), ("a.in\nb.in", None),
+                      ("x" * 400, None)):
+        f.write_text(raw)
+        assert phones.read_remote_host(str(f)) == want, raw
+    f.write_bytes(b"\xff\xfe")
+    assert phones.read_remote_host(str(f)) is None
+    assert "&r=villa.home.tezsolutions.in&c=" in phones.pair_qr("a", "h", 443, PIN, remote="villa.home.tezsolutions.in", code="q")
