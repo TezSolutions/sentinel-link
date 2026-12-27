@@ -17,6 +17,7 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.helpers import area_registry as ar, entity_registry as er
 
+from . import helper_util as hu
 from . import rule_store as rs
 from . import scene_util as su
 from .entities import _audit, _cap
@@ -229,7 +230,9 @@ async def ws_scene_delete(hass, connection, msg):
             return
         eid = _scene_eid(hass, sid)
         autos = await hass.async_add_executor_job(_read, ap)
-        users = [str(c.get("alias")) for c in autos if (s := su.rule_spec_from(c)) and any(a.get("scene_id") == eid for a in s["actions"] if a["type"] == "scene")]
+        # every kind of rule and routine, not only the old Rules tab ones (TEZ-674 hub test: a scene in use was deleted)
+        from .automations import _read_scripts
+        users = hu.users_of(eid, autos, await hass.async_add_executor_job(_read_scripts, hass)) if eid else []
         if users:
             connection.send_error(msg["id"], "in_use", "Used by rule: " + ", ".join(users[:3]))
             return

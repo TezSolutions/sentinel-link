@@ -238,3 +238,8 @@ def catalog(device_cmds: dict[str, dict[str, tuple]], automate: bool) -> dict[st
     return {"v": am.MODEL_V, "when": blocks("when"), "only_if": blocks("only_if"), "then": blocks("then"),
             "device_commands": cmds, "helper_commands": helper_cmds, "modes": list(am.MODES) if automate else ["single"],
             "limits": {"blocks": am.MAX_BLOCKS, "repeat": am.MAX_REPEAT, "name": am.NAME_MAX, "text": am.TEXT_MAX}}
+
+
+def enabled_of(state: str) -> bool | None:
+    """Rule state -> on/off for the list. None: the hub has not loaded the rule (its state is then "unavailable"), so it cannot run."""
+    return {"on": True, "off": False}.get(state)

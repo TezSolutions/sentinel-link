@@ -91,3 +91,14 @@ def test_trigger_of():
     assert ru.trigger_of({"trigger/0": [{}], "action/0": [{}]}, MODEL)["key"] == "state"
     assert ru.trigger_of({"action/0": [{}]}, MODEL) is None
     assert ru.trigger_of({"trigger/3": [{}]}, MODEL) == {"id": "when.3", "key": None, "args": {}}
+
+
+def test_if_step_is_one_row():
+    at = "2026-12-27T03:18:2%d+00:00"
+    model = {"then": [{"key": "if", "if": [{"key": "state_is", "args": {}}], "then": [{"key": "device", "args": {}}]}]}
+    trace = {"action/0": [{"timestamp": at % 1}], "action/0/if": [{"timestamp": at % 2, "result": {"choice": "then"}}],
+             "action/0/if/condition/0": [{"timestamp": at % 3, "result": {"result": True}}],
+             "action/0/then/0": [{"timestamp": at % 4}]}
+    assert [r["path"] for r in ru.steps(trace, model)] == ["then.0", "then.0.if.0", "then.0.then.0"]
+    del trace["action/0"]
+    assert [r["path"] for r in ru.steps(trace, model)][0] == "then.0"

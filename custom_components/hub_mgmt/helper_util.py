@@ -228,7 +228,12 @@ def fits(typ: str, item: dict[str, Any]) -> bool:
 
 def used_by(entity_id: str, automations: list[Any], scripts: dict[str, Any]) -> int:
     """How many rules/routines name this entity anywhere in their config (delete guard)."""
+    return len(users_of(entity_id, automations, scripts))
+
+
+def users_of(entity_id: str, automations: list[Any], scripts: dict[str, Any]) -> list[str]:
+    """Names of the rules/routines that name this entity anywhere in their config."""
     import json
     rx = re.compile(r'(?<![a-z0-9_.])' + re.escape(entity_id) + r'(?![a-z0-9_])')
-    n = sum(1 for a in automations if rx.search(json.dumps(a, default=str)))
-    return n + sum(1 for s in (scripts or {}).values() if rx.search(json.dumps(s, default=str)))
+    return [str((c or {}).get("alias") or "?") for c in [*automations, *(scripts or {}).values()]
+            if rx.search(json.dumps(c, default=str))]
