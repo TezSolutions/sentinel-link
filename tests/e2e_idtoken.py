@@ -7,7 +7,7 @@ A fake Google and Apple key endpoint runs inside this process on https://127.0.0
 CA, which the core trusts).  The hub reads it from <config>/tez/signin.json, written by the lab script.  The signing keys
 are test keys kept in $GW_STATE/idp.json so a second run (after a hub restart) signs with the same keys.
 
-  python3 tests/e2e_idtoken.py all          T2 + T3
+  python3 tests/e2e_idtoken.py all          T2 + T3 + a known phone after a new sign-in (TEZ-898)
   python3 tests/e2e_idtoken.py restart      after `docker restart`: links survive, sign-in still works
 
 Exit status: number of failed checks (capped at 100).  Nothing prints a password, token or key.
@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -424,6 +425,72 @@ async def t3(s: aiohttp.ClientSession, fx: dict) -> None:
     check("keys fetched over HTTPS from the (fake) provider endpoints", FETCHES["apple"] >= 1 and FETCHES["google"] >= 1, FETCHES)
 
 
+# ------------------------------------------------------------------ TEZ-898: a known phone after a new sign-in
+def proof(key: str, token: str) -> str:
+    raw = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
+    return base64.urlsafe_b64encode(hmac.new(raw, token.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
+
+
+async def phone(s: aiohttp.ClientSession, fx: dict) -> None:
+    hub = Hub(s)
+    hub.ip = "203.0.113.51"
+    sub, A, A2 = g._load("idt_state.json")["sub_aa"], fx["adult"], fx["adult2"]      # adult's Apple link from T2
+    print("phone: new sign-in on a phone the hub knows")
+    reg = {"app_id": "in.tezsolutions.homesentinel", "app_name": "Home Sentinel", "app_version": "0.1", "device_name": "E2EID Phone",
+           "manufacturer": "Tez", "model": "Test", "os_name": "iOS", "os_version": "18", "device_id": "e2eid-" + secrets.token_hex(4),
+           "app_data": {"push_websocket_channel": False, "sentinel_push_e2e": True}}
+
+    async def pw_session(who: dict, name: str) -> dict:
+        v, ch = pkce()
+        async with s.post(f"{AUTH}/authorize", data={"client_id": CLIENT, "redirect_uri": REDIRECT, "code_challenge": ch, "username": name,
+                                                     "code_challenge_method": "S256", "response_type": "code", "password": who["password"]},
+                          allow_redirects=False, headers=hub.h()) as r:
+            loc = r.headers.get("Location", "")
+        code = dict(x.split("=", 1) for x in loc.split("?", 1)[-1].split("&") if "=" in x).get("code", "")
+        return (await hub.redeem(code, v))[1]
+
+    first = await pw_session(A, "e2eidadult")
+    st, dev = await hub.call("POST", f"{g.GW}/mobile_app/registrations", first["access_token"], body=reg)
+    check("phone registers under a password session", st == 201 and dev.get("sentinel_push_key"), st)
+    wid, key = dev["webhook_id"], dev["sentinel_push_key"]
+    wh, sess = f"{g.GW}/mobile_app/webhook/{wid}", f"{g.GW}/devices/{wid}/session"
+    cfg = {"type": "get_config"}
+
+    st, _, new = await hub.full("apple", sub)
+    at = new["access_token"]
+    st, out = await hub.call("POST", f"{g.GW}/mobile_app/registrations", at, body={**reg, "device_id": "e2eid-new"})
+    check("an Apple session cannot add a new phone", st == 403 and err(out) == "setup_code_required", (st, out))
+    st, _ = await hub.call("POST", wh, at, body=cfg)
+    check("new session: the phone's webhook is refused before it is tied", st == 404, st)
+    st, out = await hub.call("POST", sess, at, body={"proof": proof(key, first["access_token"])})
+    check("proof made for another session is refused", st == 403 and err(out) == "proof_failed", (st, out))
+    st, out = await hub.call("POST", sess, at, body={})
+    check("no proof is refused", st == 403 and err(out) == "proof_failed", (st, out))
+    other = await pw_session(A2, "e2eidadult2")
+    st, out = await hub.call("POST", sess, other["access_token"], body={"proof": proof(key, other["access_token"])})
+    check("another person is refused, also with the phone's key", st == 409 and err(out) == "other_person", (st, out))
+    st, out = await hub.call("POST", f"{g.GW}/devices/{'0' * 64}/session", at, body={"proof": proof(key, at)})
+    check("unknown phone -> not_found", st == 404 and err(out) == "not_found", (st, out))
+    st, _ = await hub.call("POST", wh, first["access_token"], body=cfg)
+    check("refused tries leave the first session working", st == 200, st)
+
+    st, out = await hub.call("POST", sess, at, body={"proof": proof(key, at)})
+    check("same person + the phone's key: tied to the new session", st == 200 and out.get("ok") is True, (st, out))
+    st, _ = await hub.call("POST", wh, at, body=cfg)
+    check("webhook works in the new session", st == 200, st)
+    st, _ = await hub.call("POST", wh, first["access_token"], body=cfg)
+    check("the old session is ended", st == 401, st)
+    st, out = await hub.call("POST", sess, at, body={"proof": proof(key, at)})
+    check("sending it twice is harmless", st == 200, (st, out))
+    st, _ = await hub.call("POST", wh, at, body=cfg)
+    check("...and the session stays alive", st == 200, st)
+
+    st, out = await hub.call("GET", f"{AUTH}/identities", at)
+    check("own sign-in methods say if two-step sign-in is on", st == 200 and out.get("two_step") is False, (st, out))
+    st, _ = await hub.call("DELETE", f"{g.GW}/devices/{wid}", at)
+    check("phone removed", st == 200, st)
+
+
 async def restart_check(s: aiohttp.ClientSession, fx: dict) -> None:
     hub = Hub(s)
     hub.ip = "203.0.113.41"
@@ -448,6 +515,8 @@ async def main() -> int:
                 await t2(s, fx)
             if what in ("all", "t3"):
                 await t3(s, fx)
+            if what in ("all", "phone"):
+                await phone(s, fx)
             if what == "restart":
                 await restart_check(s, fx)
     finally:

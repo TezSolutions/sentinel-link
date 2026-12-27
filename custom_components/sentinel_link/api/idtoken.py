@@ -343,6 +343,7 @@ class IdentitiesView(_Base):
             return _err(404, "not_found", "No such person")
         return web.json_response({"user_id": target, "links": ids.store.for_user(target),
                                   "allowed": ids.store.allowed(target, household_role(hass, tu)),
+                                  "two_step": bool(await mfa_modules(hass, tu)),
                                   "providers": {n: ids.enabled(n) for n in tit.PROVIDERS}}, headers=_JSON_HEADERS)
 
     async def _step_up(self, hass, st, user, password: Any, request: web.Request) -> web.Response | None:

@@ -1,4 +1,5 @@
 """Home Sentinel phones: built-in app client, "Add phone" invites, pairing QR text (TEZ-671 P4, plan 5.1)."""
+import base64
 import pathlib
 import sys
 
@@ -65,3 +66,25 @@ def test_invite_targets():
     assert phones.invite_target_error(None, U())                                  # not a household member
     assert phones.invite_target_error(M("adult"), U(active=False))
     assert phones.invite_target_error(M("adult"), U(system=True))
+
+
+def test_session_proof_same_vector_as_the_app():
+    key = base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode()
+    token = "sla_0011223344aa." + "test-access-value"
+    want = "cGVrdI6QEE6z_rpZMJ1T" + "LK-h767F2ZnxoK4qJlWiEME"      # Home Sentinel PhoneSessionTest.proofMatchesTheHub
+    assert phones.session_proof(key, token) == want
+    assert phones.session_proof_ok(key, token, want)
+    other = base64.urlsafe_b64encode(bytes(32)).rstrip(b"=").decode()
+    assert not phones.session_proof_ok(other, token, want)                        # another phone's key
+    assert not phones.session_proof_ok(key, token + "x", want)                    # another session's token
+    for bad in (None, "", 7, "\u00e9"):
+        assert not phones.session_proof_ok(key, token, bad)
+
+
+def test_google_and_apple_never_add_a_new_phone():
+    b = T.TokenBook()
+    phones.ensure_client(b)
+    for method, ok in (("password", True), ("google", False), ("apple", False)):
+        out = b.issue_session("user-a", phones.HS_CLIENT_ID, method=method)
+        assert phones.may_register(b, b.authenticate(out["access_token"])) is ok
+    assert phones.may_register(b, {"id": "long-lived", "refresh_id": None})
