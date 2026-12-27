@@ -63,6 +63,7 @@ class GatewayState:
         self.push_queue: asyncio.Queue[tuple[str, bytes, bool, float]] = asyncio.Queue(PUSH_QUEUE_MAX)
         self._workers: list[asyncio.Task[None]] = []
         self._relay_failing = False
+        self._stop_targets: Any = None                     # person alert targets (migrate.py)
         self.metrics: dict[str, Any] = {"push_in": 0, "push_sent": 0, "push_failed": 0, "push_dropped": 0,
                                         "push_last_status": None, "push_last_ms": None, "denied": 0, "passed": 0}
 
@@ -83,8 +84,13 @@ class GatewayState:
     def start(self) -> None:
         for i in range(PUSH_WORKERS):
             self._workers.append(self.hass.async_create_background_task(self._push_worker(), f"sentinel gw push {i}"))
+        from .migrate import start_targets
+        self._stop_targets = start_targets(self.hass, self)   # notify.sentinel_<person> (TEZ-671, plan 12.2)
 
     async def async_stop(self) -> None:
+        if self._stop_targets is not None:
+            self._stop_targets()
+            self._stop_targets = None
         for s in list(self.sessions):
             s.close("gateway stopping")
         for w in self._workers:
@@ -187,6 +193,12 @@ class GatewayState:
         await self.hass.async_add_executor_job(self._write_credential, value)
         self.relay_credential = value
 
+    async def reload_credential(self) -> bool:
+        """Re-read RELAY_CRED_FILE (tez-update relay-credential writes it on the host, then calls the admin service
+        sentinel_link.relay_credential_reload). Returns whether a valid credential is now loaded."""
+        self.relay_credential = await self.hass.async_add_executor_job(self._read_credential)
+        return self.relay_credential is not None
+
     # ------------------------------------------------------------------ push
     async def _push_worker(self) -> None:
         session = async_get_clientsession(self.hass)
@@ -241,10 +253,40 @@ async def async_setup_gateway(hass: HomeAssistant, api: "ApiState") -> GatewaySt
     # the allowlist file is read in the executor: no blocking I/O on the event loop (HA flags it)
     gs = GatewayState(hass, api, await hass.async_add_executor_job(policy.Allowlist.load))
     await gs.async_load()
+    from .phones import ensure_client
+    if ensure_client(api.book):      # TEZ-671: the Home Sentinel app is registered on every hub
+        api.persist()
     hass.data[GW_DATA] = gs
     gs.start()
     api.token_listeners.append(gs.close_for_tokens)
+    _register_services(hass)
     return gs
+
+
+SERVICE_RELAY_CRED_RELOAD = "relay_credential_reload"
+
+
+def _register_services(hass: HomeAssistant) -> None:
+    """sentinel_link.relay_credential_reload: admin users only (the tez-update account). The credential itself never
+    passes through a service call or the event bus; the host writes the file and this only re-reads it."""
+    if hass.services.has_service("sentinel_link", SERVICE_RELAY_CRED_RELOAD):
+        return
+    from homeassistant.core import ServiceCall
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers.service import async_register_admin_service
+
+    async def _reload(call: ServiceCall) -> None:
+        gs = get(hass)
+        if gs is None:
+            raise HomeAssistantError("Sentinel gateway is not running")
+        had = gs.relay_credential is not None
+        ok = await gs.reload_credential()
+        user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None
+        gs.log(actor_id=user.id if user else None, actor=user.name if user else None, role=None, kind="admin",
+               command="gateway/relay_credential/reload",
+               result="ok" if ok else ("removed" if had else "missing"))
+
+    async_register_admin_service(hass, "sentinel_link", SERVICE_RELAY_CRED_RELOAD, _reload)
 
 
 async def async_unload_gateway(hass: HomeAssistant) -> None:

@@ -1,0 +1,67 @@
+"""Home Sentinel phones: built-in app client, "Add phone" invites, pairing QR text (TEZ-671 P4, plan 5.1)."""
+import pathlib
+import sys
+
+GW = pathlib.Path(__file__).parents[1] / "custom_components/sentinel_link/gateway"
+API = pathlib.Path(__file__).parents[1] / "custom_components/sentinel_link/api"
+sys.path.insert(0, str(GW))
+sys.path.insert(0, str(API))
+import phones  # noqa: E402
+import tokens as T  # noqa: E402
+
+PIN = "sha256/XPUrw75McGV2cZLz1A3IaBjOwWp6+jlwTteN8jvF5uI="
+PIN_B = "sha256/" + "B" * 43 + "="
+# Same vector as Home Sentinel CoreTest.qrTextMatchesTheHub
+QR = ("in.tezsolutions.homesentinel://pair?id=mz6pe8&h=192.168.1.20&p=443"
+      "&fp=sha256%2FXPUrw75McGV2cZLz1A3IaBjOwWp6%2BjlwTteN8jvF5uI%3D"
+      "&fp2=sha256%2F" + "B" * 43 + "%3D"
+      "&c=q7Hk2mPz9xWcLr4tYb8n&api=%2Fapi%2Fsentinel_link%2Fv1")
+
+
+class U:
+    def __init__(self, active=True, system=False):
+        self.is_active, self.system_generated = active, system
+
+
+class M:
+    def __init__(self, role):
+        self.role = role
+
+
+def test_qr_text_matches_the_app():
+    assert phones.pair_qr("mz6pe8", "192.168.1.20", 443, PIN, fp2=PIN_B, code="q7Hk2mPz9xWcLr4tYb8n") == QR
+    assert "&r=" not in QR and "&fp2=" not in phones.pair_qr("a", "h", 443, PIN)
+
+
+def test_builtin_client_is_registered_once():
+    b = T.TokenBook()
+    assert phones.ensure_client(b) is True
+    assert b.redirect_ok(phones.HS_CLIENT_ID, phones.HS_REDIRECT)
+    assert not b.redirect_ok(phones.HS_CLIENT_ID, "in.tezsolutions.homesentinel://evil")
+    assert phones.ensure_client(b) is False
+
+
+def test_invite_is_single_use_bound_and_expires():
+    b = T.TokenBook()
+    code, exp = b.new_invite("user-a", "owner-1", now=1000)
+    assert exp == 1000 + T.INVITE_TTL and 16 <= len(code) <= 64
+    assert b.peek_invite(code, now=1001)["user_id"] == "user-a"                  # peek does not consume
+    assert b.redeem_invite(code, now=1002)["user_id"] == "user-a"
+    assert b.redeem_invite(code, now=1003) is None                                # single use
+    late, _ = b.new_invite("user-b", "owner-1", now=2000)
+    assert b.redeem_invite(late, now=2000 + T.INVITE_TTL + 1) is None             # expired
+    first, _ = b.new_invite("user-c", "owner-1", now=3000)
+    second, _ = b.new_invite("user-c", "owner-1", now=3001)
+    assert b.peek_invite(first, now=3002) is None and b.peek_invite(second, now=3002)   # newest replaces
+    assert all(code not in str(r) for r in b.invites.values())                    # only hashes kept
+    assert "invites" not in b.to_dict()                                           # never persisted
+
+
+def test_invite_targets():
+    assert phones.invite_target_error(M("adult"), U()) is None
+    assert phones.invite_target_error(M("guest"), U()) is None
+    assert phones.invite_target_error(M("support"), U())                          # plan section 9
+    assert phones.invite_target_error(M("agent"), U())
+    assert phones.invite_target_error(None, U())                                  # not a household member
+    assert phones.invite_target_error(M("adult"), U(active=False))
+    assert phones.invite_target_error(M("adult"), U(system=True))

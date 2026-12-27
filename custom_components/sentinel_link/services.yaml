@@ -33,3 +33,9 @@ reload:
     Reload the Sentinel Link integration without restarting Sentinel Hub.
     Useful after changing configuration options.
   fields: {}
+
+relay_credential_reload:
+  name: Reload push relay credential
+  description: >
+    Re-read the node's push relay credential file. Admin users only; used by tez-update after it writes the file.
+  fields: {}

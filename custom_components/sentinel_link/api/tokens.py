@@ -29,6 +29,9 @@ _PREFIX_KIND = {v: k for k, v in PREFIX.items()}
 
 ACCESS_TTL = 30 * 60          # seconds
 CODE_TTL = 300                # authorization code lifetime
+INVITE_TTL = 600              # phone invite lifetime (TEZ-671: 10 minutes)
+INVITE_BYTES = 18             # 24 base64url characters
+MAX_INVITES = 50
 REFRESH_GRACE = 60            # the previous refresh token still works this long (lost-response retry)
 MAX_TOKENS_PER_USER = 50
 MAX_CLIENTS = 50
@@ -166,6 +169,7 @@ class TokenBook:
         self.tokens: dict[str, dict[str, Any]] = {}      # long_lived + refresh (persisted)
         self.access: dict[str, dict[str, Any]] = {}      # access (memory only)
         self.codes: dict[str, dict[str, Any]] = {}       # code-hash -> record (memory only)
+        self.invites: dict[str, dict[str, Any]] = {}     # phone invite code-hash -> record (memory only, TEZ-671)
         self.dirty = False
 
     # ------------------------------------------------------------------ persistence
@@ -246,6 +250,30 @@ class TokenBook:
         self.tokens[tid] = rec
         self.dirty = True
         return rec, tok
+
+    # ------------------------------------------------------------------ phone invites (TEZ-671 plan section 5.1)
+    def new_invite(self, user_id: str, created_by: str, now: float | None = None) -> tuple[str, float]:
+        """A single-use code that signs ONE person in on ONE new phone, for INVITE_TTL seconds. A new invite for
+        the same person replaces the old one. Only the hash is kept, in memory: a restart voids open invites."""
+        now = time.time() if now is None else now
+        self.invites = {h: r for h, r in self.invites.items() if r["exp"] > now and r["user_id"] != user_id}
+        if len(self.invites) >= MAX_INVITES:
+            oldest = min(self.invites, key=lambda h: self.invites[h]["exp"])
+            self.invites.pop(oldest)
+        code = secrets.token_urlsafe(INVITE_BYTES)
+        self.invites[_hash(code)] = {"user_id": user_id, "created_by": created_by, "exp": now + INVITE_TTL}
+        return code, now + INVITE_TTL
+
+    def peek_invite(self, code: str, now: float | None = None) -> dict[str, Any] | None:
+        now = time.time() if now is None else now
+        rec = self.invites.get(_hash(code or ""))
+        return rec if rec and rec["exp"] > now else None
+
+    def redeem_invite(self, code: str, now: float | None = None) -> dict[str, Any] | None:
+        """Single use: consumed on the first try, valid or not expired."""
+        now = time.time() if now is None else now
+        rec = self.invites.pop(_hash(code or ""), None)
+        return rec if rec and rec["exp"] > now else None
 
     # ------------------------------------------------------------------ OAuth: codes, access, refresh
     def new_code(self, client_id: str, redirect_uri: str, challenge: str, user_id: str,

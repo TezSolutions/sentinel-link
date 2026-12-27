@@ -16,7 +16,8 @@ cc = importlib.import_module("sl_cred_under_test.cloud_client")
 const = importlib.import_module("sl_cred_under_test.const")
 
 # A flespi token is 64 alphanumerics; flag any long opaque alphanumeric literal in source.
-TOKEN_SHAPE = re.compile(r"(?<![A-Za-z0-9_/.-])[A-Za-z0-9]{40,}(?![A-Za-z0-9_/.-])")
+# Only a container image digest (name@sha256:<hex>) is let through: it is public and has the same length.
+TOKEN_SHAPE = re.compile(r"(?<!@sha256:)(?<![A-Za-z0-9_/.-])[A-Za-z0-9]{40,}(?![A-Za-z0-9_/.-])")
 
 
 def _source_files():
