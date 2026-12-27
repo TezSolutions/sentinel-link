@@ -88,3 +88,17 @@ def test_google_and_apple_never_add_a_new_phone():
         out = b.issue_session("user-a", phones.HS_CLIENT_ID, method=method)
         assert phones.may_register(b, b.authenticate(out["access_token"])) is ok
     assert phones.may_register(b, {"id": "long-lived", "refresh_id": None})
+
+
+def test_remote_host_file(tmp_path):
+    """Only a DNS name gets into the pairing code: the app refuses a code whose `r` is anything else."""
+    f = tmp_path / "remote_host"
+    assert phones.read_remote_host(str(f)) is None
+    for raw, want in (("villa.home.tezsolutions.in\n", "villa.home.tezsolutions.in"), ("", None), ("x", None),
+                      ("a.in&c=1", None), ("a.in:8443", None), ("1.2.3.4", None), ("a..in", None), ("-a.in", None), ("a.in\nb.in", None),
+                      ("x" * 400, None)):
+        f.write_text(raw)
+        assert phones.read_remote_host(str(f)) == want, raw
+    f.write_bytes(b"\xff\xfe")
+    assert phones.read_remote_host(str(f)) is None
+    assert "&r=villa.home.tezsolutions.in&c=" in phones.pair_qr("a", "h", 443, PIN, remote="villa.home.tezsolutions.in", code="q")

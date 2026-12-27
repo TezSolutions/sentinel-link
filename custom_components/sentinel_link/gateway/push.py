@@ -23,7 +23,9 @@ KEY_BYTES = 32
 NONCE_BYTES = 12
 FCM_DATA_LIMIT = 4096
 #: Relay hosts the node may post to. A push_url anywhere else is refused at registration (no SSRF through HA).
-DEFAULT_RELAY_HOSTS = ("api.tezsolutions.in",)
+DEFAULT_RELAY_HOSTS = ("push.tezsolutions.in",)
+#: Default before the relay was deployed (TEZ-671). No relay ever ran there, but a hub that saved its settings kept it.
+RETIRED_RELAY_HOSTS = ("api.tezsolutions.in",)
 _PLAIN_KEYS = ("message", "title", "data")
 
 
@@ -50,6 +52,14 @@ def seal(key: bytes, plaintext: bytes, aad: bytes) -> bytes:
 
 def open_sealed(key: bytes, sealed: bytes, aad: bytes) -> bytes:
     return AESGCM(key).decrypt(sealed[:NONCE_BYTES], sealed[NONCE_BYTES:], aad)
+
+
+def current_relay_hosts(hosts: list[str] | tuple[str, ...]) -> list[str]:
+    """Saved relay hosts with each retired default replaced by the current one. Other hosts stay as they are."""
+    if not any(h.lower() in RETIRED_RELAY_HOSTS for h in hosts):
+        return list(hosts)
+    kept = [h for h in hosts if h.lower() not in RETIRED_RELAY_HOSTS]
+    return kept + [h for h in DEFAULT_RELAY_HOSTS if h not in kept]
 
 
 def relay_url_ok(url: Any, hosts: tuple[str, ...] | list[str]) -> str | None:

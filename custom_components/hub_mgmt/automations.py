@@ -177,7 +177,7 @@ async def ws_automation_list(hass, connection, msg):
         area, labels = _area_labels(hass, eid)
         name = model["name"] if model else str(c.get("alias") or rid)[:am.NAME_MAX * 2]
         out.append({"id": rid, "entity_id": eid, "name": name, "area": area, "labels": labels,
-                    "enabled": (st.state != "off") if st else None,
+                    "enabled": rs.enabled_of(st.state) if st else None,
                     "last_run": st.attributes.get("last_triggered") if st else None,
                     "kind": rs.KIND[cls], "summary": rs.summary(model) if model else None,
                     "template": (tpl := template_of(c)) and tpl["id"],

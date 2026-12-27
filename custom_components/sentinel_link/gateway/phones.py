@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import re
 import time
 from typing import Any
 from urllib.parse import quote
@@ -50,6 +51,20 @@ def may_register(book: Any, rec: dict[str, Any]) -> bool:
     """False for a session that was started with Google or Apple."""
     session = book.tokens.get(rec.get("refresh_id") or "") or {}
     return session.get("method") not in PROVIDER_METHODS
+
+#: The hub's public name for use away from home, written by `tez-update remote-route enable` (plan section 6). No file: LAN only.
+REMOTE_HOST_FILE = ".storage/sentinel_link.remote_host"
+_REMOTE_HOST_RE = re.compile(r"(?=.{4,253}\Z)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z][a-z0-9-]*[a-z0-9]\Z")
+
+
+def read_remote_host(path: str) -> str | None:
+    """The public name in ``path``, or None when there is none or it is not a DNS name (the app would refuse the QR)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = f.read(300).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return v if _REMOTE_HOST_RE.match(v) else None
 
 
 def ensure_client(book: Any) -> bool:
@@ -130,7 +145,8 @@ def _views() -> list[type]:
             st = gs.api
             ensure_client(st.book)
             code, exp = st.book.new_invite(target.id, user.id)
-            remote = None   # the hub's public name arrives with the control-tower SNI route (plan step 12)
+            # read at each invite, so turning the remote route on or off needs no hub restart
+            remote = await hass.async_add_executor_job(read_remote_host, hass.config.path(REMOTE_HOST_FILE))
             gs.log(actor_id=user.id, actor=user.name, role=_member.role, kind="admin", command="gateway/phones/invites",
                    result="ok", detail={"user_id": target.id})
             return web.json_response({

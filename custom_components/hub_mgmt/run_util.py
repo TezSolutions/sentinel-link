@@ -119,6 +119,9 @@ def steps(trace: dict[str, list[dict[str, Any]]], model: dict[str, Any] | None,
         bid = block_id(path)
         if bid is None or not isinstance(elems, list):
             continue
+        head, _, tail = path.rpartition("/")
+        if tail in ("if", "repeat") and head in trace:   # the same step again (its own check or loop): one row, not two (TEZ-674)
+            continue
         for el in elems:
             if not isinstance(el, dict):
                 continue

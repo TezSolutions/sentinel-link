@@ -172,3 +172,7 @@ def test_catalog_member_vs_owner():
     assert member["modes"] == ["single"]
     for sec in ("when", "only_if", "then"):
         assert set(rs.CATALOG[sec]) == {b["key"] for b in owner[sec]}
+
+
+def test_enabled_of():
+    assert [rs.enabled_of(x) for x in ("on", "off", "unavailable", "unknown")] == [True, False, None, None]
