@@ -72,6 +72,7 @@ class GatewayState:
         data = await self.store.async_load() or {}
         self.members = {k: v for k, v in (data.get("members") or {}).items() if not policy.validate_member(v)}
         self.settings = {**DEFAULT_SETTINGS, **{k: v for k, v in (data.get("settings") or {}).items() if k in DEFAULT_SETTINGS}}
+        self.settings["relay_hosts"] = push.current_relay_hosts(self.settings["relay_hosts"])
         self.devices = dict(data.get("devices") or {})
         self.hooks = {d["hook"]: wid for wid, d in self.devices.items() if d.get("hook")}
         self.relay_credential = await self.hass.async_add_executor_job(self._read_credential)
