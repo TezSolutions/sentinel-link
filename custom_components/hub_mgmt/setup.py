@@ -138,8 +138,10 @@ def _camera_rows(hass) -> list[dict[str, Any]]:
 @websocket_api.async_response
 @_cap("entities", "Not allowed to view cameras")
 async def ws_camera_list(hass, connection, msg):
+    from .vision import may_see
+    ok = may_see(hass, connection.user)
     areas = sorted(({"id": a.id, "name": a.name} for a in ar.async_get(hass).areas.values()), key=lambda x: x["name"].lower())
-    connection.send_result(msg["id"], {"cameras": _camera_rows(hass), "areas": areas,
+    connection.send_result(msg["id"], {"cameras": [c for c in _camera_rows(hass) if ok(c["entity_id"], c["area_id"])], "areas": areas,
                                        "note": "Still images only. Live video is shown in the AINVR app."})
 
 
@@ -150,6 +152,11 @@ async def ws_camera_snapshot(hass, connection, msg):
     eid = msg["entity_id"]
     if not su.is_camera_id(eid) or hass.states.get(eid) is None:
         connection.send_error(msg["id"], "not_found", "Unknown camera")
+        return
+    from .vision import may_see
+    row = next((c for c in _camera_rows(hass) if c["entity_id"] == eid), None)
+    if row is None or not may_see(hass, connection.user)(eid, row["area_id"]):
+        connection.send_error(msg["id"], "not_found", "Unknown camera")     # same answer as for a camera that does not exist
         return
     try:
         from homeassistant.components.camera import async_get_image

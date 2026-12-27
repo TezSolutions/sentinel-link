@@ -62,6 +62,25 @@ def _member(hass, user) -> tuple[Any, Any]:
         return vu.CORRUPT, policy
 
 
+def may_see(hass, user) -> Any:
+    """(entity_id, area_id) -> bool for the older still-picture commands (camera_list, camera_snapshot): the same household rule as
+    vision_scope, over every camera entity. Portal roles other than homeowner keep what they had."""
+    from . import _role
+    if _role(hass, user) != "homeowner":
+        return lambda *_: True
+    member, policy = _member(hass, user)
+    if policy is None or member is vu.CORRUPT:
+        return lambda *_: False
+    member = member or policy.Member(policy.ADULT)
+
+    def ok(eid, area_id):
+        try:
+            return bool(policy.entity_in_scope(member, eid, area_id))
+        except Exception:  # noqa: BLE001 - a rule error denies that camera
+            return False
+    return ok
+
+
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/vision_scope"})
 @websocket_api.async_response
 @_cap("vision", "Not allowed to view cameras")

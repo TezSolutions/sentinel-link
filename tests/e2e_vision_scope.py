@@ -96,6 +96,18 @@ async def main() -> int:
             check(f"{who}: no health card, full rights on what is visible",
                   R.get("health") is False and all(c["rights"] == FULL for c in R.get("cameras", [])))
 
+        # ---- the older still-picture commands follow the same rule (they are not part of vision_scope's vision-only list)
+        for who, (_hh, cams) in want.items():
+            r = await one(s, users[who]["refresh_token"], {"type": "hub_mgmt/camera_list"})
+            got = [e for e in ids(r) if e in VISION]
+            check(f"{who}: camera_list shows {cams or 'none'}", r.get("success") and got == cams, (got, r.get("error")))
+            r = await one(s, users[who]["refresh_token"], {"type": "hub_mgmt/camera_snapshot", "entity_id": "camera.kids_room"})
+            code = (r.get("error") or {}).get("code")
+            check(f"{who}: still of kids_room {'allowed' if 'camera.kids_room' in cams else 'refused'}",
+                  (code != "not_found") if "camera.kids_room" in cams else code == "not_found", r.get("error"))
+        r = await one(s, owner, {"type": "hub_mgmt/camera_list"})
+        check("owner: camera_list still has every camera", set(VISION) <= set(ids(r)), ids(r))
+
         # ---- installer: live only, every camera; plain user: refused
         r = await scope(s, extra["installer"]["refresh_token"])
         R = r.get("result") or {}
