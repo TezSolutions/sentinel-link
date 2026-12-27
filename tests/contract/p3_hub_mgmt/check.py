@@ -301,6 +301,20 @@ async def main():
             ok("scene preview applied", r.get("success") and await wait_state(o, "light.hall", "on"), r)
             r = await m(type="hub_mgmt/scene_preview_end")
             ok("scene preview undone", res(r).get("restored") and await wait_state(o, "light.hall", "off"), r)
+            # a scene in use is kept, whatever made the rule (TEZ-674)
+            sc1 = res(await o(type="hub_mgmt/scene_save", name="In use", entities={"light.hall": {"state": "on"}}))
+            r = await o(type="hub_mgmt/automation_save", model=model("Runs a scene", [{"key": "hub_start", "args": {}}], [
+                {"key": "scene", "args": {"entity_id": sc1.get("entity_id")}}]))
+            ok("rule that runs a scene saved", r.get("success"), r)
+            rs_id = res(r).get("id")
+            r = await o(type="hub_mgmt/scene_delete", scene_id=sc1.get("id"))
+            ok("scene delete refused while a rule uses it, with the name", code(r) == "in_use" and "Runs a scene" in str(r), r)
+            await o(type="hub_mgmt/automation_delete", rule_id=rs_id)
+            r = await o(type="hub_mgmt/scene_delete", scene_id=sc1.get("id"))
+            ok("scene deleted when nothing uses it", r.get("success"), r)
+            en = {x["id"]: x["enabled"] for x in res(await o(type="hub_mgmt/automation_list")).get("items", [])}
+            ok("a rule the hub could not load is not shown as on", en.get("1734000000002", 0) is None, en)
+
             r = await ins(type="hub_mgmt/automation_catalog")
             ok("installer gets the full editor", len(res(r).get("then", [])) == 12)
 

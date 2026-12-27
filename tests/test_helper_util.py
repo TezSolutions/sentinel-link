@@ -89,6 +89,15 @@ def test_used_by():
     assert hu.used_by("counter.x", autos, scripts) == 0
 
 
+def test_users_of_names_every_kind():
+    autos = [{"alias": "New editor", "actions": [{"action": "scene.turn_on", "target": {"entity_id": "scene.movie"}}]},
+             {"alias": "From a template", "use_blueprint": {"path": "sentinel/arrive_home.yaml", "input": {"scene": "scene.movie"}}},
+             {"alias": "Other", "actions": [{"action": "scene.turn_on", "target": {"entity_id": "scene.movie_night"}}]}]
+    scripts = {"bed": {"alias": "Bedtime", "sequence": [{"action": "scene.turn_on", "target": {"entity_id": ["scene.movie"]}}]}}
+    assert hu.users_of("scene.movie", autos, scripts) == ["New editor", "From a template", "Bedtime"]
+    assert hu.users_of("scene.none", autos, scripts) == []
+
+
 def test_timer_stored_by_ha_still_fits():
     assert hu.fits("timer", {"id": "t", "name": "T", "duration": "0:01:30", "restore": False})
 
