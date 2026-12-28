@@ -52,6 +52,7 @@ class GatewayState:
         self.store: Store = Store(hass, 1, STORE_KEY, private=True)
         self.allowlist = allowlist.for_ha(HA_VERSION)
         self.members: dict[str, dict[str, Any]] = {}
+        self.invalid_members: frozenset[str] = frozenset()   # user ids whose stored assignment did not validate
         self.settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.devices: dict[str, dict[str, Any]] = {}      # webhook_id -> binding (user, session, hook, key, relay)
         self.hooks: dict[str, str] = {}                    # push hook id -> webhook_id
@@ -70,7 +71,10 @@ class GatewayState:
     # ------------------------------------------------------------------ life
     async def async_load(self) -> None:
         data = await self.store.async_load() or {}
-        self.members = {k: v for k, v in (data.get("members") or {}).items() if not policy.validate_member(v)}
+        raw = data.get("members") if isinstance(data.get("members"), dict) else {}
+        self.members = {k: v for k, v in raw.items() if not policy.validate_member(v)}
+        # remembered so callers that treat "no assignment" as a default role (portal cameras: adult) deny instead
+        self.invalid_members = frozenset(k for k in raw if k not in self.members)
         self.settings = {**DEFAULT_SETTINGS, **{k: v for k, v in (data.get("settings") or {}).items() if k in DEFAULT_SETTINGS}}
         self.settings["relay_hosts"] = push.current_relay_hosts(self.settings["relay_hosts"])
         self.devices = dict(data.get("devices") or {})
@@ -122,6 +126,7 @@ class GatewayState:
             self.members.pop(user_id, None)
         else:
             self.members[user_id] = policy.Member.from_dict(d).to_dict()
+        self.invalid_members = self.invalid_members - {user_id}
         self.save()
         # a role change takes effect at once: the user's open sessions close and reconnect with the new role
         for s in list(self.sessions):

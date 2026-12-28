@@ -748,6 +748,8 @@ async def cmd_mobile() -> None:
         await asyncio.sleep(3)
         st, cfg = await rest(s, "POST", wh, lt["adult"], {"type": "get_config"})
         check("webhook get_config through the proxy", st == 200 and "components" in (cfg or {}), st)
+        check("get_config has the hub's home location and the person-link flag",
+              {"latitude", "longitude"} <= set(cfg or {}) and isinstance((cfg or {}).get("sentinel_person_linked"), bool), sorted(cfg or {}))
         st, _ = await rest(s, "POST", wh, lt["adult"], {"type": "register_sensor", "data": {
             "device_class": "battery", "name": "Battery Level", "state": 87, "type": "sensor",
             "unique_id": "battery_level", "unit_of_measurement": "%", "state_class": "measurement"}})
@@ -1079,6 +1081,17 @@ async def cmd_migrate() -> None:
         check("presence moved: old tracker out, Home Sentinel tracker in", p_now["device_trackers"] == hs_tr, p_now["device_trackers"])
         (sv,) = await native_cmds(s, own, [{"type": "get_services"}])
         check("person target service exists", target.split(".", 1)[1] in (sv["result"].get("notify") or {}))
+
+        # the phone learns from get_config whether its person has its tracker (the app offers home/away only then)
+        async def linked() -> Any:
+            st, c = await rest(s, "POST", f"/mobile_app/webhook/{hs_wid}", lt["adult"], {"type": "get_config"})
+            return (c or {}).get("sentinel_person_linked") if st == 200 else st
+        seen = [await linked()]
+        for who, trackers in ((adult_uid, []), (None, hs_tr), (adult_uid, hs_tr)):
+            await native_cmds(s, own, [{"type": "person/update", "person_id": pid, "user_id": who, "device_trackers": trackers}])
+            seen.append(await linked())
+        check("person link seen by the phone: linked, tracker taken away, person without this user, linked again",
+              seen == [True, False, False, True], seen)
 
         # the automation still fires, and the alert reaches the person's Home Sentinel phone (sealed, via the relay)
         await native_cmds(s, own, [{"type": "fire_event", "event_type": "t12_door"}])
