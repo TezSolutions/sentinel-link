@@ -6,17 +6,23 @@ The pure rules live in `login_log.py`.  This module connects them to Home Assist
     and the mobile app) are recorded too, with the real client address.
   * Alerts (repeated failures, sign-in from a new address, Tez Solutions support access) become a persistent notification in the
     hub, optional notify services, and a realtime `login_alert` event for the Link API (which cloud and user apps consume).
+  * The same wrapper refuses a sign-in from the internet that passed no second step (TEZ-975).  The node portal signs people in through this
+    flow too, so the portal and the hub's own page (Control Tower, phone app) share one check.
 """
 from __future__ import annotations
 
 import ipaddress
 import json
 import logging
+import time
 from typing import Any
 
+from aiohttp import web
+from homeassistant.components.http import HomeAssistantView
 from homeassistant.helpers.storage import Store
 
 from . import login_log as ll
+from .client_addr import NEEDS_2FA, REFUSED_TEXT, from_internet
 
 _LOGGER = logging.getLogger(__name__)
 STORE_KEY = "hub_mgmt_logins"
@@ -121,7 +127,8 @@ class LoginService:
             _LOGGER.debug("notify.%s failed", svc, exc_info=True)
 
     # ------------------------------------------------------------------ the hub's native sign-in flow
-    async def after_flow(self, request, flow_id: str | None, response) -> None:
+    async def after_flow(self, request, flow_id: str | None, response, *, refused: bool = False) -> None:
+        """`response` is the hub's own answer; `refused` = it was a success that the visitor does not get (no second step)."""
         if getattr(response, "status", 0) != 200:
             return
         try:
@@ -129,7 +136,7 @@ class LoginService:
             result = json.loads(response.body)
         except Exception:  # noqa: BLE001
             return
-        outcome = classify(data, result)
+        outcome = NEEDS_2FA if refused else classify(data, result)
         username = data.get("username") if isinstance(data, dict) else None
         if flow_id and username:
             self._flow_users[flow_id] = str(username)[:60]
@@ -139,11 +146,25 @@ class LoginService:
             return
         if not username and flow_id:
             username = self._flow_users.get(flow_id)
-        if flow_id and outcome in ("success", "blocked"):
+        if flow_id and outcome in ("success", "blocked", NEEDS_2FA):
             self._flow_users.pop(flow_id, None)
         door = door_for(data.get("client_id"))
         await self.record(username=username, door=door, outcome=outcome,
                           ip=real_ip(request, door), ua=request.headers.get("User-Agent"))
+
+
+GUARD_PATH = "/api/hub_mgmt/signin_guard"
+
+
+class SigninGuardView(HomeAssistantView):
+    """204 = the check on the sign-in flow is in place.  Until then the hub knows no such address (404), and the node's nginx keeps sign-ins from
+    the public gateway away from the hub's own sign-in page.  No sign-in needed: the answer says nothing else."""
+    url = GUARD_PATH
+    name = "api:hub_mgmt:signin_guard"
+    requires_auth = False
+
+    async def get(self, request) -> web.Response:
+        return web.Response(status=204, headers={"Cache-Control": "no-store"})
 
 
 def real_ip(request, door: str) -> str | None:
@@ -162,14 +183,65 @@ def real_ip(request, door: str) -> str | None:
     return remote
 
 
+def flow_step(hass, flow_id: str | None) -> str | None:
+    """The step a sign-in is waiting at, read BEFORE the request is handled ("mfa" = the password was right, the code is still to come)."""
+    try:
+        return hass.auth.login_flow.async_get(flow_id).get("step_id")
+    except Exception:  # noqa: BLE001 - unknown or finished flow
+        return None
+
+
+async def lacks_second_step(request, step: str | None, response) -> bool:
+    """True when this answer would sign somebody in from the internet without a second step.
+
+    The hub only finishes a flow from its "mfa" step after the code was right, so any success from another step used a password alone.  Judged
+    by the step the hub itself was at, not by the fields the visitor sent.  Whatever cannot be read is refused."""
+    if step == "mfa" or getattr(response, "status", 0) != 200:
+        return False
+    try:
+        data = await request.json()
+        door = door_for(data.get("client_id"))
+    except Exception:  # noqa: BLE001
+        door = "hub"
+    # One public address is enough: a header can make a sign-in "from the internet", never "local".
+    addrs = [request.remote, real_ip(request, door)]
+    if "X-Tez-Client-IP" in request.headers:
+        addrs.append(request.headers["X-Tez-Client-IP"])
+    if not any(from_internet(a) for a in addrs):
+        return False
+    try:
+        return json.loads(response.body).get("type") not in ("form", "abort")
+    except Exception:  # noqa: BLE001
+        return True
+
+
+START_GAP_S = 15 * 60        # longer than a hub start, and than the 10 minutes a one-time code can wait before it is used
+
+
+async def end_start_gap_sessions(hass, svc) -> int:
+    """A second net for the time before the check above has loaded at a hub start.  First come the portal, which applies the rule itself, and nginx,
+    which waits for GUARD_PATH.  New sessions from the internet of people without two-step sign-in are ended here."""
+    n, since = 0, time.time() - START_GAP_S
+    for user in await hass.auth.async_get_users():
+        if user.system_generated or await hass.auth.async_get_enabled_mfa(user):
+            continue
+        for rt in list(user.refresh_tokens.values()):
+            if rt.token_type == "normal" and rt.last_used_ip and rt.created_at.timestamp() >= since and from_internet(rt.last_used_ip):
+                hass.auth.async_remove_refresh_token(rt)
+                await svc.record(user=user, door="hub", outcome=NEEDS_2FA, ip=rt.last_used_ip)
+                n += 1
+    return n
+
+
 _HOOKED = {"done": False}
 _FLOW_PATH = "/auth/login_flow/{flow_id}"
 
 
 def install_flow_hook(hass, svc: LoginService) -> bool:
     """Wrap the hub's login-flow route once.  HA binds a view's method to its route when the view is registered, so patching the
-    class later has no effect; the route's handler is replaced instead.  Everything the original does is unchanged: we only look at
-    the answer, and any failure in here is swallowed so a sign-in can never break because of the history."""
+    class later has no effect; the route's handler is replaced instead.  The original does all its own work; then
+      1. a success from the internet without a second step is not handed out (the one-time code in it is never sent, and expires), and
+      2. the outcome goes into the history, where any failure is swallowed so a sign-in can never break because of the history."""
     if _HOOKED["done"]:
         return True
     try:
@@ -181,19 +253,26 @@ def install_flow_hook(hass, svc: LoginService) -> bool:
             orig = route.handler
 
             async def handler(request, _orig=orig):
+                flow_id = request.match_info.get("flow_id")
+                step = flow_step(hass, flow_id)
                 resp = await _orig(request)
+                refused = await lacks_second_step(request, step, resp)
                 try:
                     s = hass.data.get("hub_mgmt", {}).get("logins")
                     if s is not None:
-                        await s.after_flow(request, request.match_info.get("flow_id"), resp)
+                        await s.after_flow(request, flow_id, resp, refused=refused)
                 except Exception:  # noqa: BLE001
                     _LOGGER.debug("sign-in history hook failed", exc_info=True)
+                if refused:         # 403 + message: the hub's sign-in page shows the message as it is
+                    return web.json_response({"message": REFUSED_TEXT, "code": NEEDS_2FA}, status=403, headers={"Cache-Control": "no-store"})
                 return resp
 
             handler.__wrapped__ = orig      # type: ignore[attr-defined]
             route._handler = handler        # noqa: SLF001 - routes cannot be added after start, but a handler can be replaced
         _HOOKED["done"] = True
-        return True
     except Exception:  # noqa: BLE001
-        _LOGGER.warning("sign-in history: could not hook the native sign-in flow; portal and Link API sign-ins are still recorded", exc_info=True)
+        _LOGGER.error("could not hook the native sign-in flow: sign-ins from the internet are NOT held to two-step sign-in on the portal and "
+                      "the hub page, and are missing from the sign-in history", exc_info=True)
         return False
+    hass.http.register_view(SigninGuardView())
+    return True

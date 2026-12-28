@@ -179,7 +179,7 @@ def build_spec(version: str, server_url: str = "") -> dict[str, Any]:
                         "parameters": [
                             {"name": "user", "in": "query", "schema": {"type": "string"}, "description": "username, display name or user id"},
                             {"name": "door", "in": "query", "schema": {"type": "string", "enum": ["portal", "hub", "link_app", "link_token", "support"]}},
-                            {"name": "outcome", "in": "query", "schema": {"type": "string", "enum": ["success", "wrong_password", "wrong_2fa", "blocked", "downloaded"]}},
+                            {"name": "outcome", "in": "query", "schema": {"type": "string", "enum": ["success", "wrong_password", "wrong_2fa", "needs_2fa", "blocked", "downloaded"]}},
                             {"name": "since", "in": "query", "schema": {"type": "number"}, "description": "unix seconds"},
                             {"name": "until", "in": "query", "schema": {"type": "number"}},
                             {"name": "alerts_only", "in": "query", "schema": {"type": "boolean"}, "description": "only entries that raised a flag (new_ip, failed_burst, support, bundle)"},

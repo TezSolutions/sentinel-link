@@ -22,10 +22,11 @@ from typing import Any
 
 DOORS = ("portal", "hub", "link_app", "link_token", "support")
 OUTCOMES = ("success", "wrong_password", "wrong_2fa", "blocked", "downloaded",
+            "needs_2fa",      # right password, from the internet, account without two-step (TEZ-975)
             # TEZ-790: Google / Apple / WhatsApp sign-in, and sign-in method changes (kind "identity")
             "wrong_provider_token", "not_linked", "keys_unavailable", "code_sent", "wrong_code", "code_limit", "bridge_down",
             "link", "link_pending", "unlink")
-FAILED = ("wrong_password", "wrong_2fa", "blocked", "wrong_provider_token", "not_linked", "wrong_code", "code_limit")
+FAILED = ("wrong_password", "wrong_2fa", "needs_2fa", "blocked", "wrong_provider_token", "not_linked", "wrong_code", "code_limit")
 KINDS = ("signin", "support_bundle", "identity")
 METHODS = ("password", "passkey", "google", "apple", "whatsapp", "token")
 FORMAT = 2       # v2 adds "method" to the hashed fields; v1 entries (no "v") keep their old hash and still verify

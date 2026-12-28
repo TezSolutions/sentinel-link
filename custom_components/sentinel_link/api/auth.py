@@ -23,6 +23,19 @@ from .core import API_DATA, ApiState
 from .openapi import BASE
 from .views import _JSON_HEADERS, _Base, _api, _bearer, _err
 
+try:
+    from custom_components.hub_mgmt.client_addr import NEEDS_2FA, REFUSED_TEXT, from_internet      # one rule for every sign-in door (TEZ-975)
+except Exception:  # noqa: BLE001 - Link on a hub without (a working) Hub Mgmt: a stricter stand-in (the tailnet counts as outside), never a looser one
+    NEEDS_2FA = "needs_2fa"
+    REFUSED_TEXT = "Two-step sign-in is needed from outside the site. Turn it on while on the site network, or ask your site admin."
+
+    def from_internet(addr: Any) -> bool:
+        import ipaddress
+        try:
+            return not ipaddress.ip_address(str(addr)).is_private
+        except ValueError:
+            return True
+
 _LOGGER = logging.getLogger(__name__)
 AUTH = f"{BASE}/auth"
 _PAGE_HEADERS = {
@@ -56,8 +69,9 @@ async def _record(hass: HomeAssistant, request: web.Request, door: str, outcome:
 
 def _ip(request: web.Request) -> str:
     """Client address for lockout keys. Behind the node's nginx every request comes from the proxy, so nginx passes the
-    real address in X-Sentinel-Client-IP; it is honoured only when the connection itself is local/private. (A spoofed
-    value can only dodge the per-address limit - the per-user lockout and nginx rate limits still apply.)"""
+    real address in X-Sentinel-Client-IP; it is honoured only when the connection itself is local/private. The second-step rule
+    (`_outside`) reads this address too: nginx replaces whatever the visitor sent, and on the hub's own door the connection
+    itself has the visitor's public address."""
     peer = request.remote or "?"
     fwd = request.headers.get("X-Sentinel-Client-IP", "")
     if fwd and len(fwd) <= 45 and all(c in "0123456789abcdefABCDEF.:" for c in fwd):
@@ -68,6 +82,11 @@ def _ip(request: web.Request) -> str:
         except ValueError:
             pass
     return peer
+
+
+def _outside(request: web.Request) -> bool:
+    """A sign-in from the internet.  One public address is enough: no header can turn a public connection into a local one."""
+    return from_internet(request.remote) or from_internet(_ip(request))
 
 
 class _redirect(web.HTTPFound):
@@ -306,6 +325,11 @@ class AuthorizeView(HomeAssistantView):
             st.pending[tk] = {"user_id": user.id, "client_id": p["client_id"], "challenge": p["code_challenge"],
                               "module": module_id, "exp": time.time() + _TICKET_TTL}
             return _page("Two-step verification", _mfa_form({**p, "ticket": tk}))
+        if _outside(request):
+            st.log(user, None, "auth:login", p["client_id"], "failed", {"reason": NEEDS_2FA})
+            await _record(hass, request, "link_app", NEEDS_2FA, user=user)
+            st.persist()
+            return _page("Sign in", _login_form(name, p, REFUSED_TEXT), 403)
         await _record(hass, request, "link_app", "success", user=user)
         return self._finish(st, user, p)
 
@@ -553,6 +577,11 @@ class NewTokenView(HomeAssistantView):
             return _page("New token", self._form_html("Wrong username or password."), 401)
         if await mfa_modules(hass, user):
             return _page("New token", self._form_html("This account uses two-step verification. Create the token through the API with an app session instead."), 400)
+        if _outside(request):       # a password alone never makes a token from outside: it would stay valid until somebody revokes it
+            st.log(user, None, "auth:login", "new-token", "failed", {"reason": NEEDS_2FA})
+            await _record(hass, request, "link_token", NEEDS_2FA, user=user)
+            st.persist()
+            return _page("New token", self._form_html(REFUSED_TEXT), 403)
         st.throttle.ok(ukey)
         await _record(hass, request, "link_token", "success", user=user)
         role = st.role_for(user)
