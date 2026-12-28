@@ -148,7 +148,7 @@ async def main():
 
             # ---------------------------------------------------------------- REST API
             async def mint(name, scopes):
-                d = await pws(adm, type="sentinel_link/token_create", user_id=admin_id, name="e2elg " + name, scopes=scopes)
+                d = await pws(adm, type="sentinel_link/token_create", user_id=admin_id, name="e2elg " + name, max_role="admin" if scopes else "manager", scopes=scopes)
                 if d.get("ok"):
                     tokens.append(d["result"]["id"])
                 return d
@@ -199,7 +199,7 @@ async def main():
             ok("repeated failures raise a flag", fl and any("failed_burst" in e["flags"] and e["username"] == "e2elginst" for e in fl["logins"]), fl and fl["logins"][:2])
 
             # ---------------------------------------------------------------- realtime (admin token sees everybody; installer token only its own)
-            ti = await pws(adm, type="sentinel_link/token_create", user_id=created.get("e2elginst"), name="e2elg inst", scopes=[])
+            ti = await pws(adm, type="sentinel_link/token_create", user_id=created.get("e2elginst"), name="e2elg inst", max_role="viewer", scopes=[])
             if ti.get("ok"):
                 tokens.append(ti["result"]["id"])
             ok("installer token minted", ti.get("ok"), ti)

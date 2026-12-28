@@ -49,11 +49,13 @@ def build_spec(version: str, server_url: str = "") -> dict[str, Any]:
                 "`/auth/authorize?response_type=code&client_id=..&redirect_uri=..&code_challenge=..&code_challenge_method=S256&state=..` "
                 "in a browser; the user signs in with their hub account (and second factor, if enabled) and the hub redirects back "
                 "with `?code=..`. The app then calls `POST /auth/token` with the code and its PKCE `code_verifier` and receives a "
-                "30-minute access token and a refresh token. The refresh token does not expire; it rotates on every use and can be "
-                "revoked at any time.\n"
-                "2. *Long-lived token* - for panels, scripts and integrations: `POST /auth/tokens` (as a signed-in app) or the "
-                "browser page `/auth/new-token`. It never expires unless you set `expires_in_days`, can be capped to a lower role "
-                "(`max_role`), is shown only once and can be revoked instantly.\n\n"
+                "30-minute access token and a refresh token. The refresh token rotates on every use and can be revoked at any time. "
+                "A sign-in from the internet always needs the second factor, with Google or Apple too.\n"
+                "2. *Long-lived token* - for panels, scripts and integrations: the node portal, `POST /auth/tokens` (as a signed-in app) "
+                "or, on the site network, the browser page `/auth/new-token`. It lasts at most 365 days (`expires_in_days`), always has a "
+                "role limit (`max_role`), is shown only once and can be revoked instantly. Tokens from before this rule keep working.\n\n"
+                "From the internet, an app session that creates a token or registers an app sends the 6-digit authenticator code as "
+                "`code` (error `second_step_needed`).\n\n"
                 "Users and roles are the hub's own: disabling or deleting a user, or changing their role, applies to their tokens "
                 "immediately. A token can never do more than its user's current role allows.\n\n"
                 "**Roles** - `viewer`, `operator`, `manager`, `admin` (plus custom roles). Roles are assigned in the "
@@ -335,10 +337,12 @@ def build_spec(version: str, server_url: str = "") -> dict[str, Any]:
                     "household_role": {"type": "string", "nullable": True, "enum": ["owner", "adult", "child", "guest", "support", "agent"],
                                        "description": "Gateway v2 household role; null when the user has none"},
                     "user": {"type": "object"}}},
-                "NewToken": {"type": "object", "required": ["name"], "properties": {
+                "NewToken": {"type": "object", "required": ["name", "max_role"], "properties": {
                     "name": {"type": "string", "example": "Kitchen wall panel"},
-                    "expires_in_days": {"type": "integer", "nullable": True, "description": "Omit or null = never expires"},
-                    "max_role": {"type": "string", "enum": ["viewer", "operator", "manager"], "nullable": True}}},
+                    "expires_in_days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "Omit = 365"},
+                    "max_role": {"type": "string", "description": "viewer, operator or manager. A user with a custom role: that role. "
+                                                                  "admin: only together with a scope"},
+                    "code": {"type": "string", "description": "6-digit authenticator code, needed from the internet"}}},
                 "Client": {"type": "object", "required": ["client_id", "name", "redirect_uris"], "properties": {
                     "client_id": {"type": "string", "example": "com.acme.homeapp"}, "name": {"type": "string"},
                     "redirect_uris": {"type": "array", "items": {"type": "string"}, "example": ["com.acme.homeapp://callback"]}}},

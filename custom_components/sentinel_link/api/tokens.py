@@ -5,8 +5,9 @@ Pure Python (no hub-core imports) so it is unit-testable. Design:
 * Link tokens are issued by Sentinel Link itself and are valid ONLY on the Link API
   (``/api/sentinel_link/*``) - never on the rest of the hub core.
 * Secrets are random, shown once and stored only as SHA-256 hashes (256-bit random secrets, so a plain hash is safe).
-* Long-lived tokens and refresh tokens never expire by default (home-automation apps run for years);
-  an expiry is optional and every token can be revoked instantly.
+* A new long-lived token lasts at most MAX_TOKEN_DAYS and always has a role limit (TEZ-1017). Tokens made before that
+  rule keep working as they are; ``public`` marks them, so the owner can find and remove them.
+* Refresh tokens rotate on every use. Every token can be revoked instantly.
 * Exception: the session of a phone (the Sentinel app) ends after 90 days without use, and works only on the phone's
   own paths (TEZ-1016).
 * Access tokens (from the OAuth flow) are short lived and kept in memory only.
@@ -16,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import re
 import secrets
 import time
@@ -40,12 +42,14 @@ MAX_REMOVED = 200
 PHONE_CLIENT_ID = "in.tezsolutions.homesentinel"      # the Sentinel phone app (gateway/phones.py HS_CLIENT_ID)
 PHONE_IDLE_TTL = 90 * 86400   # a phone's session ends after this long without use (TEZ-1016)
 MAX_TOKENS_PER_USER = 50
+MAX_TOKEN_DAYS = 365         # a new long-lived token never lasts longer (TEZ-1017)
 MAX_CLIENTS = 50
 MAX_REDIRECTS = 10
 
 ROLE_RANK = {"viewer": 1, "operator": 2, "manager": 3, "admin": 4}
 SCOPES = ("users:write", "users:password", "logins:settings", "cloud:manage")      # extra powers a token must be GRANTED; roles alone never give them
 CAPPABLE = ("viewer", "operator", "manager")   # a token can be limited to these
+# "admin" is a limit only for a token that is made to use a scope: managing users or the cloud link needs that role.
 
 _CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,127}$")
 _CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")           # base64url(SHA-256) without padding
@@ -55,8 +59,8 @@ _BAD_SCHEMES = frozenset({"javascript", "data", "file", "vbscript", "blob", "abo
 
 def effective_role(role: str | None, cap: str | None) -> str | None:
     """A token can never exceed its user's CURRENT role; an optional cap lowers it further.
-    A custom role combined with a cap is denied rather than guessed (custom roles have no rank)."""
-    if role is None or not cap:
+    A custom role has no rank: it passes only a cap that is that same role, and any other combination is denied rather than guessed."""
+    if role is None or not cap or role == cap:
         return role
     if role not in ROLE_RANK or cap not in ROLE_RANK:
         return None
@@ -142,8 +146,40 @@ def validate_redirect_uri(uri: str) -> str | None:
 
 
 # ------------------------------------------------------------------------------------------------ throttle
+def net_key(ip: str) -> str:
+    """The address as the limits see it. One IPv6 customer has a whole /64, so the /64 counts as one address."""
+    try:
+        a = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return "?"
+    a = getattr(a, "ipv4_mapped", None) or a
+    return str(ipaddress.ip_network(f"{a}/64", strict=False)) if a.version == 6 else str(a)
+
+
+def address_key(ip: str, outside: bool) -> str:
+    return f"net:{net_key(ip)}" if outside else f"ip:{ip}"
+
+
+def password_keys(ip: str, user: str, outside: bool) -> tuple[str, str]:
+    """Which counters a password try looks at and feeds: (for the account, for the address).
+
+    From the internet the account's counter belongs to the address and the account TOGETHER, so a stranger who guesses on
+    somebody's name locks out only their own address, never the person (TEZ-1017). On the site network it is as before."""
+    return (f"pair:{net_key(ip)}|{user}" if outside else f"u:{user}"), address_key(ip, outside)
+
+
+def code_keys(ip: str, user: str, outside: bool) -> tuple[str, str]:
+    """The same for the authenticator code. Whoever gets this far has the right password, so from the internet the account's code
+    step does lock: six digits must not be open to guessing from many addresses. The site network has its own counter."""
+    return (f"code:{user}" if outside else f"u:{user}"), address_key(ip, outside)
+
+
 class Throttle:
-    """Sliding-window failure counter with lockout, keyed by user name and by client IP."""
+    """Sliding-window failure counter with lockout. Keys: see ``password_keys`` and ``code_keys``."""
+
+    #: failures before a lock, for the keys that do not use ``max_fail``. An address from the internet can be a whole office.
+    LIMITS = {"net": 20, "pair": 5, "code": 10}
+    SLOW_AFTER, SLOW_STEP, SLOW_MAX = 10, 0.5, 5.0
 
     def __init__(self, max_fail: int = 8, window: float = 600.0, lock: float = 900.0) -> None:
         self.max_fail, self.window, self.lock = max_fail, window, lock
@@ -166,7 +202,7 @@ class Throttle:
         now = time.time() if now is None else now
         recent = [t for t in self._fails.get(key, []) if now - t < self.window] + [now]
         self._fails[key] = recent
-        if len(recent) >= self.max_fail:
+        if len(recent) >= self.LIMITS.get(key.partition(":")[0], self.max_fail) and not key.startswith("slow:"):
             self._locked[key] = now + self.lock
             return True
         if len(self._fails) > 5000:   # bound memory
@@ -175,6 +211,17 @@ class Throttle:
 
     def ok(self, key: str) -> None:
         self._fails.pop(key, None)
+
+    def note_guess(self, user: str, now: float | None = None) -> None:
+        """A wrong password from the internet on this name, from any address. Slows answers down, never locks."""
+        self.fail(f"slow:{user}", now)
+
+    def delay(self, user: str, now: float | None = None) -> float:
+        """Seconds to wait before a password try from the internet on this name is looked at. The same for a right password and for a
+        name that does not exist, so it tells nothing."""
+        now = time.time() if now is None else now
+        n = sum(1 for t in self._fails.get(f"slow:{user}", ()) if now - t < self.window)
+        return min(self.SLOW_MAX, max(0, n - self.SLOW_AFTER + 1) * self.SLOW_STEP)
 
 
 # ------------------------------------------------------------------------------------------------ the book
@@ -188,6 +235,7 @@ class TokenBook:
         self.codes: dict[str, dict[str, Any]] = {}       # code-hash -> record (memory only)
         self.invites: dict[str, dict[str, Any]] = {}     # phone invite code-hash -> record (memory only, TEZ-671)
         self.removed: dict[str, dict[str, Any]] = {}     # ended sessions of removed phones, hashes only (persisted)
+        self.expired: list[dict[str, Any]] = []          # long-lived tokens that ran out, for the history (memory only; core.py empties it)
         self.dirty = False
 
     # ------------------------------------------------------------------ persistence
@@ -243,18 +291,20 @@ class TokenBook:
 
     # ------------------------------------------------------------------ long-lived tokens
     def create_long_lived(self, user_id: str, name: str, *, expires_in_days: int | None = None,
-                          max_role: str | None = None, created_by: str | None = None,
+                          max_role: str | None = None, created_by: str | None = None, own_role: str | None = None,
                           scopes: list[str] | None = None, now: float | None = None) -> tuple[dict[str, Any] | None, str | list[str]]:
-        """Return (record, plaintext_token) or (None, [errors])."""
+        """Return (record, plaintext_token) or (None, [errors]). No ``expires_in_days`` = the longest time allowed.
+        ``own_role`` is the user's role now: a custom role can be the limit too, because it cannot be compared with the others."""
         now = time.time() if now is None else now
+        expires_in_days = MAX_TOKEN_DAYS if expires_in_days is None else expires_in_days
+        limits = (*CAPPABLE, *(("admin",) if scopes else ()), *((own_role,) if own_role and own_role not in ROLE_RANK else ()))
         errs: list[str] = []
         if not isinstance(name, str) or not (1 <= len(name.strip()) <= 60):
             errs.append("name must be 1-60 characters")
-        if expires_in_days is not None and not (isinstance(expires_in_days, int) and not isinstance(expires_in_days, bool)
-                                                and 1 <= expires_in_days <= 3650):
-            errs.append("expires_in_days must be 1-3650 or null (no expiry)")
-        if max_role is not None and max_role not in CAPPABLE:
-            errs.append(f"max_role must be one of {list(CAPPABLE)} or null")
+        if not (isinstance(expires_in_days, int) and not isinstance(expires_in_days, bool) and 1 <= expires_in_days <= MAX_TOKEN_DAYS):
+            errs.append(f"expires_in_days must be 1-{MAX_TOKEN_DAYS}")
+        if max_role not in limits:
+            errs.append(f"max_role is required and must be one of {list(limits)}")
         scopes = sorted(set(scopes or []))
         if any(s not in SCOPES for s in scopes):
             errs.append(f"scopes must be among {list(SCOPES)}")
@@ -264,7 +314,7 @@ class TokenBook:
             return None, errs
         tid, h, tok = new_token_string(KIND_LONG)
         rec = {"id": tid, "kind": KIND_LONG, "hash": h, "user_id": user_id, "name": name.strip(),
-               "created": now, "last_used": None, "expires": (now + expires_in_days * 86400) if expires_in_days else None,
+               "created": now, "last_used": None, "expires": now + expires_in_days * 86400,
                "max_role": max_role, "created_by": created_by or user_id, "client_id": None, "scopes": scopes}
         self.tokens[tid] = rec
         self.dirty = True
@@ -479,8 +529,11 @@ class TokenBook:
         dead += [t for t, r in self.tokens.items() if r.get("expires") and r["expires"] <= now]
         for t in dead:
             self.access.pop(t, None)
-            if self.tokens.pop(t, None) is not None:
+            rec = self.tokens.pop(t, None)
+            if rec is not None:
                 self.dirty = True
+                if rec["kind"] == KIND_LONG:
+                    self.expired = [*self.expired, self.public(rec)][-100:]
         self.codes = {h: c for h, c in self.codes.items() if c["exp"] > now}
         for t in [t for t, r in self.removed.items() if (r.get("at") or 0) + REMOVED_TTL <= now]:
             self.removed.pop(t, None)
@@ -489,8 +542,16 @@ class TokenBook:
 
     # ------------------------------------------------------------------ listing (never returns secrets)
     @staticmethod
+    def old_rules(rec: dict[str, Any]) -> list[str]:
+        """What a long-lived token from before TEZ-1017 lacks. Empty for tokens made since then, and for app sessions."""
+        if rec["kind"] != KIND_LONG:
+            return []
+        exp = rec.get("expires")
+        return ([] if exp and exp - (rec.get("created") or 0) <= MAX_TOKEN_DAYS * 86400 else ["no_end_date"]) + ([] if rec.get("max_role") else ["no_role_limit"])
+
+    @staticmethod
     def public(rec: dict[str, Any]) -> dict[str, Any]:
-        return {"id": rec["id"], "kind": rec["kind"], "name": rec.get("name"), "user_id": rec["user_id"],
+        return {"old_rules": TokenBook.old_rules(rec), "id": rec["id"], "kind": rec["kind"], "name": rec.get("name"), "user_id": rec["user_id"],
                 "client_id": rec.get("client_id"), "method": rec.get("method"), "created": rec.get("created"), "last_used": rec.get("last_used"),
                 "expires": rec.get("expires"), "max_role": rec.get("max_role"), "scopes": rec.get("scopes") or []}
 

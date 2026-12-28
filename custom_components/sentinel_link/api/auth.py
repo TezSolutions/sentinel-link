@@ -98,7 +98,7 @@ class _redirect(web.HTTPFound):
         self.headers["Location"] = uri + ("&" if "?" in uri else "?") + urlencode(params)
 
 
-def _json_err(status: int, error: str, desc: str, **extra: str) -> web.Response:
+def _json_err(status: int, error: str, desc: str, **extra: Any) -> web.Response:
     """OAuth2-style error (RFC 6749 section 5.2)."""
     return web.json_response({"error": error, "error_description": desc, **extra}, status=status, headers=_JSON_HEADERS)
 
@@ -123,7 +123,7 @@ def _page(title: str, body: str, status: int = 200) -> web.Response:
 *{{box-sizing:border-box}}body{{margin:0;font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;background:#0b1118;color:#e6edf3;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}}
 .c{{width:100%;max-width:380px;background:#121a24;border:1px solid #243242;border-radius:14px;padding:26px}}h1{{font-size:19px;margin:0 0 4px}}
 .s{{color:#8b9bb0;font-size:13px;margin:0 0 18px}}label{{display:block;font-size:12.5px;color:#8b9bb0;margin:12px 0 4px}}
-input[type=text],input[type=password]{{width:100%;padding:11px 12px;border-radius:9px;border:1px solid #243242;background:#0a0f16;color:#e6edf3;font:inherit}}
+input[type=text],input[type=password],select{{width:100%;padding:11px 12px;border-radius:9px;border:1px solid #243242;background:#0a0f16;color:#e6edf3;font:inherit}}
 input:focus{{outline:2px solid #2f81f7;border-color:#2f81f7}}button{{margin-top:18px;width:100%;padding:11px;border:0;border-radius:9px;background:#2f81f7;color:#fff;font:inherit;font-weight:600;cursor:pointer}}
 button.g{{background:#243242;margin-top:8px}}.e{{background:#3a1d22;border:1px solid #7a2c35;color:#ffb4bc;border-radius:9px;padding:9px 11px;font-size:13px;margin-bottom:10px}}
 .t{{background:#0a0f16;border:1px solid #243242;border-radius:9px;padding:10px;word-break:break-all;font:12.5px ui-monospace,monospace;user-select:all}}
@@ -175,6 +175,81 @@ async def check_password(hass: HomeAssistant, username: str, password: str) -> t
 
 async def mfa_modules(hass: HomeAssistant, user: Any) -> dict[str, str]:
     return await hass.auth.async_get_enabled_mfa(user)
+
+
+async def check_code(hass: HomeAssistant, user: Any, module_id: str, code: Any) -> bool:
+    module = hass.auth.get_auth_mfa_module(module_id)
+    code = "".join(str(code or "").split())[:16]
+    return bool(user and module and code and await module.async_validate(user.id, {"code": code}))
+
+
+# ---- limits (TEZ-1017): what a stranger on the internet can lock is their own address, never the person. See tokens.password_keys.
+def _password_keys(request: web.Request, username: str) -> tuple[str, str]:
+    return tok.password_keys(_ip(request), username[:64], _outside(request))
+
+
+def _code_keys(request: web.Request, uid: str) -> tuple[str, str]:
+    return tok.code_keys(_ip(request), uid, _outside(request))
+
+
+def _address_key(request: web.Request) -> str:
+    return tok.address_key(_ip(request), _outside(request))
+
+
+def _locked(st: ApiState, *keys: str) -> bool:
+    return any([st.throttle.locked(k) for k in keys])
+
+
+async def _slow_down(st: ApiState, request: web.Request, username: str) -> None:
+    """Many wrong passwords on one name from the internet: every answer about that name takes longer, for everybody alike."""
+    if _outside(request) and (wait := st.throttle.delay(username[:64])):
+        await asyncio.sleep(wait)
+
+
+def _failed_password(st: ApiState, request: web.Request, username: str) -> None:
+    for k in _password_keys(request, username):
+        st.throttle.fail(k)
+    if _outside(request):
+        st.throttle.note_guess(username[:64])
+
+
+async def second_step_again(hass: HomeAssistant, st: ApiState, request: web.Request, user: Any, body: dict[str, Any]) -> web.Response | None:
+    """An app session on the internet that wants to give somebody access (new token, new app) sends the authenticator code with the
+    request, as ``code``.  Returns the refusal, or None when the request may go on.  The site network and the tailnet: as before."""
+    if not _outside(request):
+        return None
+    if not (request.get("sl_token") or {}).get("refresh_id"):       # a service token: nobody is there to enter a code
+        return _err(403, "second_step_impossible", "A service token cannot do this from outside the site. Use an app session, or the node portal.")
+    mods = await mfa_modules(hass, user)
+    if not mods:
+        return _err(403, NEEDS_2FA, REFUSED_TEXT)
+    if not body.get("code"):
+        return _err(403, "second_step_needed", "Send the 6-digit code from the authenticator app as 'code'")
+    keys = _code_keys(request, user.id)
+    if _locked(st, *keys):
+        return _err(429, "slow_down", "Too many failed attempts. Try again later.")
+    if not await check_code(hass, user, next(iter(mods)), body["code"]):
+        for k in keys:
+            st.throttle.fail(k)
+        st.log(user, None, "auth:mfa", request.path, "failed")
+        await _record(hass, request, "link_app", "wrong_2fa", user=user)
+        st.persist()
+        return _err(403, "wrong_code", "That code is not right.")
+    return None
+
+
+async def record_access(hass: HomeAssistant, outcome: str, *, user: Any, item: str | None, by: Any = None, request: web.Request | None = None,
+                        door: str = "link_app") -> None:
+    """History: a token (or a phone, TEZ-1016) was added or removed.  ``user`` = whose it is, ``by`` = who did it, if somebody else."""
+    svc = _hist(hass)
+    if svc is None:
+        return
+    try:
+        await svc.record(user=user, door=door, outcome=outcome, kind="access", item=item, by=getattr(by, "name", None) if by is not None else None,
+                         ip=_ip(request) if request is not None else None,
+                         ua=request.headers.get("User-Agent") if request is not None else None)
+    except TypeError:       # an older hub_mgmt without this kind of entry
+        pass
 
 
 # ------------------------------------------------------------------------------------------------ OAuth: authorize
@@ -238,7 +313,7 @@ class AuthorizeView(HomeAssistantView):
         if rec is not None and not rec.get("outside_noted"):
             rec["outside_noted"] = True
             st.log(None, None, "auth:invite", p["client_id"], "failed", {"reason": "outside"})
-            await _record(hass, request, "link_app", "setup_code_outside", user=await hass.auth.async_get_user(rec["user_id"]), kind="phone")
+            await record_access(hass, "setup_code_outside", user=await hass.auth.async_get_user(rec["user_id"]), item="Setup code", request=request)
         return _page("Setup code", '<h1>Sentinel Hub</h1><p class="s">A setup code works only at home. '
                                     'Connect this phone to the home Wi-Fi, then try again.</p>', 403)
 
@@ -273,18 +348,18 @@ class AuthorizeView(HomeAssistantView):
             return _page("Unknown app", "<h1>Unknown app</h1><p class='s'>This app is not registered on this hub, or its return address does not match.</p>", 400)
         if err:
             return self._redirect_error(p, "invalid_request", err)
-        ip = _ip(request)
+        akey = _address_key(request)
 
         # ---- phone invite: the one-time code stands in for the password (single use, bound to one member)
         if p.get("invite"):
             if _outside(request):
                 return await self._invite_outside(hass, request, st, p)
-            if st.throttle.locked(f"ip:{ip}"):
+            if _locked(st, akey):
                 return _page("Sign in", "<h1>Sentinel Hub</h1><p class='s'>Too many attempts. Try again later.</p>", 429)
             rec = st.book.redeem_invite(p["invite"]) if self._invite_ok(p) and f.get("confirm") == "1" else None
             user = await hass.auth.async_get_user(rec["user_id"]) if rec else None
             if user is None or not user.is_active or not st.may_hold_tokens(user):
-                st.throttle.fail(f"ip:{ip}")
+                st.throttle.fail(akey)
                 st.log(None, None, "auth:invite", p["client_id"], "failed")
                 await _record(hass, request, "link_app", "wrong_password")
                 st.persist()
@@ -298,17 +373,17 @@ class AuthorizeView(HomeAssistantView):
         ticket = f.get("ticket")
         if ticket:
             t = st.pending.get(ticket)
-            if not t or t["exp"] < time.time() or t["client_id"] != p["client_id"] or t["challenge"] != p["code_challenge"]:
+            # a ticket from Google or Apple (``via``) ends at its own address: here it would become a password session (idtoken.py)
+            if not t or t.get("via") or t["exp"] < time.time() or t["client_id"] != p["client_id"] or t["challenge"] != p["code_challenge"]:
                 return _page("Sign in", _login_form(name, p, "That sign-in expired. Start again."), 400)
             user = await hass.auth.async_get_user(t["user_id"])
-            if st.throttle.locked(f"u:{t['user_id']}") or st.throttle.locked(f"ip:{ip}"):
+            keys = _code_keys(request, t["user_id"])
+            if _locked(st, *keys):
                 await _record(hass, request, "link_app", "blocked", user=user)
                 return _page("Sign in", _login_form(name, p, "Too many attempts. Try again later."), 429)
-            module = hass.auth.get_auth_mfa_module(t["module"])
-            ok = bool(user and module and await module.async_validate(user.id, {"code": f.get("code", "").strip()}))
-            if not ok:
-                st.throttle.fail(f"u:{t['user_id']}")
-                st.throttle.fail(f"ip:{ip}")
+            if not await check_code(hass, user, t["module"], f.get("code")):
+                for k in keys:
+                    st.throttle.fail(k)
                 st.log(user, None, "auth:mfa", p["client_id"], "failed")
                 await _record(hass, request, "link_app", "wrong_2fa", user=user)
                 st.persist()
@@ -320,20 +395,21 @@ class AuthorizeView(HomeAssistantView):
 
         # ---- step 1: username + password
         username, password = f.get("username", "").strip(), f.get("password", "")
-        ukey = f"u:{username.casefold()}"
-        if st.throttle.locked(ukey) or st.throttle.locked(f"ip:{ip}"):
+        uname = username.casefold()
+        keys = _password_keys(request, uname)
+        if _locked(st, *keys):
             await _record(hass, request, "link_app", "blocked", username=username)
             return _page("Sign in", _login_form(name, p, "Too many attempts. Try again later."), 429)
+        await _slow_down(st, request, uname)
         user, why = await check_password(hass, username, password)
         if user is None:
-            st.throttle.fail(ukey)
-            st.throttle.fail(f"ip:{ip}")
+            _failed_password(st, request, uname)
             st.log(None, None, "auth:login", p["client_id"], "failed", {"username": username[:40]})
             await _record(hass, request, "link_app", "blocked" if why == "inactive" else "wrong_password", username=username)
             st.persist()
             msg = "This account is disabled." if why == "inactive" else "Wrong username or password."
             return _page("Sign in", _login_form(name, p, msg), 401)
-        st.throttle.ok(ukey)
+        st.throttle.ok(keys[0])
         mods = await mfa_modules(hass, user)
         if mods:
             module_id = next(iter(mods))
@@ -372,18 +448,18 @@ class TokenView(HomeAssistantView):
         if st is None:
             return _json_err(404, "api_disabled", "Sentinel Link API is disabled on this node")
         f = await _form(request)
-        ip = _ip(request)
-        if st.throttle.locked(f"ip:{ip}"):
+        akey = _address_key(request)
+        if _locked(st, akey):
             return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
         grant = f.get("grant_type")
         cid = f.get("client_id", "")
         if cid not in st.book.clients:
-            st.throttle.fail(f"ip:{ip}")
+            st.throttle.fail(akey)
             return _json_err(401, "invalid_client", "Unknown client_id")
         if grant == "authorization_code":
             rec = st.book.redeem_code(f.get("code", ""), cid, f.get("redirect_uri", ""), f.get("code_verifier", ""))
             if rec is None:
-                st.throttle.fail(f"ip:{ip}")
+                st.throttle.fail(akey)
                 return _json_err(400, "invalid_grant", "The code is invalid, expired, already used or does not match the PKCE verifier")
             user = await hass.auth.async_get_user(rec["user_id"])
             if user is None or not user.is_active:
@@ -396,7 +472,7 @@ class TokenView(HomeAssistantView):
                 # The phone's own token, so not a guess. The app forgets the hub instead of asking to sign in again (TEZ-671).
                 return _json_err(400, "invalid_grant", "This phone was removed from the hub", reason="phone_removed")
             if out is None:
-                st.throttle.fail(f"ip:{ip}")
+                st.throttle.fail(akey)
                 return _json_err(400, "invalid_grant", "The refresh token is invalid or was revoked")
             user = await hass.auth.async_get_user(out["user_id"])
             if user is None or not user.is_active:
@@ -473,19 +549,23 @@ class TokensView(_Base):
         # An access token from the OAuth flow can create tokens only for its own user; the role cap can't be raised.
         cap = body.get("max_role")
         own_cap = (request.get("sl_token") or {}).get("max_role")
-        if own_cap and (cap is None or tok.ROLE_RANK.get(cap, 99) > tok.ROLE_RANK[own_cap]):
+        if own_cap and (cap is None or tok.ROLE_RANK.get(cap, 99) > tok.ROLE_RANK.get(own_cap, 0)):
             cap = own_cap
         # scopes can only be passed on, never created: a token may grant at most the scopes it holds itself
         want = body.get("scopes") or []
         own_scopes = set((request.get("sl_token") or {}).get("scopes") or [])
         if not isinstance(want, list) or not set(want) <= own_scopes:
             return _err(403, "scope_escalation", "You can only grant scopes that your own token holds")
+        bad = await second_step_again(_hass, st, request, user, body)
+        if bad is not None:
+            return bad
         rec, secret = st.book.create_long_lived(user.id, body.get("name", ""), expires_in_days=body.get("expires_in_days"),
-                                                max_role=cap, created_by=user.id, scopes=want)
+                                                max_role=cap, created_by=user.id, own_role=role, scopes=want)
         if rec is None:
             return _err(400, "validation_failed", "; ".join(secret))  # type: ignore[arg-type]
         st.log(user, role, "auth:create_token", rec["id"], "ok", {"name": rec["name"], "max_role": rec["max_role"], "scopes": rec.get("scopes"),
                                                                    "expires": rec["expires"]})
+        await record_access(_hass, "token_added", user=user, item=rec["name"], request=request)
         st.persist()
         out = st.book.public(rec)
         out["token"] = secret      # shown ONCE
@@ -507,6 +587,9 @@ class TokenItemView(_Base):
         gone = st.book.revoke(token_id)
         st.close_tokens(gone)
         st.log(user, role, "auth:revoke_token", token_id, "ok", {"name": rec.get("name")})
+        if rec["kind"] == tok.KIND_LONG:
+            owner = user if rec["user_id"] == user.id else await _hass.auth.async_get_user(rec["user_id"])
+            await record_access(_hass, "token_removed", user=owner, item=rec.get("name"), by=None if owner is user else user, request=request)
         st.persist()
         return web.json_response({"revoked": True}, headers=_JSON_HEADERS)
 
@@ -542,6 +625,9 @@ class ClientsView(_Base):
             return _err(400, "invalid_body", "Body must be JSON")
         if not isinstance(b, dict):
             return _err(400, "invalid_body", "Body must be an object")
+        bad = await second_step_again(_h, st, request, user, b)       # an app's return address decides where sign-ins are sent
+        if bad is not None:
+            return bad
         errs = st.book.save_client(b.get("client_id", ""), b.get("name", ""), b.get("redirect_uris"))
         if errs:
             return web.json_response({"error": {"code": "validation_failed", "message": "; ".join(errs)}, "errors": errs},
@@ -553,7 +639,8 @@ class ClientsView(_Base):
 
 # ------------------------------------------------------------------------------------------------ "New token" page
 class NewTokenView(HomeAssistantView):
-    """Browser page for people (and for admins setting up a wall panel): sign in, name the token, copy it once."""
+    """Browser page for people (and for admins setting up a wall panel): sign in, name the token, copy it once.
+    For the site network and the tailnet only: from the internet this address does not exist (TEZ-1017; nginx refuses it as well)."""
 
     url = f"{AUTH}/new-token"
     name = "api:sentinel_link:auth:new_token"
@@ -561,6 +648,8 @@ class NewTokenView(HomeAssistantView):
     cors_allowed = False
 
     async def get(self, request: web.Request) -> web.Response:
+        if _outside(request):
+            return web.Response(status=404, headers=_JSON_HEADERS)
         if _api(request.app["hass"]) is None:
             return _page("Unavailable", "<h1>Unavailable</h1><p class='s'>The Sentinel Link API is switched off on this hub.</p>", 404)
         return _page("New token", self._form_html())
@@ -568,48 +657,55 @@ class NewTokenView(HomeAssistantView):
     @staticmethod
     def _form_html(err: str | None = None) -> str:
         e = f'<div class="e">{html.escape(err)}</div>' if err else ""
-        return ('<h1>Create an API token</h1><p class="s">Long-lived token for an app, panel or script. It stays valid until you revoke it.</p>' + e +
+        return ('<h1>Create an API token</h1><p class="s">Token for an app, panel or script. It ends after the time you choose, or when you revoke it.</p>' + e +
                 '<form method="post"><label for="u">Username</label><input id="u" type="text" name="username" autocomplete="username" required autofocus>'
                 '<label for="p">Password</label><input id="p" type="password" name="password" autocomplete="current-password" required>'
                 '<label for="n">Token name</label><input id="n" type="text" name="name" maxlength="60" placeholder="e.g. Kitchen wall panel" required>'
+                '<label for="r">What it may do</label><select id="r" name="max_role"><option value="viewer">See only</option>'
+                '<option value="operator" selected>See and control</option><option value="manager">See, control and manage</option></select>'
+                '<label for="d">Valid for</label><select id="d" name="expires_in_days"><option value="30">30 days</option>'
+                '<option value="90">90 days</option><option value="365" selected>1 year</option></select>'
                 '<button type="submit">Create token</button></form>')
 
     async def post(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
+        if _outside(request):       # before the password is looked at, so this address is no place to try passwords either
+            return web.Response(status=404, headers=_JSON_HEADERS)
         st = _api(hass)
         if st is None:
             return _page("Unavailable", "<h1>Unavailable</h1>", 404)
         f = await _form(request)
-        ip = _ip(request)
         username = f.get("username", "").strip()
-        ukey = f"u:{username.casefold()}"
-        if st.throttle.locked(ukey) or st.throttle.locked(f"ip:{ip}"):
+        uname = username.casefold()
+        keys = _password_keys(request, uname)
+        if _locked(st, *keys):
             await _record(hass, request, "link_token", "blocked", username=username)
             return _page("New token", self._form_html("Too many attempts. Try again later."), 429)
         user, why = await check_password(hass, username, f.get("password", ""))
         if user is None:
-            st.throttle.fail(ukey)
-            st.throttle.fail(f"ip:{ip}")
+            _failed_password(st, request, uname)
             st.log(None, None, "auth:login", "new-token", "failed", {"username": username[:40]})
             await _record(hass, request, "link_token", "blocked" if why == "inactive" else "wrong_password", username=username)
             st.persist()
             return _page("New token", self._form_html("Wrong username or password."), 401)
         if await mfa_modules(hass, user):
             return _page("New token", self._form_html("This account uses two-step verification. Create the token through the API with an app session instead."), 400)
-        if _outside(request):       # a password alone never makes a token from outside: it would stay valid until somebody revokes it
-            st.log(user, None, "auth:login", "new-token", "failed", {"reason": NEEDS_2FA})
-            await _record(hass, request, "link_token", NEEDS_2FA, user=user)
-            st.persist()
-            return _page("New token", self._form_html(REFUSED_TEXT), 403)
-        st.throttle.ok(ukey)
+        st.throttle.ok(keys[0])
         await _record(hass, request, "link_token", "success", user=user)
         role = st.role_for(user)
-        if not st.may_hold_tokens(user):
+        if role is None:            # a token always has a role limit, so without a role it could do nothing
             return _page("New token", self._form_html("This account has no API access."), 403)
-        rec, secret = st.book.create_long_lived(user.id, f.get("name", ""), created_by=user.id)
+        try:
+            days = int(f.get("expires_in_days") or tok.MAX_TOKEN_DAYS)
+        except ValueError:
+            days = 0                # not a number: refused by the book, like any other time that is not allowed
+        # a custom role cannot be compared with the choices on the page, so such an account's token is limited to that role
+        limit = f.get("max_role") if role is None or role in tok.ROLE_RANK else role
+        rec, secret = st.book.create_long_lived(user.id, f.get("name", ""), expires_in_days=days, max_role=limit, own_role=role, created_by=user.id)
         if rec is None:
             return _page("New token", self._form_html("; ".join(secret)), 400)  # type: ignore[arg-type]
-        st.log(user, role, "auth:create_token", rec["id"], "ok", {"name": rec["name"], "via": "web"})
+        st.log(user, role, "auth:create_token", rec["id"], "ok", {"name": rec["name"], "via": "web", "max_role": rec["max_role"], "expires": rec["expires"]})
+        await record_access(hass, "token_added", user=user, item=rec["name"], request=request, door="link_token")
         st.persist()
         return _page("Token created", f'<h1>Token created</h1><p class="s">Copy it now - it is shown only once.</p>'
                      f'<div class="t">{html.escape(secret)}</div>'  # type: ignore[arg-type]

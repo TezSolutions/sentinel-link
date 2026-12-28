@@ -217,11 +217,16 @@ class ApiState:
         """Every minute: expire tokens, revoke those of removed/disabled users, close their streams, flush to disk."""
         await self._end_idle_phones()
         self.book.purge()
+        gone, self.book.expired = self.book.expired, []
         try:
             await self.cloud.check_admin()
         except Exception:  # noqa: BLE001
             _LOGGER.debug("cloud admin check failed", exc_info=True)
         users = {u.id: u for u in await self.hass.auth.async_get_users()}
+        if gone:
+            from .auth import record_access
+            for t in gone:
+                await record_access(self.hass, "token_expired", user=users.get(t["user_id"]), item=t["name"])
         owners = {r["user_id"] for r in list(self.book.tokens.values()) + list(self.book.access.values())}
         for uid in owners:
             u = users.get(uid)

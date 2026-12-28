@@ -258,12 +258,12 @@ class GatewayState:
         if svc is None:
             return
         try:
-            label = (phone or "").strip()[:40] or "Phone"
+            who = None
             if by is not None and by.id != user_id:
                 vendor = by.id in (self.hass.data.get("hub_mgmt") or {}).get("superadmins", ())
-                label = f"{label}, by {'Tez Solutions support' if vendor else by.name}"
+                who = "Tez Solutions support" if vendor else by.name
             user = await self.hass.auth.async_get_user(user_id) if user_id else None
-            await svc.record(user=user, door="link_app", outcome=outcome, ip=ip, kind="phone", device=label[:60])
+            await svc.record(user=user, door="link_app", outcome=outcome, ip=ip, kind="access", item=(phone or "").strip()[:60] or "Phone", by=who)
         except Exception:  # noqa: BLE001
             _LOGGER.warning("phone history: could not record %s", outcome, exc_info=True)
 

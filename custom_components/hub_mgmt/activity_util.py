@@ -207,10 +207,13 @@ def sign_in_item(e: dict[str, Any]) -> dict[str, Any] | None:
         ts = float(e["ts"])
     except (KeyError, TypeError, ValueError):
         return None
+    phone = e.get("kind") == "access" and e.get("outcome") in PHONE_KEYS
+    if e.get("kind") in ("identity", "access") and not phone:       # not a sign-in: these are on the Sign-in history page only
+        return None
     if e.get("kind") == "support_bundle":
         key = "support_file_downloaded"
-    elif e.get("kind") == "phone":
-        key = e.get("outcome") if e.get("outcome") in PHONE_KEYS else "phone_refused"
+    elif phone:
+        key = e["outcome"]
     elif e.get("outcome") == "success":
         key = "signed_in"
     else:
@@ -218,8 +221,8 @@ def sign_in_item(e: dict[str, Any]) -> dict[str, Any] | None:
     args: dict[str, Any] = {"door": e.get("door")}
     if e.get("ip"):
         args["address"] = e["ip"]
-    if e.get("kind") == "phone":
-        args["phone"] = e.get("device")
+    if phone:
+        args["phone"] = (e.get("item") or "Phone") + (f", by {e['by']}" if e.get("by") else "")
     if e.get("outcome") and key == "sign_in_failed":
         args["reason"] = e["outcome"]
     person = {"type": "person", "id": e.get("user_id"), "name": e.get("name")}

@@ -161,6 +161,7 @@ def test_no_secret_fields_exist():
     blob = json.dumps(lg.dump())
     assert not re.search(r"(?i)password\"\s*:|token\"\s*:|\"code\"", blob)
     assert set(lg.entries[0]) <= {"seq", "ts", "kind", "user_id", "username", "name", "role", "door", "outcome", "ip", "device", "flags", "prev", "hash", "v", "method"}
+    assert "item" not in lg.entries[0] and lg.entries[0]["v"] == 2
 
 
 # ------------------------------------------------------------------ query
@@ -365,10 +366,29 @@ def test_every_sign_in_door_records():
         assert "login_note" in portal.read_text()
 
 
+# ------------------------------------------------------------------ tokens and phones (TEZ-1017, TEZ-1016)
+def test_access_entries_are_kept_and_protected():
+    lg = L.LoginLog()
+    lg.append(now=T0, **mk())
+    e = lg.append(now=T0 + 1, **mk(outcome="token_added"), kind="access", item="Kitchen panel", by="Asha")
+    assert (e["kind"], e["outcome"], e["item"], e["by"], e["v"], e["flags"]) == ("access", "token_added", "Kitchen panel", "Asha", 3, [])
+    lg.append(now=T0 + 2, **mk())
+    assert lg.entries[2]["v"] == 2 and lg.verify()["ok"]             # an older hub can still check every other entry after a way back
+    lg.entries[1]["item"] = "Something else"
+    assert not lg.verify()["ok"] and lg.verify()["broken_at"] == e["seq"]
+
+
+def test_access_entries_are_not_failed_sign_ins():
+    lg = L.LoginLog()
+    for i, o in enumerate(("token_added", "token_removed", "token_expired", "phone_refused") * 3):
+        assert lg.append(now=T0 + i, **mk(outcome=o), kind="access", item="x")["outcome"] == o
+    assert not any("failed_burst" in e["flags"] for e in lg.entries) and lg.known_ips == {}
+
+
 def test_phone_entries():
     lg = L.LoginLog()
     for i, out in enumerate(("phone_added", "phone_removed", "phone_refused", "phone_expired", "setup_code_outside")):
-        e = lg.append(now=T0 + i, **mk(kind="phone", outcome=out, door="link_app", device="Amy's phone"))
-        assert e["outcome"] == out and e["kind"] == "phone" and out not in L.FAILED
+        e = lg.append(now=T0 + i, **mk(outcome=out, door="link_app"), kind="access", item="Amy's phone")
+        assert e["outcome"] == out and (e["kind"], e["item"]) == ("access", "Amy's phone") and out not in L.FAILED
     assert lg.verify()["ok"]
     assert L.device_label("Mozilla/5.0 (Linux; Android 16; wv) Chrome/140.0 HomeSentinel/1.0.0 SentinelPhone/" + "a" * 32) == "Sentinel app on Android"
