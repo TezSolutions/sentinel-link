@@ -506,7 +506,13 @@ class DeviceView(_GwBase):
             return _err(404, "not_found", "Not found")
         gs.devices.pop(webhook_id, None)
         gs.hooks.pop(d.get("hook"), None)
-        gs.save()
+        # The phone's own session ends too, unless another connected phone still uses it. Both are written now, not
+        # with the usual delay: a hub restart in that time would bring the phone back without its registration.
+        session, st = d.get("session") or "", gs.api
+        if not any(x.get("session") == session for x in gs.devices.values()):
+            st.close_tokens(st.book.revoke_phone(session))
+        await gs.save_now()
+        await st.save_now()
         # Plan section 9: removing a phone removes it from the hub too (its mobile_app registration, the
         # webhook, the device and its sensors), not only the gateway binding. Pushes stop with the hook above.
         removed = await _remove_registration(hass, webhook_id)

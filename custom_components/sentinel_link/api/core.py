@@ -119,6 +119,11 @@ class ApiState:
     def _schedule_save(self) -> None:
         self.store.async_delay_save(self._data_to_save, 5)
 
+    async def save_now(self) -> None:
+        """For changes that must survive a restart in the next seconds, such as a removed phone."""
+        self.book.dirty = False
+        await self.store.async_save(self._data_to_save())
+
     def _data_to_save(self) -> dict[str, Any]:
         return {
             "exposure": self.exposure,

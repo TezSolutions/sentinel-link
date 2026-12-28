@@ -152,6 +152,48 @@ def test_revoke_user_and_presented_revoke():
 
 
 # ---------------------------------------------------------------- secrets never stored / leaked
+def test_removed_phone_is_told_so_and_its_session_is_over():
+    b = book_with_app()
+    first = b.issue_session("u1", "com.acme.app", now=1000)
+    s = b.refresh(first["refresh_token"], "com.acme.app", now=1010)
+    gone = b.revoke_phone(s["refresh_id"], now=1020)
+    assert s["refresh_id"] in gone and s["access_id"] in gone
+    b2 = T.TokenBook()
+    b2.load(json.loads(json.dumps(b.to_dict())))                                   # also after a restart
+    for x in (b, b2):
+        assert x.refresh(s["refresh_token"], "com.acme.app", now=1030) is None
+        assert x.phone_removed(s["refresh_token"], "com.acme.app")
+        assert x.phone_removed(first["refresh_token"], "com.acme.app")             # the answer with the newer one was lost
+        assert not x.phone_removed(s["refresh_token"], "other.app")
+        assert not x.phone_removed(f"slr_{s['refresh_id']}.wrong", "com.acme.app")  # an id alone tells nothing
+        assert not x.phone_removed("junk", "com.acme.app")
+    assert s["refresh_token"].split(".")[1] not in json.dumps(b.to_dict())
+    b.purge(now=1020 + T.REMOVED_TTL - 1)
+    assert b.removed
+    b.purge(now=1020 + T.REMOVED_TTL)
+    assert not b.removed
+
+
+def test_revoke_phone_leaves_other_sessions_and_long_lived_tokens():
+    b = book_with_app()
+    rec, tok = b.create_long_lived("u1", "script")
+    keep, end = b.issue_session("u1", "com.acme.app"), b.issue_session("u1", "com.acme.app")
+    assert b.revoke_phone(rec["id"]) == [] and b.revoke_phone("") == []
+    assert b.authenticate(tok) and not b.removed
+    b.revoke_phone(end["refresh_id"])
+    assert b.refresh(keep["refresh_token"], "com.acme.app")
+    b.revoke(keep["refresh_id"])
+    assert not b.phone_removed(keep["refresh_token"], "com.acme.app")              # ended, but not removed
+
+
+def test_removed_phones_are_bounded():
+    b = book_with_app()
+    ids = [b.issue_session("u1", "com.acme.app")["refresh_id"] for _ in range(T.MAX_REMOVED + 1)]
+    for i, rid in enumerate(ids):
+        b.revoke_phone(rid, now=1000 + i)
+    assert len(b.removed) == T.MAX_REMOVED and ids[0] not in b.removed and ids[-1] in b.removed
+
+
 def test_only_hashes_are_stored_or_listed():
     b = book_with_app()
     rec, tok = b.create_long_lived("u1", "Panel")

@@ -111,6 +111,9 @@ class GatewayState:
     def save(self) -> None:
         self.store.async_delay_save(self._data, 2)
 
+    async def save_now(self) -> None:
+        await self.store.async_save(self._data())
+
     def _apply_gates(self) -> None:
         self.allowlist.gates = {"maps_enabled": bool(self.settings.get("maps_enabled")),
                                 "icons_proxy": bool(self.settings.get("icons_proxy"))}
