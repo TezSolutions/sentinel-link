@@ -38,7 +38,7 @@ def test_installer_cannot_touch_users_system_or_debug():
 
 
 def test_homeowner_scope():
-    assert CAPS["homeowner"] == {"users", "entities", "areas", "scenes", "profile", "logins"}
+    assert CAPS["homeowner"] == {"users", "entities", "areas", "scenes", "profile", "logins", "vision"}
     assert not ({"devices", "integrations", "system", "debug", "infra"} & CAPS["homeowner"])
 
 
@@ -125,3 +125,8 @@ def test_p3_automate_cap_split():   # TEZ-670 plan rev 1 section 3.3, D-P3-2 / D
     inv = (pathlib.Path(__file__).resolve().parents[1] / "custom_components/hub_mgmt/automations.py").read_text()
     # migration report: owner + Tez support only, although installers have `automate`
     assert 'role not in ("admin", "superadmin")' in inv and "@_automate" in inv
+
+
+def test_vision_cap_every_portal_role():
+    # which cameras and which rights come from hub_mgmt/vision_scope; the cap only lets the command run (TEZ-660)
+    assert sorted(r for r, c in CAPS.items() if "vision" in c) == ["admin", "homeowner", "installer", "superadmin"]

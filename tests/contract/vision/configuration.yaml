@@ -1,0 +1,7 @@
+# TEZ-660 vision_scope contract run (throwaway container only)
+default_config:
+demo:
+hub_mgmt:
+camera:
+  - platform: frigate
+    cameras: [front_door, kids_room, garage, no_area, birdseye]
