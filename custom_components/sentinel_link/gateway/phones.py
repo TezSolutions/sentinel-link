@@ -26,7 +26,7 @@ API_PATH = "/api/sentinel_link/v1"
 OWNER, ADULT, CHILD, GUEST = "owner", "adult", "child", "guest"      # gateway/policy.py role names
 
 HS_CLIENT_ID = "in.tezsolutions.homesentinel"
-HS_CLIENT_NAME = "Home Sentinel"
+HS_CLIENT_NAME = "Sentinel"
 HS_REDIRECT = "in.tezsolutions.homesentinel://oauth"
 QR_SCHEME = "in.tezsolutions.homesentinel"
 INVITE_ROLES = frozenset({OWNER, ADULT, CHILD, GUEST})

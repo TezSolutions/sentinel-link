@@ -995,7 +995,7 @@ async def cmd_migrate() -> None:
                       {"type": "update_location", "data": {"location_name": "home"}})
         # the same person's Home Sentinel phone, through the gateway
         st, hs = await rest(s, "POST", "/mobile_app/registrations", lt["adult"], {
-            "app_id": "in.tezsolutions.homesentinel", "app_name": "Home Sentinel", "app_version": "1.0.0",
+            "app_id": "in.tezsolutions.homesentinel", "app_name": "Sentinel", "app_version": "1.0.0",
             "device_name": "T12 Sentinel phone", "manufacturer": "Tez", "model": "Test", "os_name": "Android",
             "os_version": "15", "supports_encryption": False,
             "app_data": {"push_url": relay_url, "push_token": "tok-t12", "sentinel_push_e2e": True}})

@@ -113,7 +113,7 @@ def test_assign_errors():
     assert M.assign_errors(None, olds, ppl, phones)
     assert "not an old app phone" in M.assign_errors({"nope": "asha"}, olds, ppl, phones)[0]
     assert "no person" in M.assign_errors({OLD_DEV: "zed"}, olds, ppl, phones)[0]
-    assert "Ravi has no Home Sentinel phone" in M.assign_errors({OLD_DEV: "ravi"}, olds, ppl, phones)[0]
+    assert "Ravi has no Sentinel phone" in M.assign_errors({OLD_DEV: "ravi"}, olds, ppl, phones)[0]
 
 
 class _Services:

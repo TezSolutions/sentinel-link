@@ -150,7 +150,7 @@ def assign_errors(assign: Any, old_devices: dict[str, Any], people: dict[str, An
         elif not isinstance(pid, str) or pid not in people:
             errs.append(f"{dev}: no person {pid!r}")
         elif not phones.get(pid):
-            errs.append(f"{dev}: {people[pid].get('name') or pid} has no Home Sentinel phone yet; pair one first")
+            errs.append(f"{dev}: {people[pid].get('name') or pid} has no Sentinel phone yet; pair one first")
     return errs
 
 
