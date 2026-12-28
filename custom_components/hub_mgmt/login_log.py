@@ -21,7 +21,7 @@ import time
 from typing import Any
 
 DOORS = ("portal", "hub", "link_app", "link_token", "support")
-OUTCOMES = ("success", "wrong_password", "wrong_2fa", "blocked", "downloaded")
+OUTCOMES = ("success", "wrong_password", "wrong_2fa", "needs_2fa", "blocked", "downloaded")   # needs_2fa: right password, from the internet, account without two-step (TEZ-975)
 KINDS = ("signin", "support_bundle")
 FLAGS = ("new_ip", "failed_burst", "support", "bundle")
 FULL_ROLES = ("homeowner", "admin", "superadmin")
@@ -102,9 +102,9 @@ class LoginLog:
             if ip not in seen:
                 seen.append(ip)
                 del seen[:-MAX_IPS_PER_USER]
-        if kind == "signin" and outcome in ("wrong_password", "wrong_2fa", "blocked"):
+        if kind == "signin" and outcome in ("wrong_password", "wrong_2fa", "needs_2fa", "blocked"):
             recent = 1 + sum(1 for e in self.entries[-200:] if e["ts"] >= now - BURST_WINDOW_S and e["kind"] == "signin"
-                             and e["outcome"] in ("wrong_password", "wrong_2fa", "blocked")
+                             and e["outcome"] in ("wrong_password", "wrong_2fa", "needs_2fa", "blocked")
                              and ((username and e.get("username") == username) or (ip and e.get("ip") == ip)))
             if recent == BURST_COUNT or (recent > BURST_COUNT and recent % 10 == 0):
                 flags.append("failed_burst")

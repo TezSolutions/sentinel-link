@@ -37,6 +37,7 @@ from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
 )
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
@@ -205,14 +206,27 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.data[DOMAIN] = state
     from .user_api import UserApi
     state["user_api"] = UserApi(hass)   # called in-process by the Link API (/users); same rules as the portal
-    from .login_service import LoginService, install_flow_hook
+    from .login_service import LoginService, end_start_gap_sessions, install_flow_hook
     logins = LoginService(hass)
     logins.node = hass.config.location_name or ""
     await logins.async_load()
     from . import debug as _debug_mod
     state["support"] = {"collect": _debug_mod.collect, "host": _read_host_stats}     # used by the Link API cloud channel (approved support report, health)
     state["logins"] = logins            # sign-in history; recorded by the portal, the Link API sign-in pages and the hub's own sign-in flow
-    install_flow_hook(hass, logins)
+    if not install_flow_hook(hass, logins):
+        from homeassistant.components import persistent_notification
+        persistent_notification.async_create(
+            hass, "Sign-ins from the internet are not held to two-step sign-in, because the check could not start. Tell Tez Solutions support.",
+            "Two-step sign-in check is off", "sentinel_login_guard")
+
+    async def _end_gap_sessions(_now=None) -> None:
+        try:
+            await end_start_gap_sessions(hass, logins)
+        except Exception:  # noqa: BLE001 - never stop the hub from starting
+            _LOGGER.exception("could not check the sign-ins made while the hub was starting")
+
+    await _end_gap_sessions()
+    async_call_later(hass, 11 * 60, _end_gap_sessions)      # a one-time code from the gap can be used up to 10 minutes later
     async def _flush_logins(_event) -> None:
         await logins.async_flush()
 
