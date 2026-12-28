@@ -185,3 +185,10 @@ MANUFACTURER = "TezSolutions"
 # platforms. Labels not present on the host simply render as unknown
 # until data appears.
 TEMP_SENSOR_LABELS = ("cpu", "nvme", "ambient", "rp1", "gpu", "cv")
+
+# TEZ-790: Google / Apple sign-in. Google client ids come from the "home-sentinel" Google project (set up by Vignan, S3);
+# until then Google sign-in stays off. Both lists can be changed without a release by <config>/tez/signin.json
+# ({"google_audiences": [...], "apple_audiences": [...]}), which tez-update writes.
+SIGNIN_GOOGLE_AUDIENCES: tuple[str, ...] = ()
+SIGNIN_APPLE_AUDIENCES: tuple[str, ...] = ("in.tezsolutions.homesentinel",)
+SIGNIN_CONFIG_FILE = "tez/signin.json"

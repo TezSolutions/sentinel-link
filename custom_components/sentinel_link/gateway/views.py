@@ -12,6 +12,7 @@
   GET/DELETE      .../gateway/devices[/{webhook_id}]               own devices; owner: all (DELETE also removes
                                                                    the hub's mobile_app registration)
   POST            .../gateway/phones/invites                       owner (TEZ-671: one-time "Add phone" code)
+  POST            .../gateway/devices/{webhook_id}/session         same person + the phone's own key (TEZ-898)
 """
 from __future__ import annotations
 
@@ -173,6 +174,10 @@ class RegistrationsView(_GwBase):
         if isinstance(c, web.Response):
             return c
         hass, gs, user, member, rec = c
+        if not _phones.may_register(gs.api.book, rec):
+            gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="deny", command="mobile_app/register",
+                   result="denied:setup_code_required")
+            return _err(403, "setup_code_required", "Connect a new phone with the code from People, Add phone")
         if "mobile_app" not in hass.config.components:
             return _err(503, "mobile_app_not_loaded", "mobile_app is not loaded on this node")
         raw = await _read(request, MAX_BODY)
@@ -510,6 +515,57 @@ class DeviceView(_GwBase):
         return web.json_response({"registration_removed": removed}, headers=_H)
 
 
+class DeviceSessionView(_GwBase):
+    """Tie a phone the hub already knows to the session it just signed in with (TEZ-898).
+
+    A phone is bound to the session that registered it. When that session ends (Google unlinked, tokens revoked) the
+    person signs in again and gets a new one, which the webhook would refuse as unknown. Two things are needed: the same
+    person, and the phone's own push key (``phones.session_proof``). Another phone of the same person can't take it over."""
+
+    url = f"{GW}/devices/{{webhook_id}}/session"
+    name = "api:sentinel_link:gateway:device:session"
+
+    async def post(self, request: web.Request, webhook_id: str) -> web.Response:
+        c = await self._ctx(request, MOBILE_ROLES)
+        if isinstance(c, web.Response):
+            return c
+        _hass, gs, user, member, rec = c
+        raw = await _read(request, 4096)
+        try:
+            body = json.loads(raw or b"")
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return _err(400, "invalid_body", "Body must be {\"proof\": \"...\"}")
+
+        def deny(status: int, code: str, message: str) -> web.Response:
+            gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="deny", command="gateway/device/session",
+                   result=f"denied:{code}", detail={"webhook": webhook_id[:8]})
+            return _err(status, code, message)
+
+        dev = gs.devices.get(webhook_id)
+        if dev is None:
+            return deny(404, "not_found", "Not found")
+        if dev.get("user_id") != user.id:
+            return deny(409, "other_person", "This phone is connected for another person")
+        if not dev.get("key"):      # registered while sealing was off: nothing to prove it with
+            return deny(409, "setup_code_required", "Connect this phone again with the code from People, Add phone")
+        token = request.headers.get("Authorization", "")[7:].strip()
+        if not _phones.session_proof_ok(dev["key"], token, body.get("proof")):
+            return deny(403, "proof_failed", "This is not the phone that was connected")
+        old, new = dev.get("session"), rec.get("refresh_id") or rec["id"]
+        if old != new:
+            dev["session"] = new
+            gs.save()
+            st, prev = gs.api, gs.api.book.tokens.get(old or "")
+            if prev is not None and prev.get("kind") == "refresh":      # one phone, one session
+                st.close_tokens(st.book.revoke(old))
+                st.persist()
+        gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="gateway/device/session",
+               result="ok", detail={"webhook": webhook_id[:8]})
+        return web.json_response({"ok": True}, headers=_H)
+
+
 async def _remove_registration(hass: HomeAssistant, webhook_id: str) -> bool:
     """Delete the hub's mobile_app config entry for this webhook. False when there was none (already gone)."""
     for entry in hass.config_entries.async_entries("mobile_app"):
@@ -523,5 +579,5 @@ from . import migrate as _migrate  # noqa: E402 - builds its view on _GwBase abo
 from . import phones as _phones  # noqa: E402 - phones builds its view on _GwBase above
 
 GATEWAY_VIEWS = (GatewayWebSocketView, RegistrationsView, WebhookProxyView, PushHookView, StatusView, MembersView,
-                 MemberView, SettingsView, RelayCredentialView, AuditView, DevicesView, DeviceView, *_phones._views(),
+                 MemberView, SettingsView, RelayCredentialView, AuditView, DevicesView, DeviceView, DeviceSessionView, *_phones._views(),
                  *_migrate._views())

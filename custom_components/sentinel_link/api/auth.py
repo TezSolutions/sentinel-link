@@ -38,11 +38,20 @@ def _hist(hass: HomeAssistant):
     return (hass.data.get("hub_mgmt") or {}).get("logins")
 
 
-async def _record(hass: HomeAssistant, request: web.Request, door: str, outcome: str, *, user: Any = None, username: str | None = None) -> None:
+async def _record(hass: HomeAssistant, request: web.Request, door: str, outcome: str, *, user: Any = None, username: str | None = None,
+                  method: str | None = None, kind: str = "signin") -> None:
     """Sign-in history (shared with the portal and the hub's own sign-in).  Never raises: history must not break a sign-in."""
     svc = _hist(hass)
     if svc is not None:
-        await svc.record(user=user, username=username, door=door, outcome=outcome, ip=_ip(request), ua=request.headers.get("User-Agent"))
+        extra = {"method": method} if method else {}
+        if kind != "signin":
+            extra["kind"] = kind
+        try:
+            await svc.record(user=user, username=username, door=door, outcome=outcome, ip=_ip(request), ua=request.headers.get("User-Agent"),
+                             **extra)
+        except TypeError:       # an older hub_mgmt without sign-in methods (TEZ-790)
+            if kind == "signin":
+                await svc.record(user=user, username=username, door=door, outcome=outcome, ip=_ip(request), ua=request.headers.get("User-Agent"))
 
 
 def _ip(request: web.Request) -> str:
@@ -339,7 +348,7 @@ class TokenView(HomeAssistantView):
             user = await hass.auth.async_get_user(rec["user_id"])
             if user is None or not user.is_active:
                 return _json_err(400, "invalid_grant", "User is not available")
-            out = st.book.issue_session(user.id, cid)
+            out = st.book.issue_session(user.id, cid, method=rec.get("method") or "password")
             st.log(user, st.role_for(user), "auth:token", cid, "ok", {"grant": "authorization_code"})
         elif grant == "refresh_token":
             out = st.book.refresh(f.get("refresh_token", ""), cid)

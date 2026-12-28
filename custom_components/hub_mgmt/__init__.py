@@ -42,7 +42,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from . import logins as logins_cmds
 from . import agent, user_api, activity, agenda, areas, automations, debug, energy, entities, integrations, media, notices, places, scenes, setup, system, training, user_util, users, vdevices, templates, vision
-from . import discovery_util, flow_text_util, home, home_util
+from . import discovery_util, flow_text_util, home, home_util, signin
 
 DOMAIN = "hub_mgmt"
 CONF_ALLOWED = "allowed_users"
@@ -102,7 +102,7 @@ CAPS = {
 ADMIN_ROLES = ("admin", "superadmin")
 # Commands newer than the first portal release, so the portal can hide what an older node cannot do (UI hint only)
 FEATURES = ("integ_diagnostics", "usb_scan", "agent_scope", "automation_inventory", "automation_editor", "routines", "runs",
-            "rule_templates", "virtual_devices", "scene_preview", "scene_adopt", "code_view")
+            "rule_templates", "virtual_devices", "scene_preview", "scene_adopt", "code_view", "signin_methods")
 # which target roles a caller may assign / remove / reset ("user" = no role)
 MANAGEABLE = {
     "superadmin": {"user", *STORED_ROLES},
@@ -271,7 +271,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         websocket_api.async_register_command(hass, cmd)
     for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS, *home.COMMANDS,
                 *activity.COMMANDS, *notices.COMMANDS, *automations.COMMANDS, *vdevices.COMMANDS, *templates.COMMANDS,
-                *energy.COMMANDS, *places.COMMANDS, *agenda.COMMANDS, *media.COMMANDS, *vision.COMMANDS):
+                *energy.COMMANDS, *places.COMMANDS, *agenda.COMMANDS, *media.COMMANDS, *signin.COMMANDS, *vision.COMMANDS):
         websocket_api.async_register_command(hass, cmd)
     agent.async_setup_exposure_sync(hass)      # Sentinel Agent: HA exposure = union of the roles, after every start
 

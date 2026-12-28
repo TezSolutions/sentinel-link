@@ -1,6 +1,7 @@
 """Home Sentinel phones (TEZ-671 P4, plan section 5.1): the built-in app registration and "Add phone" invites.
 
   POST /api/sentinel_link/v1/gateway/phones/invites   owner: {"user_id"} -> one-time code + pairing QR
+  POST /api/sentinel_link/v1/gateway/devices/{webhook_id}/session   {"proof"}: a known phone after a new sign-in (views.py)
 
 An invite lets ONE household member sign in on ONE new phone without the owner's password: the owner shows
 the QR in the portal (People > Add phone), the phone scans it, pins the hub key from the QR and opens the
@@ -12,6 +13,9 @@ The QR text must match Home Sentinel's ``Pairing.toQr`` / ``fromQr``: both sides
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import re
 import time
 from typing import Any
@@ -26,6 +30,27 @@ HS_CLIENT_NAME = "Sentinel"
 HS_REDIRECT = "in.tezsolutions.homesentinel://oauth"
 QR_SCHEME = "in.tezsolutions.homesentinel"
 INVITE_ROLES = frozenset({OWNER, ADULT, CHILD, GUEST})
+#: Google and Apple replace the password on a phone the hub already knows. They never add a new phone (TEZ-790: first
+#: pairing needs the "Add phone" code).
+PROVIDER_METHODS = frozenset({"google", "apple"})
+
+
+def session_proof(push_key: str, access_token: str) -> str:
+    """What a phone sends to be tied to a new session: HMAC-SHA256 of its access token with the push key it got once, at
+    registration. It proves "same phone" and works for that one session only. Same vector as the app's PhoneSessionTest."""
+    key = base64.urlsafe_b64decode(push_key + "=" * (-len(push_key) % 4))
+    mac = hmac.new(key, access_token.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
+
+
+def session_proof_ok(push_key: str, access_token: str, proof: Any) -> bool:
+    return isinstance(proof, str) and hmac.compare_digest(session_proof(push_key, access_token).encode(), proof.encode())
+
+
+def may_register(book: Any, rec: dict[str, Any]) -> bool:
+    """False for a session that was started with Google or Apple."""
+    session = book.tokens.get(rec.get("refresh_id") or "") or {}
+    return session.get("method") not in PROVIDER_METHODS
 
 #: The hub's public name for use away from home, written by `tez-update remote-route enable` (plan section 6). No file: LAN only.
 REMOTE_HOST_FILE = ".storage/sentinel_link.remote_host"

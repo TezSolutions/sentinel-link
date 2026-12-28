@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://accounts.google.com/gsi/client; frame-src https://accounts.google.com/gsi/; connect-src https://accounts.google.com/gsi/; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>Sign in - Tez Sentinel</title>
+<link rel="stylesheet" href="helper.css">
+<script src="helper.js" defer></script>
+</head><body>
+<main class="card" aria-live="polite">
+  <div class="brand"><img src="logo.png" alt="" width="40" height="40"><span>Tez Sentinel</span></div>
+  <section id="s-ready" hidden>
+    <h1>Sign in to <span id="hub">your hub</span></h1>
+    <p class="sub">Use the Google account the home owner linked to you.</p>
+    <div id="gbtn" class="gbtn"></div>
+    <p class="fine">Tez never sees your Google password. Your hub keeps only your Google account id and a short hint of your e-mail.</p>
+    <button type="button" class="ghost" id="cancel">Cancel</button>
+  </section>
+  <section id="s-done" hidden>
+    <h1>Signed in</h1>
+    <p class="sub">You can go back to the Sentinel page. This window closes by itself.</p>
+  </section>
+  <section id="s-bad" hidden>
+    <h1>This sign-in link doesn't work</h1>
+    <p class="sub">Close this window and start again from the Sentinel sign-in page.</p>
+    <button type="button" class="ghost" id="close1">Close</button>
+  </section>
+  <section id="s-unset" hidden>
+    <h1>Google sign-in isn't ready yet</h1>
+    <p class="sub">Sign in with your password for now.</p>
+    <button type="button" class="ghost" id="close2">Close</button>
+  </section>
+  <section id="s-offline" hidden>
+    <h1>Google can't be reached</h1>
+    <p class="sub">Check the internet connection, or close this window and sign in with your password.</p>
+    <button type="button" class="ghost" id="close3">Close</button>
+  </section>
+</main>
+</body></html>

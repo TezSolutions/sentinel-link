@@ -34,13 +34,16 @@ async def async_setup_api(hass: HomeAssistant, entry: ConfigEntry, cfg: dict[str
     st.async_start()
     from ..gateway import async_setup_gateway
     await async_setup_gateway(hass, st)     # gateway v2 (TEZ-640 P1-3): same tokens, same on/off switch
+    from .idtoken import async_setup_identity
+    await async_setup_identity(hass)        # Google / Apple sign-in links (TEZ-790 H1)
     if enabled:
         await discovery.async_register(hass, version)
     else:
         await discovery.async_unregister(hass)
     if not hass.data.get(_REGISTERED):
         from ..gateway.views import GATEWAY_VIEWS
-        for view in (*ALL_VIEWS, *AUTH_VIEWS, *GATEWAY_VIEWS):
+        from .idtoken import IDTOKEN_VIEWS
+        for view in (*ALL_VIEWS, *AUTH_VIEWS, *IDTOKEN_VIEWS, *GATEWAY_VIEWS):
             hass.http.register_view(view)
         for command in ALL_COMMANDS:
             websocket_api.async_register_command(hass, command)
@@ -57,6 +60,9 @@ async def async_unload_api(hass: HomeAssistant) -> None:
     await discovery.async_unregister(hass)
     from ..gateway import async_unload_gateway
     await async_unload_gateway(hass)
+    ids = hass.data.pop("sentinel_link_identity", None)
+    if ids is not None:
+        ids.unload()
     st: ApiState | None = hass.data.pop(API_DATA, None)
     if st is not None:
         st.async_stop()
