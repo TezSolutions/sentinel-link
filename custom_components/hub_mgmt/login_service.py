@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from aiohttp import web
+from homeassistant.components.http import HomeAssistantView
 from homeassistant.helpers.storage import Store
 
 from . import login_log as ll
@@ -152,6 +153,20 @@ class LoginService:
                           ip=real_ip(request, door), ua=request.headers.get("User-Agent"))
 
 
+GUARD_PATH = "/api/hub_mgmt/signin_guard"
+
+
+class SigninGuardView(HomeAssistantView):
+    """204 = the check on the sign-in flow is in place.  Until then the hub knows no such address (404), and the node's nginx keeps sign-ins from
+    the public gateway away from the hub's own sign-in page.  No sign-in needed: the answer says nothing else."""
+    url = GUARD_PATH
+    name = "api:hub_mgmt:signin_guard"
+    requires_auth = False
+
+    async def get(self, request) -> web.Response:
+        return web.Response(status=204, headers={"Cache-Control": "no-store"})
+
+
 def real_ip(request, door: str) -> str | None:
     """The portal signs in on the visitor's behalf from inside the local Docker network, so the hub sees the bridge address.  For the portal's
     own client id, and only from a loopback / private source, the address the portal reports is used.  Anything else keeps the socket address."""
@@ -204,8 +219,8 @@ START_GAP_S = 15 * 60        # longer than a hub start, and than the 10 minutes 
 
 
 async def end_start_gap_sessions(hass, svc) -> int:
-    """The hub answers sign-ins some seconds before this integration has loaded and the check above is in place, at every start.  A sign-in
-    in that gap would otherwise keep its session for good, so new sessions from the internet of people without two-step sign-in are ended."""
+    """A second net for the time before the check above has loaded at a hub start.  First come the portal, which applies the rule itself, and nginx,
+    which waits for GUARD_PATH.  New sessions from the internet of people without two-step sign-in are ended here."""
     n, since = 0, time.time() - START_GAP_S
     for user in await hass.auth.async_get_users():
         if user.system_generated or await hass.auth.async_get_enabled_mfa(user):
@@ -255,8 +270,9 @@ def install_flow_hook(hass, svc: LoginService) -> bool:
             handler.__wrapped__ = orig      # type: ignore[attr-defined]
             route._handler = handler        # noqa: SLF001 - routes cannot be added after start, but a handler can be replaced
         _HOOKED["done"] = True
-        return True
     except Exception:  # noqa: BLE001
         _LOGGER.error("could not hook the native sign-in flow: sign-ins from the internet are NOT held to two-step sign-in on the portal and "
                       "the hub page, and are missing from the sign-in history", exc_info=True)
         return False
+    hass.http.register_view(SigninGuardView())
+    return True

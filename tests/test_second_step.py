@@ -113,7 +113,7 @@ def test_the_rule_is_written_once(mods):
 class Hub:
     """The parts of the hub core the wrapper touches.  Password "right"; "tina" has an authenticator app (code 123456), "nora" has none."""
 
-    def __init__(self, mods):
+    def __init__(self, mods, hooked=True):
         self.mods, self.flows, self.n, self.records, self.codes = mods, {}, 0, [], []
         self.remote = LAN                  # what the hub made of the connection (its trusted proxies already applied)
         self.app = web.Application(middlewares=[self._remote])
@@ -122,10 +122,12 @@ class Hub:
         self.app.router.add_post("/auth/token", self.token)
         svc = types.SimpleNamespace(record=self._record, _flow_users={})
         svc.after_flow = types.MethodType(mods.svc.LoginService.after_flow, svc)
-        self.hass = types.SimpleNamespace(http=types.SimpleNamespace(app=self.app), data={"hub_mgmt": {"logins": svc}},
+        self.views = []
+        self.hass = types.SimpleNamespace(http=types.SimpleNamespace(app=self.app, register_view=self.views.append), data={"hub_mgmt": {"logins": svc}},
                                           auth=types.SimpleNamespace(login_flow=types.SimpleNamespace(async_get=self._get)))
         mods.svc._HOOKED["done"] = False
-        assert mods.svc.install_flow_hook(self.hass, svc) is True
+        if hooked:                         # False = the first seconds after a hub start, before the integration has loaded
+            assert mods.svc.install_flow_hook(self.hass, svc) is True
 
     @web.middleware
     async def _remote(self, request, handler):
@@ -233,6 +235,17 @@ def test_hub_answer_that_cannot_be_read_is_refused_from_outside_only(mods):
         return [await mods.svc.lacks_second_step(req, step, types.SimpleNamespace(status=st, body=b)) for step, st, b in
                 (("init", 200, b"<html>"), (None, 200, b'{"type":"create_entry"}'), ("mfa", 200, b'{"type":"create_entry"}'), ("init", 404, b"{}"))]
     assert asyncio.run(go(INTERNET)) == [True, True, False, False] and asyncio.run(go(LAN)) == [False] * 4
+
+
+def test_hub_says_that_the_check_is_in_place_only_when_it_is(mods):
+    """nginx lets sign-ins from the gateway through on this answer."""
+    hub = Hub(mods)
+    (view,) = hub.views
+    assert (view.url, view.requires_auth) == ("/api/hub_mgmt/signin_guard", False)
+    assert asyncio.run(view.get(None)).status == 204
+    mods.svc._HOOKED["done"], seen = False, []
+    broken = types.SimpleNamespace(http=types.SimpleNamespace(app=web.Application(), register_view=seen.append))
+    assert mods.svc.install_flow_hook(broken, None) is False and not seen
 
 
 def test_sessions_made_while_the_hub_was_starting_are_ended(mods):
@@ -383,13 +396,22 @@ def test_history_keeps_the_refusal_and_counts_it_as_failed(mods):
 
 # ------------------------------------------------------------------ node portal and nginx
 @needs_stack
+def test_portal_has_the_same_rule(mods):
+    portal = _load("portal_under_test", STACK / "portal/portal.py")
+    assert portal.LOCAL_NETS == mods.addr.LOCAL_NETS and portal.NEEDS_2FA_TEXT == mods.addr.REFUSED_TEXT
+    for a in (None, "", "?", "10.0.0.1, 8.8.8.8", INTERNET, "2001:4860::1", "::ffff:8.8.8.8", "::ffff:192.168.1.5", LAN, TAILNET, "127.0.0.1", "fe80::1%eth0", " 10.0.0.1 "):
+        assert portal.from_internet(a) is mods.addr.from_internet(a), a
+
+
+@needs_stack
+@pytest.mark.parametrize("hooked", [True, False], ids=["hub-running", "hub-starting"])
 @pytest.mark.parametrize("ip,user,want", [(INTERNET, "nora", 403), (LAN, "nora", 502), (TAILNET, "nora", 502), (INTERNET, "tina", 200), (LAN, "tina", 200)])
-def test_portal_login(mods, ip, user, want):
+def test_portal_login(mods, ip, user, want, hooked):
     """502 = signed in as far as the hub is concerned (this stand-in hub gives no tokens); 200 = asked for the code."""
     portal = _load("portal_under_test", STACK / "portal/portal.py")
 
     async def go():
-        hub = Hub(mods)
+        hub = Hub(mods, hooked)
         hub.remote = "127.0.0.1"
         async with TestServer(hub.app) as srv, aiohttp.ClientSession() as http:
             portal.HA = f"http://127.0.0.1:{srv.port}"
