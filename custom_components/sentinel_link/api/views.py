@@ -16,6 +16,7 @@ from homeassistant.helpers import device_registry as dr
 
 from . import commands as cmds
 from . import rbac
+from . import tokens as tok
 from .core import API_DATA, API_VERSION, MAX_STREAMS_PER_USER, ApiState
 from .openapi import BASE, SWAGGER_HTML, build_spec
 
@@ -35,6 +36,15 @@ def _api(hass: HomeAssistant) -> ApiState | None:
 def _bearer(request: web.Request) -> str | None:
     h = request.headers.get("Authorization", "")
     return h[7:].strip() if h[:7].lower() == "bearer " else None
+
+
+PHONE_TOKEN_TEXT = "The Sentinel app's sign-in works only for the app's own functions"
+
+
+def note_phone_refused(hass: HomeAssistant, user: Any, rec: dict[str, Any], what: str) -> None:
+    gs = hass.data.get("sentinel_link_gateway")
+    if gs is not None:
+        gs.phone_refused(user, rec, what)
 
 
 class _Base(HomeAssistantView):
@@ -58,6 +68,11 @@ class _Base(HomeAssistantView):
             return resp
         user, rec, role = auth
         request["sl_token"] = rec
+        if tok.is_phone(rec):
+            # The Sentinel app uses the gateway's phone paths. Everything here is closed to its token, above all making
+            # long-lived tokens: one made on a phone would outlive the phone's removal (TEZ-1016).
+            note_phone_refused(hass, user, rec, self.name)
+            return _err(403, "phone_token", PHONE_TOKEN_TEXT)
         if role is None:
             return _err(403, "no_role", "No API role is assigned to this user")
         return hass, st, user, role

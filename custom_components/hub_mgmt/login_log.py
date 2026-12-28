@@ -25,9 +25,11 @@ OUTCOMES = ("success", "wrong_password", "wrong_2fa", "blocked", "downloaded",
             "needs_2fa",      # right password, from the internet, account without two-step (TEZ-975)
             # TEZ-790: Google / Apple / WhatsApp sign-in, and sign-in method changes (kind "identity")
             "wrong_provider_token", "not_linked", "keys_unavailable", "code_sent", "wrong_code", "code_limit", "bridge_down",
-            "link", "link_pending", "unlink")
+            "link", "link_pending", "unlink",
+            # TEZ-1016: phones (kind "phone")
+            "phone_added", "phone_removed", "phone_refused", "phone_expired", "setup_code_outside")
 FAILED = ("wrong_password", "wrong_2fa", "needs_2fa", "blocked", "wrong_provider_token", "not_linked", "wrong_code", "code_limit")
-KINDS = ("signin", "support_bundle", "identity")
+KINDS = ("signin", "support_bundle", "identity", "phone")
 METHODS = ("password", "passkey", "google", "apple", "whatsapp", "token")
 FORMAT = 2       # v2 adds "method" to the hashed fields; v1 entries (no "v") keep their old hash and still verify
 FLAGS = ("new_ip", "failed_burst", "support", "bundle")
@@ -57,7 +59,7 @@ def device_label(ua: str | None) -> str:
         return "unknown"
     os_ = next((n for p, n in ((r"iPhone|iPad|iOS", "iOS"), (r"Android", "Android"), (r"Windows", "Windows"), (r"Mac OS X|Macintosh", "macOS"),
                                 (r"CrOS", "ChromeOS"), (r"Linux", "Linux")) if re.search(p, ua)), "")
-    br = next((n for p, n in ((r"Edg/", "Edge"), (r"OPR/|Opera", "Opera"), (r"Firefox/", "Firefox"), (r"Chrome/|CriOS/", "Chrome"),
+    br = next((n for p, n in ((r"HomeSentinel/", "Sentinel app"), (r"Edg/", "Edge"), (r"OPR/|Opera", "Opera"), (r"Firefox/", "Firefox"), (r"Chrome/|CriOS/", "Chrome"),
                               (r"Safari/", "Safari"), (r"HomeAssistant|Home Assistant", "Sentinel app"), (r"okhttp|aiohttp|python|curl|requests", "API client"))
                if re.search(p, ua)), "")
     return (f"{br} on {os_}" if br and os_ else br or os_ or "other")[:60]

@@ -21,7 +21,7 @@ from . import rbac
 from . import tokens as tok
 from .core import API_DATA, ApiState
 from .openapi import BASE
-from .views import _JSON_HEADERS, _Base, _api, _bearer, _err
+from .views import _JSON_HEADERS, _Base, _api, _bearer, _err, note_phone_refused
 
 try:
     from custom_components.hub_mgmt.client_addr import NEEDS_2FA, REFUSED_TEXT, from_internet      # one rule for every sign-in door (TEZ-975)
@@ -219,6 +219,8 @@ class AuthorizeView(HomeAssistantView):
         if err:
             return self._redirect_error(p, "invalid_request", err)
         if p.get("invite"):
+            if _outside(request):
+                return await self._invite_outside(hass, request, st, p)
             return await self._invite_page(hass, st, name, p)
         return _page("Sign in", _login_form(name, p))
 
@@ -227,6 +229,18 @@ class AuthorizeView(HomeAssistantView):
     def _invite_ok(p: dict[str, str]) -> bool:
         from ..gateway.phones import HS_CLIENT_ID
         return p.get("client_id") == HS_CLIENT_ID
+
+    async def _invite_outside(self, hass: HomeAssistant, request: web.Request, st: ApiState, p: dict[str, str]) -> web.Response:
+        """The setup code stands in for the password, so it works on the home network only (TEZ-1016). The code is not used
+        up: the person joins the home Wi-Fi and goes on. The page says the same for a right and a wrong code; only a right
+        one goes into the history, once, because then somebody outside holds a real code."""
+        rec = st.book.peek_invite(p["invite"]) if self._invite_ok(p) else None
+        if rec is not None and not rec.get("outside_noted"):
+            rec["outside_noted"] = True
+            st.log(None, None, "auth:invite", p["client_id"], "failed", {"reason": "outside"})
+            await _record(hass, request, "link_app", "setup_code_outside", user=await hass.auth.async_get_user(rec["user_id"]), kind="phone")
+        return _page("Setup code", '<h1>Sentinel Hub</h1><p class="s">A setup code works only at home. '
+                                    'Connect this phone to the home Wi-Fi, then try again.</p>', 403)
 
     async def _invite_page(self, hass: HomeAssistant, st: ApiState, name: str, p: dict[str, str], err: str | None = None) -> web.Response:
         rec = st.book.peek_invite(p["invite"]) if self._invite_ok(p) else None
@@ -263,6 +277,8 @@ class AuthorizeView(HomeAssistantView):
 
         # ---- phone invite: the one-time code stands in for the password (single use, bound to one member)
         if p.get("invite"):
+            if _outside(request):
+                return await self._invite_outside(hass, request, st, p)
             if st.throttle.locked(f"ip:{ip}"):
                 return _page("Sign in", "<h1>Sentinel Hub</h1><p class='s'>Too many attempts. Try again later.</p>", 429)
             rec = st.book.redeem_invite(p["invite"]) if self._invite_ok(p) and f.get("confirm") == "1" else None
@@ -631,6 +647,11 @@ class LinkWebSocketView(HomeAssistantView):
                 await ws.close(code=4003)
                 return ws
             user, rec, role = auth
+            if tok.is_phone(rec):
+                note_phone_refused(hass, user, rec, self.name)
+                await ws.send_json({"type": "auth_invalid", "error": "phone_token"})
+                await ws.close(code=4003)
+                return ws
             if role is None:
                 await ws.send_json({"type": "auth_invalid", "error": "no_role"})
                 await ws.close(code=4003)

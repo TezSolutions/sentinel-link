@@ -343,14 +343,14 @@ def test_every_role_that_can_open_the_portal_has_the_logins_capability():
     init = (C / "__init__.py").read_text()
     for role in ('"installer": {', '"homeowner": {'):
         assert '"logins"' in init[init.index(role):init.index(role) + 200]
-    assert '"logins"}' in init[init.index("_ADMIN_CAPS ="):init.index("_ADMIN_CAPS =") + 220]
+    assert '"logins"' in init[init.index("_ADMIN_CAPS ="):init.index("_ADMIN_CAPS =") + 220]
 
 
 def test_portal_blocks_the_internal_note_command_from_browsers():
     p = pathlib.Path.home() / "tez-sentinel-image/stack/portal/portal.py"
     if p.exists():
         src = p.read_text()
-        assert 'PORTAL_ONLY = {"hub_mgmt/login_note"}' in src and "if t in PORTAL_ONLY" in src
+        assert re.search(r'^PORTAL_ONLY = \{"hub_mgmt/login_note"', src, re.M) and "if t in PORTAL_ONLY" in src
 
 
 def test_every_sign_in_door_records():
@@ -363,3 +363,12 @@ def test_every_sign_in_door_records():
     portal = pathlib.Path.home() / "tez-sentinel-image/stack/portal/portal.py"
     if portal.exists():
         assert "login_note" in portal.read_text()
+
+
+def test_phone_entries():
+    lg = L.LoginLog()
+    for i, out in enumerate(("phone_added", "phone_removed", "phone_refused", "phone_expired", "setup_code_outside")):
+        e = lg.append(now=T0 + i, **mk(kind="phone", outcome=out, door="link_app", device="Amy's phone"))
+        assert e["outcome"] == out and e["kind"] == "phone" and out not in L.FAILED
+    assert lg.verify()["ok"]
+    assert L.device_label("Mozilla/5.0 (Linux; Android 16; wv) Chrome/140.0 HomeSentinel/1.0.0 SentinelPhone/" + "a" * 32) == "Sentinel app on Android"

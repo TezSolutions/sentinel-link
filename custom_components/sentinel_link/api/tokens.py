@@ -7,6 +7,8 @@ Pure Python (no hub-core imports) so it is unit-testable. Design:
 * Secrets are random, shown once and stored only as SHA-256 hashes (256-bit random secrets, so a plain hash is safe).
 * Long-lived tokens and refresh tokens never expire by default (home-automation apps run for years);
   an expiry is optional and every token can be revoked instantly.
+* Exception: the session of a phone (the Sentinel app) ends after 90 days without use, and works only on the phone's
+  own paths (TEZ-1016).
 * Access tokens (from the OAuth flow) are short lived and kept in memory only.
 """
 from __future__ import annotations
@@ -35,6 +37,8 @@ MAX_INVITES = 50
 REFRESH_GRACE = 60            # the previous refresh token still works this long (lost-response retry)
 REMOVED_TTL = 90 * 86400      # how long a removed phone is still told that it was removed (TEZ-671)
 MAX_REMOVED = 200
+PHONE_CLIENT_ID = "in.tezsolutions.homesentinel"      # the Sentinel phone app (gateway/phones.py HS_CLIENT_ID)
+PHONE_IDLE_TTL = 90 * 86400   # a phone's session ends after this long without use (TEZ-1016)
 MAX_TOKENS_PER_USER = 50
 MAX_CLIENTS = 50
 MAX_REDIRECTS = 10
@@ -57,6 +61,17 @@ def effective_role(role: str | None, cap: str | None) -> str | None:
     if role not in ROLE_RANK or cap not in ROLE_RANK:
         return None
     return role if ROLE_RANK[role] <= ROLE_RANK[cap] else cap
+
+
+def is_phone(rec: dict[str, Any] | None) -> bool:
+    """A token of the Sentinel phone app: it opens the phone's own paths only."""
+    return bool(rec) and rec.get("client_id") == PHONE_CLIENT_ID
+
+
+def phone_idle(rec: dict[str, Any], now: float) -> bool:
+    """True for a phone session nobody has used for PHONE_IDLE_TTL. The app renews its token every 30 minutes in use."""
+    return (is_phone(rec) and rec.get("kind") == KIND_REFRESH
+            and (rec.get("last_used") or rec.get("created") or 0) + PHONE_IDLE_TTL <= now)
 
 
 def _hash(secret: str) -> str:
@@ -326,7 +341,7 @@ class TokenBook:
         return tok
 
     def issue_session(self, user_id: str, client_id: str, now: float | None = None, method: str = "password") -> dict[str, Any]:
-        """Create a refresh token (never expires, rotates on use) + its first access token."""
+        """Create a refresh token (rotates on use; only a phone's expires, see PHONE_IDLE_TTL) + its first access token."""
         now = time.time() if now is None else now
         rid, rh, rtok = new_token_string(KIND_REFRESH)
         name = (self.clients.get(client_id) or {}).get("name") or client_id
@@ -357,6 +372,8 @@ class TokenBook:
                 self.revoke(rec["id"])
             return None
         if rec.get("expires") and rec["expires"] <= now:
+            return None
+        if phone_idle(rec, now):        # the minute sweep removes and records it; never renewed in between
             return None
         secret = secrets.token_urlsafe(32)
         rec["old"] = ((rec.get("old") or []) + [rec["hash"]])[-8:]
@@ -449,6 +466,11 @@ class TokenBook:
         for tid in [t for t, r in self.tokens.items() if r["user_id"] == user_id and r.get("method") == method]:
             gone += self.revoke(tid)
         return gone
+
+    def idle_phones(self, now: float | None = None) -> list[dict[str, Any]]:
+        """Phone sessions that ended because nobody used them (still in the book: the caller records and revokes them)."""
+        now = time.time() if now is None else now
+        return [r for r in self.tokens.values() if phone_idle(r, now)]
 
     def purge(self, now: float | None = None) -> list[str]:
         """Drop expired access/long-lived tokens and codes; return ids that were live-expired."""

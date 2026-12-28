@@ -89,7 +89,7 @@ class LoginService:
 
     # ------------------------------------------------------------------ recording
     async def record(self, *, user=None, username: str | None = None, door: str, outcome: str, ip: str | None = None,
-                     ua: str | None = None, kind: str = "signin", method: str | None = None) -> dict[str, Any] | None:
+                     ua: str | None = None, kind: str = "signin", method: str | None = None, device: str | None = None) -> dict[str, Any] | None:
         try:
             from . import _ha_username
             if user is None and username:
@@ -99,7 +99,7 @@ class LoginService:
             else:
                 uname, name, role, uid = None, ll.UNKNOWN_NAME, None, None     # what was typed is not stored for unknown accounts
             e = self.log.append(kind=kind, user_id=uid, username=uname, name=name, role=role, door=door, outcome=outcome,
-                                ip=(ip or None), device=ll.device_label(ua), method=method)
+                                ip=(ip or None), device=device or ll.device_label(ua), method=method)
             self.log.prune()
             self._save()
             self._announce(e)

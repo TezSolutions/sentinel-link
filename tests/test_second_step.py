@@ -76,7 +76,7 @@ def mods():
     sys.modules[sl].rbac = _mod(f"{sl}.rbac")
     _mod(f"{sl}.core", API_DATA="sentinel_link_api", ApiState=object)
     _mod(f"{sl}.openapi", BASE="/api/sentinel_link/v1")
-    _mod(f"{sl}.views", _JSON_HEADERS={}, _Base=object, _api=lambda hass: hass.data["st"], _bearer=None, _err=None)
+    _mod(f"{sl}.views", _JSON_HEADERS={}, _Base=object, _api=lambda hass: hass.data["st"], _bearer=None, _err=None, note_phone_refused=None)
     out.auth = _load(f"{sl}.auth", CC / "sentinel_link/api/auth.py")
     yield out
     for n in set(sys.modules) - set(before):
