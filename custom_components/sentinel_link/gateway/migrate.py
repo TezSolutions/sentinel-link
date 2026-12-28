@@ -220,6 +220,22 @@ def hs_phones(hass: Any, gs: Any) -> dict[str, list[dict[str, Any]]]:
     return out
 
 
+def is_linked(ppl: dict[str, dict[str, Any]], user_id: str | None, trackers: list[str]) -> bool:
+    """True when the person of this hub user has one of the phone's trackers: the phone may then report home/away."""
+    if not user_id or not trackers:
+        return False
+    return any(p.get("user_id") == user_id and set(trackers) & set(p.get("device_trackers") or []) for p in ppl.values())
+
+
+def phone_linked(hass: Any, webhook_id: str, user_id: str | None) -> bool:
+    """is_linked() for one Home Sentinel phone, from the hub's own person list."""
+    entry = next((e for e in hass.config_entries.async_entries("mobile_app") if e.data.get("webhook_id") == webhook_id), None)
+    if entry is None:
+        return False
+    trackers = [x for x in _entry_entities(hass, entry.entry_id) if x.startswith("device_tracker.")]
+    return is_linked(people(hass), user_id, trackers)
+
+
 def phone_service(device_name: str) -> str:
     """The hub's own alert service for one phone (no domain). HA's legacy notify has no ``notify.mobile_app`` base
     service (the base is ``notify.notify``, which another platform may own), only one service per phone, named
