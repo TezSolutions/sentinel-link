@@ -56,8 +56,8 @@ async def _view(hass, ids, user, *, manage: bool, self_: bool) -> dict[str, Any]
         "user_id": user.id, "self": self_, "manage": manage,
         "providers": {p: ids.enabled(p) for p in PROVIDERS},
         "links": links, "allowed": allowed,
-        # Google/Apple refuse accounts with an authenticator app for now (the hub answers "use your password"), so the
-        # panel says that instead of showing the link as working (TEZ-790 G3 finding)
+        # Google and Apple replace only the password (TEZ-1017): with two-step sign-in on, the code comes after them; without
+        # it, they work on the site network only
         "two_step": bool(await hass.auth.async_get_enabled_mfa(user)),
         # the switch only matters for people who are not allowed by default (Children, Guests, no household role)
         "allow_switch": manage and not self_ and role not in default_ok and role not in never,

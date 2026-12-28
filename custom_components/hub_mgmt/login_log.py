@@ -25,11 +25,13 @@ OUTCOMES = ("success", "wrong_password", "wrong_2fa", "blocked", "downloaded",
             "needs_2fa",      # right password, from the internet, account without two-step (TEZ-975)
             # TEZ-790: Google / Apple / WhatsApp sign-in, and sign-in method changes (kind "identity")
             "wrong_provider_token", "not_linked", "keys_unavailable", "code_sent", "wrong_code", "code_limit", "bridge_down",
-            "link", "link_pending", "unlink")
+            "link", "link_pending", "unlink",
+            # kind "access" (TEZ-1017): what can get in without a person signing in. "item" names the token or the phone.
+            "token_added", "token_removed", "token_expired", "phone_added", "phone_removed", "phone_refused", "phone_expired")
 FAILED = ("wrong_password", "wrong_2fa", "needs_2fa", "blocked", "wrong_provider_token", "not_linked", "wrong_code", "code_limit")
-KINDS = ("signin", "support_bundle", "identity")
+KINDS = ("signin", "support_bundle", "identity", "access")
 METHODS = ("password", "passkey", "google", "apple", "whatsapp", "token")
-FORMAT = 2       # v2 adds "method" to the hashed fields; v1 entries (no "v") keep their old hash and still verify
+FORMAT = 3       # v2 adds "method" to the hashed fields, v3 "item" and "by"; older entries keep their old hash and still verify
 FLAGS = ("new_ip", "failed_burst", "support", "bundle")
 FULL_ROLES = ("homeowner", "admin", "superadmin")
 FULL_LINK_ROLES = (None, "manager", "admin")     # a token capped below manager only ever sees its own user's entries
@@ -48,6 +50,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 _HASHED = ("seq", "ts", "kind", "user_id", "username", "name", "role", "door", "outcome", "ip", "device", "flags")
 _HASHED_V2 = (*_HASHED, "v", "method")
+_HASHED_V3 = (*_HASHED_V2, "item", "by")
+_FIELDS = {2: _HASHED_V2, 3: _HASHED_V3}
 
 
 def device_label(ua: str | None) -> str:
@@ -64,7 +68,7 @@ def device_label(ua: str | None) -> str:
 
 
 def _digest(prev: str, entry: dict[str, Any]) -> str:
-    fields = _HASHED_V2 if entry.get("v") == 2 else _HASHED
+    fields = _FIELDS.get(entry.get("v"), _HASHED)
     body = json.dumps({k: entry.get(k) for k in fields}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256((prev + body).encode()).hexdigest()
 
@@ -99,7 +103,8 @@ class LoginLog:
     # ------------------------------------------------------------------ writing
     def append(self, *, now: float | None = None, kind: str = "signin", user_id: str | None, username: str | None, name: str | None,
                role: str | None, door: str, outcome: str, ip: str | None, device: str | None = None,
-               method: str | None = None) -> dict[str, Any]:
+               method: str | None = None, item: str | None = None, by: str | None = None) -> dict[str, Any]:
+        """``item``: the name of the token or phone. ``by``: who did it, when that is not the person the entry is about."""
         now = time.time() if now is None else now
         kind = kind if kind in KINDS else "signin"
         door = door if door in DOORS else "hub"
@@ -124,7 +129,9 @@ class LoginLog:
         if kind == "support_bundle":
             flags.append("bundle")
         e = {"seq": self.next_seq, "ts": round(now, 3), "kind": kind, "user_id": user_id, "username": username, "name": name, "role": role,
-             "door": door, "outcome": outcome, "ip": ip, "device": (device or "unknown")[:60], "flags": flags, "v": FORMAT, "method": method}
+             "door": door, "outcome": outcome, "ip": ip, "device": (device or "unknown")[:60], "flags": flags, "v": 2, "method": method}
+        if item or by:              # only these need v3, so an older hub (after a rollback) can still verify all the others
+            e.update(v=FORMAT, item=str(item)[:60] if item else None, by=str(by)[:60] if by else None)
         prev = self.entries[-1]["hash"] if self.entries else self.anchor
         e["prev"] = prev
         e["hash"] = _digest(prev, e)
@@ -201,7 +208,7 @@ class LoginLog:
 
     @staticmethod
     def present(e: dict[str, Any], viewer_role: str | None) -> dict[str, Any]:
-        out = {k: e.get(k) for k in ("seq", "ts", "kind", "user_id", "username", "name", "role", "door", "outcome", "ip", "device", "flags", "method")}
+        out = {k: e.get(k) for k in ("seq", "ts", "kind", "user_id", "username", "name", "role", "door", "outcome", "ip", "device", "flags", "method", "item", "by")}
         out["id"] = out["seq"]
         if e.get("role") == "superadmin" and viewer_role != "superadmin":
             out.update(user_id=None, username="tez-solutions-support", name=SUPPORT_NAME, role="support")

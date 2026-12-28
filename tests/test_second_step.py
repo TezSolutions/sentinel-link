@@ -1,13 +1,16 @@
-"""From the internet a password alone signs nobody in (TEZ-975): the address rule, and every password door, run against the real code.
+"""From the internet a password alone signs nobody in (TEZ-975), nor does Google or Apple alone (TEZ-1017): the address rule, and every
+door, run against the real code.
 
   rule    hub_mgmt/client_addr.py
   hub     hub_mgmt/login_service.py, the wrapper on the hub's login flow (Control Tower, phone app, and the portal behind it)
-  link    sentinel_link/api/auth.py, authorize and new-token
+  link    sentinel_link/api/auth.py, authorize, new-token, and the code asked again before a new token or app;
+          idtoken.py, the code after Google or Apple
   portal  stack/portal/portal.py, and the nginx line that makes the visitor's address visible (skipped when the image repo is not there)
 
 No hub needed: the hub modules these files import are small stand-ins; the code under test is the real one."""
 import asyncio
 import base64
+import json
 import hashlib
 import importlib.util
 import pathlib
@@ -64,7 +67,7 @@ def mods():
     _mod("homeassistant.helpers.storage", Store=lambda *a, **k: None)
     _mod("homeassistant.auth.models", Credentials=object)
     _mod("homeassistant.components.http", HomeAssistantView=object)
-    _mod("homeassistant.core", HomeAssistant=object)
+    _mod("homeassistant.core", HomeAssistant=object, callback=lambda f: f)
     hm, sl = "custom_components.hub_mgmt", "custom_components.sentinel_link.api"
     out = types.SimpleNamespace()
     out.addr = _load(f"{hm}.client_addr", CC / "hub_mgmt/client_addr.py")
@@ -76,7 +79,8 @@ def mods():
     sys.modules[sl].rbac = _mod(f"{sl}.rbac")
     _mod(f"{sl}.core", API_DATA="sentinel_link_api", ApiState=object)
     _mod(f"{sl}.openapi", BASE="/api/sentinel_link/v1")
-    _mod(f"{sl}.views", _JSON_HEADERS={}, _Base=object, _api=lambda hass: hass.data["st"], _bearer=None, _err=None)
+    _mod(f"{sl}.views", _JSON_HEADERS={}, _Base=object, _api=lambda hass: hass.data["st"], _bearer=None,
+         _err=lambda status, code, message, **k: web.json_response({"error": {"code": code, "message": message}}, status=status))
     out.auth = _load(f"{sl}.auth", CC / "sentinel_link/api/auth.py")
     yield out
     for n in set(sys.modules) - set(before):
@@ -281,11 +285,6 @@ CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(b"v" * 50).digest()).rstrip(
 OAUTH = {"client_id": "app", "redirect_uri": "app://cb", "state": "s", "code_challenge": CHALLENGE, "code_challenge_method": "S256", "response_type": "code"}
 
 
-class Throttle:
-    locked = staticmethod(lambda k: False)
-    fail = ok = staticmethod(lambda k: None)
-
-
 class Book:
     def __init__(self):
         self.clients, self.minted = {"app": {"name": "App"}}, []
@@ -298,14 +297,15 @@ class Book:
 
     def create_long_lived(self, uid, name, **k):
         self.minted.append("token")
-        return {"id": "t1", "name": name}, "the-secret-token"
+        return {"id": "t1", "name": name, "max_role": k["max_role"], "expires": 1.0, "scopes": []}, "the-secret-token"
 
 
-def link(mods, monkeypatch, view, form, *, remote, user="nora", headers=None):
+def link(mods, monkeypatch, view, form, *, remote, user="nora", headers=None, throttle=None):
     book, records = Book(), []
 
     async def record(**k):
-        records.append((k["door"], k["outcome"], k["ip"]))
+        if k.get("kind") != "access":
+            records.append((k["door"], k["outcome"], k["ip"]))
 
     async def check(_h, username, password):
         return (types.SimpleNamespace(id=username, name=username), None) if password == "right" else (None, "bad")
@@ -322,7 +322,7 @@ def link(mods, monkeypatch, view, form, *, remote, user="nora", headers=None):
 
     monkeypatch.setattr(mods.auth, "check_password", check)
     monkeypatch.setattr(mods.auth, "mfa_modules", mfa)
-    st = types.SimpleNamespace(book=book, throttle=Throttle(), pending={"tk": {"user_id": "tina", "client_id": "app", "challenge": CHALLENGE, "module": "totp",
+    st = types.SimpleNamespace(book=book, throttle=throttle or mods.tok.Throttle(), pending={"tk": {"user_id": "tina", "client_id": "app", "challenge": CHALLENGE, "module": "totp",
                                                                               "exp": time.time() + 60}},
                                log=lambda *a, **k: None, persist=lambda: None, role_for=lambda u: "manager", may_hold_tokens=lambda u: True)
     hass = types.SimpleNamespace(data={"st": st, "hub_mgmt": {"logins": types.SimpleNamespace(record=record)}},
@@ -356,17 +356,17 @@ def creds(user, **more):
 def test_link_internet_password_alone_gets_nothing(mods, monkeypatch, way):
     st, text, minted, rec = link(mods, monkeypatch, mods.auth.AuthorizeView, creds("nora", **OAUTH), **way)
     assert st == 403 and minted == [] and mods.addr.REFUSED_TEXT in text and rec == [("link_app", "needs_2fa", INTERNET)]
-    st, text, minted, rec = link(mods, monkeypatch, mods.auth.NewTokenView, creds("nora", name="x"), **way)
-    assert st == 403 and minted == [] and mods.addr.REFUSED_TEXT in text and rec == [("link_token", "needs_2fa", INTERNET)]
-    st, text, minted, _r = link(mods, monkeypatch, mods.auth.NewTokenView, creds("tina", name="x"), **way)
-    assert st == 400 and minted == []
+    for who in ("nora", "tina"):        # the page that makes tokens is not there at all, so it says nothing about the password either
+        for pw in ("right", "wrong"):
+            st, text, minted, rec = link(mods, monkeypatch, mods.auth.NewTokenView, {**creds(who, name="x", max_role="viewer"), "password": pw}, **way)
+            assert (st, text, minted, rec) == (404, None, [], [])
 
 
 @pytest.mark.parametrize("way", [via_nginx(LAN), via_nginx(TAILNET), {"remote": LAN}, {"remote": TAILNET}])
 def test_link_local_is_unchanged(mods, monkeypatch, way):
     st, loc, minted, rec = link(mods, monkeypatch, mods.auth.AuthorizeView, creds("nora", **OAUTH), **way)
     assert st == 302 and "code=the-code" in loc and minted == ["code"] and rec[0][1] == "success"
-    st, text, minted, _r = link(mods, monkeypatch, mods.auth.NewTokenView, creds("nora", name="x"), **way)
+    st, text, minted, _r = link(mods, monkeypatch, mods.auth.NewTokenView, creds("nora", name="x", max_role="viewer"), **way)
     assert st == 200 and "the-secret-token" in text and minted == ["token"]
 
 
@@ -382,8 +382,184 @@ def test_link_internet_with_two_step(mods, monkeypatch):
 
 def test_token_refresh_and_api_calls_have_no_new_check():
     src = (CC / "sentinel_link/api/auth.py").read_text()
-    body = src[src.index("class TokenView("):src.index("class NewTokenView(")]
-    assert "from_internet" not in body and "NEEDS_2FA" not in body
+    body = src[src.index("class TokenView("):src.index("class TokensView(")]
+    assert "from_internet" not in body and "NEEDS_2FA" not in body and "second_step_again" not in body
+
+
+def test_link_a_stranger_cannot_lock_a_person_out(mods, monkeypatch):
+    monkeypatch.setattr(mods.auth.asyncio, "sleep", lambda s: _done())      # the answers get slower; not while testing
+    t, app = mods.tok.Throttle(), mods.auth.AuthorizeView
+    for i in range(30):
+        st = link(mods, monkeypatch, app, {**creds("tina", **OAUTH), "password": f"guess{i}"}, throttle=t, **via_nginx(f"203.0.113.{i // 6}"))[0]
+        assert st == (429 if i % 6 == 5 else 401), i
+    assert t.delay("tina") == 5.0
+    assert link(mods, monkeypatch, app, creds("tina", **OAUTH), throttle=t, **via_nginx(INTERNET))[0] == 200      # asked for the code
+    assert link(mods, monkeypatch, app, creds("tina", **OAUTH), throttle=t, **via_nginx(LAN))[0] == 200
+
+
+async def _done():
+    return None
+
+
+# ------------------------------------------------------------------ the code again, for an app session that hands out access
+def again(mods, monkeypatch, *, addr, user="tina", rec=None, body=None, throttle=None):
+    async def mfa(_h, u):
+        return {"totp": "Authenticator app"} if u.id == "tina" else {}
+
+    async def validate(uid, d):
+        return d["code"] == "123456"
+
+    async def record(**k):
+        pass
+    monkeypatch.setattr(mods.auth, "mfa_modules", mfa)
+    st = types.SimpleNamespace(throttle=throttle or mods.tok.Throttle(), log=lambda *a, **k: None, persist=lambda: None)
+    hass = types.SimpleNamespace(data={"hub_mgmt": {"logins": types.SimpleNamespace(record=record)}},
+                                 auth=types.SimpleNamespace(get_auth_mfa_module=lambda m: types.SimpleNamespace(async_validate=validate)))
+
+    class Req(dict):
+        remote, headers, path = "127.0.0.1", {"X-Sentinel-Client-IP": addr}, "/x"
+    r = asyncio.run(mods.auth.second_step_again(hass, st, Req(sl_token={"refresh_id": "r1"} if rec is None else rec), types.SimpleNamespace(id=user), body or {}))
+    return None if r is None else (r.status, json.loads(r.text)["error"]["code"])
+
+
+def test_new_token_from_an_app_needs_the_code_from_the_internet_only(mods, monkeypatch):
+    assert again(mods, monkeypatch, addr=LAN) is None and again(mods, monkeypatch, addr=TAILNET, user="nora", rec={}) is None
+    assert again(mods, monkeypatch, addr=INTERNET) == (403, "second_step_needed")
+    assert again(mods, monkeypatch, addr=INTERNET, body={"code": "000000"}) == (403, "wrong_code")
+    assert again(mods, monkeypatch, addr=INTERNET, body={"code": "123 456"}) is None
+    assert again(mods, monkeypatch, addr=INTERNET, user="nora", body={"code": "123456"}) == (403, "needs_2fa")
+    assert again(mods, monkeypatch, addr=INTERNET, rec={"kind": "long_lived"}, body={"code": "123456"}) == (403, "second_step_impossible")
+    t = mods.tok.Throttle()
+    got = [again(mods, monkeypatch, addr=f"203.0.113.{i}", body={"code": "000000"}, throttle=t) for i in range(11)]
+    assert got[-1] == (429, "slow_down") and set(got[:-1]) == {(403, "wrong_code")}
+
+
+# ------------------------------------------------------------------ Google and Apple stand in for the password only
+@pytest.fixture(scope="module")
+def idt(mods):
+    pytest.importorskip("jwt")
+    sl = "custom_components.sentinel_link"
+    sys.modules[sl].const = _mod(f"{sl}.const", SIGNIN_GOOGLE_AUDIENCES=[], SIGNIN_APPLE_AUDIENCES=[], SIGNIN_CONFIG_FILE="x.json")
+    for n in ("identity", "tez_idtoken"):
+        setattr(sys.modules[f"{sl}.api"], n, _load(f"{sl}.api.{n}", CC / f"sentinel_link/api/{n}.py"))
+    return _load(f"{sl}.api.idtoken", CC / "sentinel_link/api/idtoken.py")
+
+
+class GoogleHub:
+    """A hub where Google always says yes to the person named in the ID token.  "tina" has an authenticator app, "nora" has none."""
+
+    def __init__(self, mods, idt, monkeypatch):
+        async def mfa(_h, u):
+            return {"totp": "Authenticator app"} if u.id == "tina" else {}
+
+        async def validate(uid, d):
+            return d["code"] == "123456"
+
+        async def record(**k):
+            self.records.append(k["outcome"])
+
+        async def get_user(uid):
+            return types.SimpleNamespace(id=uid, name=uid, is_active=True, system_generated=False, credentials=[])
+
+        async def refresh(user, **k):
+            return types.SimpleNamespace(id="rt", token=f"refresh-{user.id}")
+
+        async def check(provider, token, nonce):
+            return types.SimpleNamespace(sub=token, email=None, email_verified=False)
+
+        async def yes(_p):
+            return True
+        monkeypatch.setattr(idt, "mfa_modules", mfa)
+        monkeypatch.setattr(idt, "household_role", lambda h, u: "owner")
+        self.idt, self.idn, self.records, self.linked = idt, sys.modules["custom_components.sentinel_link.api.identity"], [], {"tina", "nora"}
+        self.st = types.SimpleNamespace(book=Book(), throttle=mods.tok.Throttle(), pending={}, log=lambda *a, **k: None, persist=lambda: None, role_for=lambda u: "manager")
+        store = types.SimpleNamespace(find=lambda p, sub: sub if sub in self.linked else None, bind_pending=lambda *a: None, allowed=lambda uid, role: True,
+                                      note_portal_session=lambda *a: None)
+        self.ids = types.SimpleNamespace(store=store, nonces=self.idn.NonceBook(), enabled=lambda p: True, keys_ok=yes, check=check, persist=lambda: None)
+        self.hass = types.SimpleNamespace(data={"st": self.st, idt.DATA: self.ids, "hub_mgmt": {"logins": types.SimpleNamespace(record=record)}},
+                                          auth=types.SimpleNamespace(async_get_user=get_user, async_create_refresh_token=refresh, async_create_access_token=lambda *a: "access",
+                                                                     get_auth_mfa_module=lambda m: types.SimpleNamespace(async_validate=validate)))
+
+    def post(self, view, form, headers):
+        async def go():
+            async def body():
+                return form
+            req = types.SimpleNamespace(app={"hass": self.hass}, remote="127.0.0.1", headers=headers, content_length=None, content_type="", post=body)
+            r = await view().post(req)
+            return r.status, json.loads(r.text)
+        return asyncio.run(go())
+
+    APP = {"client_id": "app", "redirect_uri": "app://cb", "code_challenge": CHALLENGE, "state": "s"}
+
+    def app(self, who, addr):
+        nid, _n = self.ids.nonces.issue(self.idn.app_binding("app", CHALLENGE))
+        return self.post(self.idt.IdTokenView, {**self.APP, "provider": "google", "id_token": who, "nonce_id": nid}, {"X-Sentinel-Client-IP": addr})
+
+    def app_code(self, ticket, code, addr, **more):
+        return self.post(self.idt.IdTokenCodeView, {**self.APP, "ticket": ticket, "code": code, **more}, {"X-Sentinel-Client-IP": addr})
+
+    def portal(self, who, addr):
+        nid, _n = self.ids.nonces.issue(self.idn.session_binding("portal:" + hashlib.sha256(b"sec").hexdigest()))
+        return self.post(self.idt.PortalIdTokenView, {"secret": "sec", "nonce_id": nid, "provider": "google", "id_token": who, "client_id": PORTAL_ID}, {"X-Tez-Client-IP": addr})
+
+    def portal_code(self, ticket, code, addr, **more):
+        return self.post(self.idt.PortalIdTokenCodeView, {"secret": "sec", "client_id": PORTAL_ID, "ticket": ticket, "code": code, **more}, {"X-Tez-Client-IP": addr})
+
+
+@pytest.fixture
+def google(mods, idt, monkeypatch):
+    return GoogleHub(mods, idt, monkeypatch)
+
+
+@pytest.mark.parametrize("door", ["app", "portal"])
+def test_google_without_two_step_is_refused_from_the_internet_only(google, door):
+    st, j = getattr(google, door)("nora", INTERNET)
+    assert (st, j["error"]) == (403, "needs_2fa") and google.st.book.minted == [] and "refresh_token" not in j and google.records[-1] == "needs_2fa"
+    for addr in (LAN, TAILNET):
+        assert getattr(google, door)("nora", addr)[0] == 200
+
+
+def test_google_portal_address_that_cannot_be_read_is_the_internet(google):
+    assert google.portal("nora", "?")[1]["error"] == "needs_2fa"
+
+
+@pytest.mark.parametrize("addr", [INTERNET, LAN])
+def test_google_with_two_step_asks_for_the_code(google, addr):
+    st, j = google.app("tina", addr)
+    assert (st, j["error"]) == (403, "mfa_required") and google.st.book.minted == []
+    st, w = google.app_code(j["ticket"], "000000", addr)
+    assert (st, w["error"]) == (401, "wrong_code") and google.st.book.minted == []
+    st, d = google.app_code(j["ticket"], "123456", addr)
+    assert (st, d) == (200, {"code": "the-code", "state": "s"})
+    assert google.app_code(j["ticket"], "123456", addr)[1]["error"] == "invalid_ticket"       # once
+    st, j = google.portal("tina", addr)
+    assert (st, j["error"]) == (403, "mfa_required") and "refresh_token" not in j
+    st, d = google.portal_code(j["ticket"], "123456", addr)
+    assert st == 200 and d["refresh_token"] == "refresh-tina"
+
+
+def test_google_ticket_works_only_where_it_was_made(google):
+    a, p = google.app("tina", INTERNET)[1]["ticket"], google.portal("tina", INTERNET)[1]["ticket"]
+    for got in (google.app_code(p, "123456", INTERNET), google.portal_code(a, "123456", INTERNET), google.app_code("junk", "123456", INTERNET),
+                google.portal_code(p, "123456", INTERNET, secret="other"), google.app_code(a, "123456", INTERNET, code_challenge="B" * 43)):
+        assert got[0] in (400, 401) and got[1]["error"] == "invalid_ticket", got
+    assert google.st.book.minted == []
+
+
+def test_google_ticket_ends_after_five_wrong_codes_and_when_the_link_is_gone(google):
+    t = google.app("tina", INTERNET)[1]["ticket"]
+    assert [google.app_code(t, "000000", INTERNET)[1]["error"] for _ in range(6)] == ["wrong_code"] * 5 + ["invalid_ticket"]
+    t = google.app("tina", LAN)[1]["ticket"]
+    google.linked.discard("tina")
+    assert google.app_code(t, "123456", LAN)[1]["error"] == "not_allowed"
+
+
+def test_google_ticket_is_no_password_ticket(mods, monkeypatch, google):
+    """The password page's code step must not take it."""
+    google.app("tina", INTERNET)
+    src = (CC / "sentinel_link/api/auth.py").read_text()
+    assert 't.get("via")' in src[src.index("step 2: second factor"):src.index("step 1: username")]
+    assert all(t["via"] == "idtoken" for t in google.st.pending.values())
 
 
 # ------------------------------------------------------------------ history
@@ -427,6 +603,53 @@ def test_portal_login(mods, ip, user, want, hooked):
         assert j == {"error": mods.addr.REFUSED_TEXT, "code": "needs_2fa"}
     if want == 200:
         assert j["mfa"] is True
+
+
+@needs_stack
+def test_portal_limits_are_the_ones_of_the_link_page(mods):
+    p = _load("portal_under_test", STACK / "portal/portal.py")
+    for ip in (INTERNET, "2001:db8:1:2::9", LAN, TAILNET, "?"):
+        assert set(p.password_keys(ip, "nora")) == set(mods.tok.password_keys(ip, "nora", p.from_internet(ip))), ip
+        assert set(p.code_keys(ip, "nora")) == set(mods.tok.code_keys(ip, "nora", p.from_internet(ip))), ip
+    for kind, n in mods.tok.Throttle.LIMITS.items():
+        assert p.FAIL_LIMITS[kind] == n
+
+
+@needs_stack
+def test_portal_a_stranger_cannot_lock_a_person_out():
+    p = _load("portal_under_test", STACK / "portal/portal.py")
+    for i in range(30):
+        p.note_fail(*p.password_keys(f"203.0.113.{i}", "nora"), *p.password_keys(f"203.0.113.{i}", "nora"), "slow:nora", "slow:nora")
+    assert not p.fail_wait(*p.password_keys(INTERNET, "nora")) and not p.fail_wait(*p.password_keys(LAN, "nora"))
+    assert p.slow_down("nora") == 5.0 and p.slow_down("tina") == 0
+    for _ in range(5):
+        p.note_fail(*p.password_keys(INTERNET, "nora"))
+    assert p.fail_wait(*p.password_keys(INTERNET, "nora")) and not p.fail_wait(*p.password_keys(INTERNET, "tina"))
+    for _ in range(5):                       # the site network, as before: 5 from one address
+        p.note_fail(*p.password_keys(LAN, "tina"))
+    assert p.fail_wait(*p.password_keys(LAN, "olga")) and not p.fail_wait(*p.password_keys("192.168.0.51", "tina"))
+
+
+@needs_stack
+def test_portal_and_nginx_have_the_same_closed_list():
+    """Both lists are written by hand; the running test is tools/nginx-outside-test.sh in the image repo."""
+    p = _load("portal_under_test", STACK / "portal/portal.py")
+    conf = (STACK / "nginx/conf.d/default.conf").read_text()
+    block = conf[conf.index("map $uri $tez_public {"):conf.index("map $request_uri $tez_odd {")]
+    rules = [(m.group(1), m.group(2)) for m in re.finditer(r"^\s+(\S+)\s+([01]);", block, re.M) if m.group(1) != "default"]
+
+    def nginx(path):
+        if (path, "1") in rules:
+            return True
+        return next((v == "1" for k, v in rules if k.startswith("~") and re.search(k[1:], path)), False)
+    for path in ("/portal/info", "/portal/me", "/portal/ws", "/portal/logout", "/portal/stepup", "/portal/login", "/portal/login/mfa", "/portal/login/google",
+                 "/portal/login/google/start", "/portal/backup/abc-1", "/portal/fullbackup/a.tar.gz", "/portal/debug/bundle", "/portal/agent/turn",
+                 "/portal/vision/live/ticket", "/portal/vision/media/clip/1.2-a", "/api/net/apply", "/api/backup/list"):
+        assert nginx(path) and p.OUTSIDE_OK.fullmatch(path), path
+    for path in ("/api/ts/up", "/api/iot/run", "/api/auth", "/api/mqtt/lan", "/api/states", "/api/websocket", "/auth/token", "/portal/agent/a/b", "/portal/new", "/data/basic.json"):
+        assert not nginx(path) and not p.OUTSIDE_OK.fullmatch(path), path
+    geo = conf[conf.index("geo $tez_outside {"):conf.index("map $uri $tez_public {")]
+    assert sorted(re.findall(r"([0-9a-f:.]+/\d+) 0;", geo)) == sorted(str(n) for n in p.LOCAL_NETS)
 
 
 @needs_stack

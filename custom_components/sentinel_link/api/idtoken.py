@@ -5,9 +5,14 @@ posts it here.  The hub checks it with ``tez_idtoken`` (signature with the provi
 nonce), maps the provider account id (``sub``) to a linked person, and then issues the SAME one-time authorisation code the
 password page issues.  The app redeems it at ``/auth/token`` with its PKCE verifier, so there is no second token path.
 
+Google and Apple replace the PASSWORD, nothing else (TEZ-1017).  A person with two-step sign-in then enters the authenticator
+code: the hub answers ``mfa_required`` with a ticket, and only ``idtoken/code`` turns ticket + code into a sign-in.  From the
+internet a person without two-step sign-in is refused, exactly as with a password.  On the site network they sign in as before.
+
 Routes (all under /api/sentinel_link/v1/auth):
   POST idtoken/nonce   {client_id, redirect_uri, code_challenge}                               -> {nonce_id, nonce, expires_in}
   POST idtoken         {client_id, redirect_uri, code_challenge, state?, provider, id_token, nonce_id} -> {code, state?}
+  POST idtoken/code    {client_id, redirect_uri, code_challenge, state?, ticket, code}           -> {code, state?}
   GET  methods                                                                                  -> which sign-in methods this hub offers
   GET  identities[?user_id=]                     own links (admin: anyone's)
   POST identities      {action: nonce | link_self | link_email | unlink | allow, ...}          link management (password step-up)
@@ -18,6 +23,8 @@ import json
 import logging
 import os
 import re
+import secrets
+import time
 from typing import Any
 
 from aiohttp import web
@@ -29,7 +36,8 @@ from .. import const
 from . import identity as idn
 from . import tez_idtoken as tit
 from . import tokens as tok
-from .auth import AUTH, _form, _ip, _json_err, _record, check_password, mfa_modules
+from .auth import (AUTH, NEEDS_2FA, REFUSED_TEXT, _address_key, _failed_password, _form, _ip, _json_err, _locked, _outside, _password_keys,
+                   _record, check_code, check_password, from_internet, mfa_modules)
 from .views import _JSON_HEADERS, _Base, _api, _bearer, _err
 
 _LOGGER = logging.getLogger(__name__)
@@ -161,6 +169,53 @@ def household_role(hass: HomeAssistant, user: Any) -> str | None:
     return "owner" if getattr(user, "is_owner", False) else ("adult" if getattr(user, "is_admin", False) else None)
 
 
+TICKET_TTL, TICKET_TRIES = 300, 5
+CODE_TEXT = "Enter the code from your authenticator app, or sign in with your password and code."
+
+
+def _new_ticket(st, mods: dict[str, str], uid: str, provider: str, sub: str, via: str, **bound: str) -> str:
+    """Google or Apple said yes; the authenticator code is still to come.  ``via`` and ``bound`` tie the ticket to the way in it was made for."""
+    tk = secrets.token_urlsafe(24)
+    st.pending[tk] = {"user_id": uid, "module": next(iter(mods)), "exp": time.time() + TICKET_TTL, "via": via, "provider": provider, "sub": sub,
+                      "tries": 0, **bound}
+    return tk
+
+
+async def _finish_ticket(hass: HomeAssistant, st, ids: IdentityState, tk: str, code: Any, via: str, ip: str, outside: bool, record,
+                         **bound: str) -> tuple[Any, str, web.Response | None]:
+    """Ticket + code -> (user, provider, None), or (None, "", refusal).  Everything that was true when the ticket was made is checked again."""
+    restart = _json_err(400, "invalid_ticket", "The sign-in expired or was already used. Start again.")
+    akey = tok.address_key(ip, outside)
+    if _locked(st, akey):
+        return None, "", _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
+    t = st.pending.get(tk)
+    if not t or t.get("via") != via or t["exp"] < time.time() or any(t.get(k) != v for k, v in bound.items()):
+        st.throttle.fail(akey)
+        return None, "", restart
+    uid, provider = t["user_id"], t["provider"]
+    user = await hass.auth.async_get_user(uid)
+    if user is None or not user.is_active or ids.store.find(provider, t["sub"]) != uid or not ids.store.allowed(uid, household_role(hass, user)):
+        st.pending.pop(tk, None)
+        await record("blocked", user, provider)
+        return None, "", _json_err(403, "not_allowed", "This account can't sign in this way. Ask the home owner.")
+    keys = tok.code_keys(ip, uid, outside)
+    if _locked(st, *keys):
+        await record("blocked", user, provider)
+        return None, "", _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
+    if not await check_code(hass, user, t["module"], code):
+        for k in keys:
+            st.throttle.fail(k)
+        t["tries"] += 1
+        if t["tries"] >= TICKET_TRIES:
+            st.pending.pop(tk, None)
+        await record("wrong_2fa", user, provider)
+        st.persist()
+        return None, "", _json_err(401, "wrong_code", "That code is not right.")
+    if st.pending.pop(tk, None) is None:            # the same ticket was used while the code was being checked
+        return None, "", restart
+    return user, provider, None
+
+
 def _username(user: Any) -> str | None:
     for cred in getattr(user, "credentials", []) or []:
         if cred.auth_provider_type == "homeassistant":
@@ -193,7 +248,7 @@ class IdTokenNonceView(HomeAssistantView):
         st, ids = _api(hass), _ids(hass)
         if st is None or ids is None:
             return _json_err(404, "api_disabled", "Sentinel Link API is disabled on this node")
-        if st.throttle.locked(f"ip:{_ip(request)}"):
+        if _locked(st, _address_key(request)):
             return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
         p, bad = _AppParams.parse(st, await _form(request))
         if bad:
@@ -213,21 +268,21 @@ class IdTokenView(HomeAssistantView):
         st, ids = _api(hass), _ids(hass)
         if st is None or ids is None:
             return _json_err(404, "api_disabled", "Sentinel Link API is disabled on this node")
-        ip = _ip(request)
-        if st.throttle.locked(f"ip:{ip}"):
+        akey = _address_key(request)
+        if _locked(st, akey):
             await _record(hass, request, "link_app", "blocked")
             return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
         f = await _form(request)
         p, bad = _AppParams.parse(st, f)
         if bad:
-            st.throttle.fail(f"ip:{ip}")
+            st.throttle.fail(akey)
             return bad
         provider = str(f.get("provider", ""))
         if not ids.enabled(provider):
             return _json_err(400, "provider_disabled", "This sign-in method is not available on this hub. Use your password.")
         nonce = ids.nonces.consume(str(f.get("nonce_id", "")), idn.app_binding(p["client_id"], p["code_challenge"]))
         if nonce is None:
-            st.throttle.fail(f"ip:{ip}")
+            st.throttle.fail(akey)
             await _record(hass, request, "link_app", "wrong_provider_token", method=provider)
             st.persist()
             return _json_err(400, "invalid_nonce", "The sign-in expired or was already used. Start again.")
@@ -237,7 +292,7 @@ class IdTokenView(HomeAssistantView):
             if e.code == "keys_unavailable":
                 await _record(hass, request, "link_app", "keys_unavailable", method=provider)
                 return _json_err(503, "keys_unavailable", "Google or Apple can't be reached from this hub. Sign in with your password.")
-            st.throttle.fail(f"ip:{ip}")
+            st.throttle.fail(akey)
             st.log(None, None, "auth:idtoken", p["client_id"], "failed", {"provider": provider, "reason": e.code})
             await _record(hass, request, "link_app", "wrong_provider_token", method=provider)
             st.persist()
@@ -252,7 +307,7 @@ class IdTokenView(HomeAssistantView):
                 await _record(hass, request, "link_app", "link", user=u, method=provider)
                 st.log(u, None, "identity:link", provider, "ok", {"email_hint": idn.email_hint(who.email), "how": "email"})
         if uid is None:
-            st.throttle.fail(f"ip:{ip}")
+            st.throttle.fail(akey)
             await _record(hass, request, "link_app", "not_linked", method=provider)
             st.persist()
             return _json_err(401, "not_linked", "This account is not linked to anyone on this hub. Sign in with your password, "
@@ -261,24 +316,60 @@ class IdTokenView(HomeAssistantView):
         if user is None or user.system_generated or not user.is_active:
             await _record(hass, request, "link_app", "blocked", user=user, method=provider)
             return _json_err(403, "inactive", "This account is disabled.")
-        ukey = f"u:{(_username(user) or uid).casefold()}"
-        if st.throttle.locked(ukey):
+        if _locked(st, _password_keys(request, (_username(user) or uid).casefold())[0]):
             await _record(hass, request, "link_app", "blocked", user=user, method=provider)
             return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
         if not ids.store.allowed(uid, household_role(hass, user)):
             await _record(hass, request, "link_app", "blocked", user=user, method=provider)
             return _json_err(403, "not_allowed", "Google and Apple sign-in are turned off for this person. Ask the home owner.")
-        if await mfa_modules(hass, user):
-            # the authenticator code is checked only on the password page; keep it simple and safe
-            return _json_err(403, "mfa_required", "This account uses two-step sign-in. Sign in with your password and code.")
-        code = st.book.new_code(p["client_id"], p["redirect_uri"], p["code_challenge"], uid, method=provider)
-        st.log(user, st.role_for(user), "auth:authorize", p["client_id"], "ok", {"method": provider})
-        await _record(hass, request, "link_app", "success", user=user, method=provider)
-        st.persist()
-        out = {"code": code}
-        if p["state"]:
-            out["state"] = p["state"]
-        return web.json_response(out, headers=_JSON_HEADERS)
+        mods = await mfa_modules(hass, user)
+        if mods:
+            # 403 on purpose: an app that does not know the ticket shows the text and offers the password page, which asks for the code
+            tk = _new_ticket(st, mods, uid, provider, who.sub, "idtoken", client_id=p["client_id"], redirect_uri=p["redirect_uri"], challenge=p["code_challenge"])
+            return _json_err(403, "mfa_required", "This account uses two-step sign-in. " + CODE_TEXT, ticket=tk, expires_in=TICKET_TTL)
+        if _outside(request):
+            st.log(user, None, "auth:idtoken", p["client_id"], "failed", {"provider": provider, "reason": NEEDS_2FA})
+            await _record(hass, request, "link_app", NEEDS_2FA, user=user, method=provider)
+            st.persist()
+            return _json_err(403, NEEDS_2FA, REFUSED_TEXT)
+        return await _app_signed_in(hass, st, request, user, p, provider)
+
+
+async def _app_signed_in(hass: HomeAssistant, st, request: web.Request, user: Any, p: dict[str, str], provider: str) -> web.Response:
+    code = st.book.new_code(p["client_id"], p["redirect_uri"], p["code_challenge"], user.id, method=provider)
+    st.log(user, st.role_for(user), "auth:authorize", p["client_id"], "ok", {"method": provider})
+    await _record(hass, request, "link_app", "success", user=user, method=provider)
+    st.persist()
+    out = {"code": code}
+    if p["state"]:
+        out["state"] = p["state"]
+    return web.json_response(out, headers=_JSON_HEADERS)
+
+
+class IdTokenCodeView(HomeAssistantView):
+    """The authenticator code after Google or Apple."""
+
+    url = f"{AUTH}/idtoken/code"
+    name = "api:sentinel_link:auth:idtoken_code"
+    requires_auth = False
+    cors_allowed = True
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        st, ids = _api(hass), _ids(hass)
+        if st is None or ids is None:
+            return _json_err(404, "api_disabled", "Sentinel Link API is disabled on this node")
+        f = await _form(request)
+        p, bad = _AppParams.parse(st, f)
+        if bad:
+            st.throttle.fail(_address_key(request))
+            return bad
+
+        async def record(outcome, user, provider):
+            await _record(hass, request, "link_app", outcome, user=user, method=provider)
+        user, provider, bad = await _finish_ticket(hass, st, ids, str(f.get("ticket", "")), f.get("code"), "idtoken", _ip(request), _outside(request), record,
+                                                   client_id=p["client_id"], redirect_uri=p["redirect_uri"], challenge=p["code_challenge"])
+        return bad if bad is not None else await _app_signed_in(hass, st, request, user, p, provider)
 
 
 class MethodsView(HomeAssistantView):
@@ -348,14 +439,13 @@ class IdentitiesView(_Base):
 
     async def _step_up(self, hass, st, user, password: Any, request: web.Request) -> web.Response | None:
         """Linking, unlinking and allowing need the acting person's own password, every time."""
-        ip, uname = _ip(request), _username(user)
-        ukey = f"u:{(uname or user.id).casefold()}"
-        if st.throttle.locked(ukey) or st.throttle.locked(f"ip:{ip}"):
+        uname = _username(user)
+        ukey = (uname or user.id).casefold()
+        if _locked(st, *_password_keys(request, ukey)):
             return _err(429, "slow_down", "Too many failed attempts. Try again later.")
         ok, _why = (await check_password(hass, uname, str(password or ""))) if uname else (None, "bad")
         if ok is None or ok.id != user.id:
-            st.throttle.fail(ukey)
-            st.throttle.fail(f"ip:{ip}")
+            _failed_password(st, request, ukey)
             await _record(hass, request, "link_app", "wrong_password", user=user)
             st.persist()
             return _err(401, "step_up_failed", "Enter your own password to change sign-in methods.")
@@ -457,7 +547,7 @@ def _from_portal(request: web.Request) -> bool:
 
 
 def _portal_ip(request: web.Request) -> str:
-    """The real browser address, as the portal reports it (only used for history and lockouts)."""
+    """The real browser address, as the portal reports it.  "portal" = it could not be read, which counts as the internet."""
     v = request.headers.get("X-Tez-Client-IP", "")
     try:
         import ipaddress
@@ -504,7 +594,6 @@ class PortalIdTokenView(HomeAssistantView):
 
     async def post(self, request: web.Request) -> web.Response:
         import hashlib
-        from datetime import timedelta
         hass: HomeAssistant = request.app["hass"]
         st, ids = _api(hass), _ids(hass)
         if ids is None or st is None or not _from_portal(request):
@@ -514,7 +603,9 @@ class PortalIdTokenView(HomeAssistantView):
         provider, client_id = str(f.get("provider", "")), str(f.get("client_id", ""))
         if not _PORTAL_CLIENT_RE.fullmatch(client_id):
             return _json_err(400, "invalid_client", "Unknown portal client")
-        if st.throttle.locked(f"ip:{ip}"):
+        outside = from_internet(ip)
+        akey = tok.address_key(ip, outside)
+        if _locked(st, akey):
             return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
         if not ids.enabled(provider):
             return _json_err(400, "provider_disabled", "This sign-in method is not available on this hub. Use your password.")
@@ -522,7 +613,7 @@ class PortalIdTokenView(HomeAssistantView):
         nonce = ids.nonces.consume(str(f.get("nonce_id", "")), idn.session_binding("portal:" + binding))
         hist = _PortalReq(request, ip)
         if nonce is None:
-            st.throttle.fail(f"ip:{ip}")
+            st.throttle.fail(akey)
             await _record(hass, hist, "portal", "wrong_provider_token", method=provider)
             st.persist()
             return _json_err(400, "invalid_nonce", "The sign-in expired or was already used. Start again.")
@@ -532,7 +623,7 @@ class PortalIdTokenView(HomeAssistantView):
             if e.code == "keys_unavailable":
                 await _record(hass, hist, "portal", "keys_unavailable", method=provider)
                 return _json_err(503, "keys_unavailable", "Google can't be reached from this hub. Sign in with your password.")
-            st.throttle.fail(f"ip:{ip}")
+            st.throttle.fail(akey)
             await _record(hass, hist, "portal", "wrong_provider_token", method=provider)
             st.persist()
             return _json_err(401, "invalid_token", "That sign-in could not be checked. Try again or use your password.")
@@ -543,7 +634,7 @@ class PortalIdTokenView(HomeAssistantView):
                 ids.persist()
                 await _record(hass, hist, "portal", "link", user=await hass.auth.async_get_user(uid), method=provider, kind="identity")
         if uid is None:
-            st.throttle.fail(f"ip:{ip}")
+            st.throttle.fail(akey)
             await _record(hass, hist, "portal", "not_linked", method=provider)
             st.persist()
             return _json_err(401, "not_linked", "This Google account is not linked to anyone on this hub. Sign in with your "
@@ -552,24 +643,62 @@ class PortalIdTokenView(HomeAssistantView):
         if user is None or user.system_generated or not user.is_active:
             await _record(hass, hist, "portal", "blocked", user=user, method=provider)
             return _json_err(403, "inactive", "This account is disabled.")
-        ukey = f"u:{(_username(user) or uid).casefold()}"
-        if st.throttle.locked(ukey):
+        if _locked(st, tok.password_keys(ip, (_username(user) or uid).casefold(), outside)[0]):
             await _record(hass, hist, "portal", "blocked", user=user, method=provider)
             return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
         if not ids.store.allowed(uid, household_role(hass, user)):
             await _record(hass, hist, "portal", "blocked", user=user, method=provider)
             return _json_err(403, "not_allowed", "Google sign-in is turned off for this person. Ask the home owner.")
-        if await mfa_modules(hass, user):
-            return _json_err(403, "mfa_required", "This account uses two-step sign-in. Sign in with your password.")
-        rt = await hass.auth.async_create_refresh_token(user, client_id=client_id, access_token_expiration=timedelta(minutes=30))
-        access = hass.auth.async_create_access_token(rt, ip if ip != "portal" else None)
-        ids.store.note_portal_session(uid, provider, rt.id)
-        ids.persist()
-        await _record(hass, hist, "portal", "success", user=user, method=provider)
-        st.log(user, st.role_for(user), "auth:portal", "portal", "ok", {"method": provider})
-        st.persist()
-        return web.json_response({"refresh_token": rt.token, "access_token": access, "expires_in": 1800,
-                                  "username": _username(user) or ""}, headers=_JSON_HEADERS)
+        mods = await mfa_modules(hass, user)
+        if mods:            # the portal keeps the ticket, as it keeps the sign-in flow after a password, and asks for the code
+            tk = _new_ticket(st, mods, uid, provider, who.sub, "portal", secret=binding, portal_client=client_id)
+            return _json_err(403, "mfa_required", "This account uses two-step sign-in. " + CODE_TEXT, ticket=tk, expires_in=TICKET_TTL,
+                             username=_username(user) or "")
+        if outside:
+            await _record(hass, hist, "portal", NEEDS_2FA, user=user, method=provider)
+            st.log(user, None, "auth:portal", "portal", "failed", {"method": provider, "reason": NEEDS_2FA})
+            st.persist()
+            return _json_err(403, NEEDS_2FA, REFUSED_TEXT)
+        return await _portal_signed_in(hass, st, ids, hist, user, provider, client_id, ip)
+
+
+async def _portal_signed_in(hass: HomeAssistant, st, ids: IdentityState, hist: Any, user: Any, provider: str, client_id: str, ip: str) -> web.Response:
+    from datetime import timedelta
+    rt = await hass.auth.async_create_refresh_token(user, client_id=client_id, access_token_expiration=timedelta(minutes=30))
+    access = hass.auth.async_create_access_token(rt, ip if ip != "portal" else None)
+    ids.store.note_portal_session(user.id, provider, rt.id)
+    ids.persist()
+    await _record(hass, hist, "portal", "success", user=user, method=provider)
+    st.log(user, st.role_for(user), "auth:portal", "portal", "ok", {"method": provider})
+    st.persist()
+    return web.json_response({"refresh_token": rt.token, "access_token": access, "expires_in": 1800,
+                              "username": _username(user) or ""}, headers=_JSON_HEADERS)
+
+
+class PortalIdTokenCodeView(HomeAssistantView):
+    """POST {secret, client_id, ticket, code} -> the same answer as PortalIdTokenView, after the authenticator code."""
+
+    url = f"{AUTH}/portal/idtoken/code"
+    name = "api:sentinel_link:auth:portal_idtoken_code"
+    requires_auth = False
+    cors_allowed = False
+
+    async def post(self, request: web.Request) -> web.Response:
+        import hashlib
+        hass: HomeAssistant = request.app["hass"]
+        st, ids = _api(hass), _ids(hass)
+        if ids is None or st is None or not _from_portal(request):
+            return web.json_response({"message": "Not found"}, status=404)
+        ip = _portal_ip(request)
+        f = await _form(request)
+        hist = _PortalReq(request, ip)
+
+        async def record(outcome, user, provider):
+            await _record(hass, hist, "portal", outcome, user=user, method=provider)
+        client_id = str(f.get("client_id", ""))
+        user, provider, bad = await _finish_ticket(hass, st, ids, str(f.get("ticket", "")), f.get("code"), "portal", ip, from_internet(ip), record,
+                                                   secret=hashlib.sha256(str(f.get("secret", "")).encode()).hexdigest(), portal_client=client_id)
+        return bad if bad is not None else await _portal_signed_in(hass, st, ids, hist, user, provider, client_id, ip)
 
 
 class _PortalReq:
@@ -581,7 +710,7 @@ class _PortalReq:
         self.remote = "127.0.0.1"
 
 
-IDTOKEN_VIEWS = (IdTokenNonceView, IdTokenView, MethodsView, IdentitiesView, PortalNonceView, PortalIdTokenView)
+IDTOKEN_VIEWS = (IdTokenNonceView, IdTokenView, IdTokenCodeView, MethodsView, IdentitiesView, PortalNonceView, PortalIdTokenView, PortalIdTokenCodeView)
 
 
 async def async_setup_identity(hass: HomeAssistant) -> IdentityState:

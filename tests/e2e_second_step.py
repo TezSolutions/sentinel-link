@@ -86,7 +86,7 @@ async def link_app(s, base, user, pw, hdr=None, code=None):
 
 
 async def new_token(s, base, user, pw, hdr=None):
-    st, t, _ = await req(s, "POST", f"{base}{AUTH}/new-token", data={"username": user, "password": pw, "name": "e2e second step"}, headers=hdr)
+    st, t, _ = await req(s, "POST", f"{base}{AUTH}/new-token", data={"username": user, "password": pw, "name": "e2e second step", "max_role": "viewer", "expires_in_days": "1"}, headers=hdr)
     m = re.search(r'<div class="t">([^<]+)</div>', str(t))
     return st, t, m.group(1) if m else None
 
@@ -124,9 +124,9 @@ async def main():
             print("-- from the internet, no two-step sign-in: refused, with the message")
             st, j = await portal(s, PUBLIC, "e2e2sa", PW, VIA); ok("portal", st == 403 and NEEDS in str(j) and not s.cookie_jar.filter_cookies(PUBLIC).get("tez_session"), (st, j))
             st, t = await link_app(s, PUBLIC, "e2e2sa", PW, VIA); ok("Link app sign-in", st == 403 and NEEDS in str(t), st)
-            st, t, tok = await new_token(s, PUBLIC, "e2e2sa", PW, VIA); ok("new-token page makes no token", st == 403 and tok is None and NEEDS in str(t), st)
+            st, t, tok = await new_token(s, PUBLIC, "e2e2sa", PW, VIA); ok("new-token page is not there", st == 404 and tok is None and NEEDS not in str(t), st)
             st, j = await portal(s, PUBLIC, "e2e2sa", PW, {**VIA, **SPOOF}); ok("portal, visitor claims a site address", st == 403 and NEEDS in str(j), (st, j))
-            st, t, tok = await new_token(s, PUBLIC, "e2e2sa", PW, {**VIA, **SPOOF}); ok("new-token, visitor claims a site address", st == 403 and tok is None, st)
+            st, t, tok = await new_token(s, PUBLIC, "e2e2sa", PW, {**VIA, **SPOOF}); ok("new-token, visitor claims a site address", st == 404 and tok is None, st)
             if TOWER:
                 st, j = await hub(s, TOWER, "e2e2sa", PW); ok("Control Tower", st == 403 and NEEDS in str(j) and "result" not in j, (st, j))
                 st, j = await hub(s, TOWER, "e2e2sa", PW, SPOOF); ok("Control Tower, visitor claims a site address", st == 403 or st == 400, (st, j))
@@ -154,7 +154,7 @@ async def main():
                 if where == "internet":
                     st, t = await link_app(s, base, "e2e2sb", PW, hdr, wrong()); ok(f"{where}: Link app, wrong code", st == 401, st)
                 st, c = await link_app(s, base, "e2e2sb", PW, hdr, totp.now()); ok(f"{where}: Link app, right code", st == 302 and c, st)
-                st, t, tok = await new_token(s, base, "e2e2sb", PW, hdr); ok(f"{where}: new-token makes no token with the password only", st == 400 and tok is None, st)
+                st, t, tok = await new_token(s, base, "e2e2sb", PW, hdr); ok(f"{where}: new-token makes no token with the password only", st == (404 if where == "internet" else 400) and tok is None, st)
             if TOWER:
                 st, j = await hub(s, TOWER, "e2e2sb", PW); ok("internet: Control Tower asks for the code", st == 200 and j.get("step_id") == "mfa", (st, j))
                 st, j = await hub(s, TOWER, "e2e2sb", PW, code=wrong()); ok("internet: Control Tower, wrong code", st == 200 and j.get("type") == "form" and j.get("errors"), (st, j))
@@ -169,7 +169,7 @@ async def main():
             d = await pws(adm, type="hub_mgmt/login_list", limit=300)
             rows = [e for e in d["result"]["logins"] if e["username"] in users and e["ts"] >= t0 - 5]
             seen = {(e["username"], e["door"], e["outcome"]) for e in rows}
-            for door in ("portal", "link_app", "link_token") + (("hub",) if TOWER else ()):
+            for door in ("portal", "link_app") + (("hub",) if TOWER else ()):
                 ok(f"refusal recorded: {door}", ("e2e2sa", door, "needs_2fa") in seen, seen)
             ips = {e["ip"] for e in rows if e["outcome"] == "needs_2fa"}
             ok("refusals carry the visitor's public address", ips and not any(re.match(r"(10|127|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.", i or "10.") for i in ips), ips)

@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant, callback
 
 from . import rbac
 from . import tokens as tok
+from .auth import record_access
 from .core import API_DATA, ApiState
 
 
@@ -124,16 +125,19 @@ async def ws_token_create(hass: HomeAssistant, connection: Any, msg: dict[str, A
     if st is None or user is None or not user.is_active or user.system_generated:
         connection.send_error(msg["id"], "not_found", "User not found or disabled")
         return
-    if not st.may_hold_tokens(user):
-        connection.send_error(msg["id"], "no_role", "That user has no API or gateway role; assign one first")
+    role = st.role_for(user)
+    if role is None:
+        connection.send_error(msg["id"], "no_role", "That user has no API role; assign one first")
         return
     rec, secret = st.book.create_long_lived(user.id, msg["name"], expires_in_days=msg.get("expires_in_days"),
-                                            max_role=msg.get("max_role"), created_by=connection.user.id, scopes=msg.get("scopes"))
+                                            max_role=msg.get("max_role"), created_by=connection.user.id, own_role=role,
+                                            scopes=msg.get("scopes"))
     if rec is None:
         connection.send_error(msg["id"], "validation_failed", "; ".join(secret))  # type: ignore[arg-type]
         return
     st.log(connection.user, rbac.ROLE_ADMIN, "auth:create_token", rec["id"], "ok",
            {"name": rec["name"], "for": user.name, "max_role": rec["max_role"], "scopes": rec.get("scopes"), "expires": rec["expires"]})
+    await record_access(hass, "token_added", user=user, item=rec["name"], by=None if user.id == connection.user.id else connection.user, door="portal")
     st.persist()
     out = st.book.public(rec)
     out["token"] = secret
@@ -142,8 +146,8 @@ async def ws_token_create(hass: HomeAssistant, connection: Any, msg: dict[str, A
 
 @websocket_api.websocket_command({vol.Required("type"): "sentinel_link/token_revoke", vol.Required("token_id"): str})
 @websocket_api.require_admin
-@callback
-def ws_token_revoke(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
+@websocket_api.async_response
+async def ws_token_revoke(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
     st = _state(hass)
     rec = st.book.tokens.get(msg["token_id"]) if st else None
     if st is None or rec is None:
@@ -151,6 +155,10 @@ def ws_token_revoke(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -
         return
     st.close_tokens(st.book.revoke(msg["token_id"]))
     st.log(connection.user, rbac.ROLE_ADMIN, "auth:revoke_token", msg["token_id"], "ok", {"name": rec.get("name")})
+    if rec["kind"] == tok.KIND_LONG:
+        owner = await hass.auth.async_get_user(rec["user_id"])
+        await record_access(hass, "token_removed", user=owner, item=rec.get("name"),
+                            by=None if owner is not None and owner.id == connection.user.id else connection.user, door="portal")
     st.persist()
     connection.send_result(msg["id"], {"revoked": True})
 
