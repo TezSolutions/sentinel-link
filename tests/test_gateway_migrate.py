@@ -207,3 +207,15 @@ def test_targets_hook_runs_in_the_event_loop(monkeypatch):
     M.start_targets(hass, None)
     assert [e for e, _ in got] == ["homeassistant_started"]
     assert getattr(got[0][1], "_hass_callback", False), "the STARTED hook must be a @callback"
+
+
+def test_phone_is_linked_only_to_its_own_person():
+    ppl = {"asha": {"user_id": "u1", "device_trackers": ["device_tracker.asha_phone"]},
+           "ravi": {"user_id": "u2", "device_trackers": []},
+           "cook": {"user_id": None, "device_trackers": ["device_tracker.spare"]}}
+    assert M.is_linked(ppl, "u1", ["device_tracker.asha_phone"])
+    assert not M.is_linked(ppl, "u2", ["device_tracker.asha_phone"])     # someone else's phone
+    assert not M.is_linked(ppl, "u2", ["device_tracker.ravi_phone"])     # not linked yet
+    assert not M.is_linked(ppl, "u1", [])
+    assert not M.is_linked(ppl, None, ["device_tracker.spare"])          # a person without a hub user
+    assert not M.is_linked({}, "u1", ["device_tracker.asha_phone"])

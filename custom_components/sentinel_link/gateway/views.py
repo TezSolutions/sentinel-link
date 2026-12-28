@@ -31,6 +31,7 @@ from ..api.core import API_DATA, ApiState
 from . import GW_DATA, GatewayState
 from . import policy as P
 from . import push
+from .migrate import phone_linked
 from .session import GatewaySession
 
 _LOGGER = logging.getLogger(__name__)
@@ -258,6 +259,10 @@ class WebhookProxyView(_GwBase):
         if pending is not None and resp.status == HTTPStatus.OK and _json_object(resp) and pending["relay_url"] != dev.get("relay_url"):
             dev["relay_url"] = pending["relay_url"]
             gs.save()
+        if typ == "get_config" and resp.status == HTTPStatus.OK and _json_object(resp):
+            # The app offers home/away only when the hub has linked this phone to the person who uses it.
+            return web.json_response({**json.loads(resp.body),
+                                      "sentinel_person_linked": phone_linked(hass, webhook_id, user.id)}, headers=_H)
         return resp
 
 
