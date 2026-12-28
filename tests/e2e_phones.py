@@ -133,7 +133,7 @@ async def config(s, base, ph):
 
 
 async def history(web, n=60):
-    return [(e["outcome"], e["device"]) for e in (await web.ok("hub_mgmt/login_list", limit=n))["logins"]]
+    return [(e["outcome"], e["item"]) for e in (await web.ok("hub_mgmt/login_list", limit=n))["logins"]]
 
 
 async def main():
@@ -231,6 +231,10 @@ async def main():
     check("a browser signs in too", (await browser.login("olivia", pw["olivia"], sec))[0] == 200)
     check("an app without the phone's mark signs in too", (await old.login("olivia", pw["olivia"], sec))[0] == 200)
 
+    st, b = await browser.cmd("hub_mgmt/phone_invite", user_id=ids["olivia"])
+    check("a setup code asked for from the internet needs the authenticator code again", st == 403 and b.get("code") == "step_up", (st, b))
+    check("the list of phones does not", (await browser.cmd("hub_mgmt/phones_list"))[0] == 200)
+
     print("== lost phone: removed at home while it is on the internet")
     row = next(p for p in (await owner.ok("hub_mgmt/phones_list"))["phones"] if p["name"] == "Olivia's phone")
     gws = await s.ws_connect(HOME.replace("https", "wss") + L + "/gateway/websocket")
@@ -266,6 +270,9 @@ async def main():
     hist = await history(owner)
     for want in (("phone_added", "Olivia's phone"), ("phone_added", "Rohan's phone"), ("phone_removed", "Olivia's phone"), ("phone_refused", "Olivia's phone")):
         check("history: " + " ".join(want), want in hist, hist)
+    full = (await owner.ok("hub_mgmt/login_list", limit=60))["logins"]
+    check("history keeps phones apart from sign-ins and says who removed one", all(e["kind"] == "access" for e in full if e["outcome"].startswith("phone_"))
+          and next(e for e in full if e["outcome"] == "phone_removed").get("by") is None, [e for e in full if e["outcome"] == "phone_removed"])
     check("setup code from the internet: one entry", sum(o == "setup_code_outside" for o, _ in hist) == 1, hist)
     check("refusals: one entry an hour per phone, plus the refused app sign-in", sum(o == "phone_refused" for o, _ in hist) == 2, hist)
     seen = json.dumps(await owner.ok("hub_mgmt/activity", start=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)), limit=100, kinds=["sign_in"]))
