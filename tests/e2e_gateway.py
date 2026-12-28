@@ -1228,9 +1228,29 @@ async def hs_signin_role_checks(s: aiohttp.ClientSession, lt: dict[str, str]) ->
             "grant_type": "refresh_token", "refresh_token": t.get("refresh_token", ""), "client_id": HS_CLIENT}) as r:
         t2 = await r.json(content_type=None)
     check("refresh returns household_role", t2.get("household_role") == "adult", t2.get("household_role"))
-    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/revoke", data={"token": t2.get("refresh_token", ""),
-                                                                        "client_id": HS_CLIENT}) as r:
-        pass
+    # a removed phone's own session ends with it, and the phone is told why (TEZ-671)
+    st, reg = await rest(s, "POST", "/mobile_app/registrations", t2.get("access_token"), {
+        "app_id": HS_CLIENT, "app_name": "Sentinel", "app_version": "1", "device_name": "P1GW Session Phone",
+        "manufacturer": "T", "model": "T", "os_name": "Android", "os_version": "16", "device_id": "p1gw-session",
+        "supports_encryption": False, "app_data": {"push_websocket_channel": True}})
+    if not check("the signed-in phone registers", st == 201, (st, reg)):
+        return
+    wid = reg["webhook_id"]
+    ws = await GwWs.open(s, t2["access_token"])
+    st, _ = await rest(s, "DELETE", f"/devices/{wid}", lt["owner"])
+    try:
+        await asyncio.wait_for(ws.reader, 5)        # ends when the hub closes the socket
+        closed = True
+    except asyncio.TimeoutError:
+        closed = False
+    check("owner removes the phone: its open channel closes", st == 200 and closed, (st, closed))
+    st, _ = await rest(s, "POST", f"/mobile_app/webhook/{wid}", t2["access_token"], {"type": "get_config"})
+    check("removed phone: its access token is refused", st == 401, st)
+    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/token", data={
+            "grant_type": "refresh_token", "refresh_token": t2["refresh_token"], "client_id": HS_CLIENT}) as r:
+        st, b = r.status, await r.json(content_type=None)
+    check("removed phone: refresh refused, reason phone_removed",
+          st == 400 and b.get("error") == "invalid_grant" and b.get("reason") == "phone_removed", (st, b.get("reason")))
 
 
 def main() -> None:

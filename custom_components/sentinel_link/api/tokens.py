@@ -33,6 +33,8 @@ INVITE_TTL = 600              # phone invite lifetime (TEZ-671: 10 minutes)
 INVITE_BYTES = 18             # 24 base64url characters
 MAX_INVITES = 50
 REFRESH_GRACE = 60            # the previous refresh token still works this long (lost-response retry)
+REMOVED_TTL = 90 * 86400      # how long a removed phone is still told that it was removed (TEZ-671)
+MAX_REMOVED = 200
 MAX_TOKENS_PER_USER = 50
 MAX_CLIENTS = 50
 MAX_REDIRECTS = 10
@@ -170,16 +172,18 @@ class TokenBook:
         self.access: dict[str, dict[str, Any]] = {}      # access (memory only)
         self.codes: dict[str, dict[str, Any]] = {}       # code-hash -> record (memory only)
         self.invites: dict[str, dict[str, Any]] = {}     # phone invite code-hash -> record (memory only, TEZ-671)
+        self.removed: dict[str, dict[str, Any]] = {}     # ended sessions of removed phones, hashes only (persisted)
         self.dirty = False
 
     # ------------------------------------------------------------------ persistence
     def to_dict(self) -> dict[str, Any]:
-        return {"clients": self.clients, "tokens": self.tokens}
+        return {"clients": self.clients, "tokens": self.tokens, "removed": self.removed}
 
     def load(self, data: dict[str, Any] | None) -> None:
         data = data or {}
         self.clients = {k: v for k, v in (data.get("clients") or {}).items() if isinstance(v, dict)}
         self.tokens = {k: v for k, v in (data.get("tokens") or {}).items() if isinstance(v, dict) and v.get("hash")}
+        self.removed = {k: v for k, v in (data.get("removed") or {}).items() if isinstance(v, dict) and v.get("hashes")}
 
     # ------------------------------------------------------------------ clients (OAuth apps)
     def save_client(self, client_id: str, name: str, redirect_uris: list[str]) -> list[str]:
@@ -398,6 +402,28 @@ class TokenBook:
                 gone.append(aid)
         return gone
 
+    def revoke_phone(self, session_id: str, now: float | None = None) -> list[str]:
+        """End the session of a phone that was removed (TEZ-671). Its refresh token stops working; the hashes stay for
+        REMOVED_TTL, so the phone can be told that it was removed instead of being asked to sign in again.
+        Long-lived tokens belong to a person, not to a phone, and are left alone."""
+        rec = self.tokens.get(session_id)
+        if rec is None or rec["kind"] != KIND_REFRESH:
+            return []
+        self.removed[session_id] = {"at": time.time() if now is None else now, "client_id": rec.get("client_id"),
+                                    "hashes": [h for h in (rec["hash"], rec.get("prev_hash")) if h]}
+        while len(self.removed) > MAX_REMOVED:
+            self.removed.pop(min(self.removed, key=lambda k: self.removed[k].get("at") or 0))
+        return self.revoke(session_id)
+
+    def phone_removed(self, refresh_token: str, client_id: str) -> bool:
+        """True only for the holder of the refresh token of a phone that was removed, so ids can't be probed."""
+        p = parse_token(refresh_token)
+        rec = self.removed.get(p[1]) if p and p[0] == KIND_REFRESH else None
+        if rec is None or rec.get("client_id") != client_id:
+            return False
+        h = _hash(p[2])
+        return any(_eq(h, x) for x in rec["hashes"])
+
     def revoke_presented(self, token: str) -> list[str]:
         """RFC 7009: revoke the token the caller holds (any kind), only if its secret is right."""
         p = parse_token(token)
@@ -434,6 +460,9 @@ class TokenBook:
             if self.tokens.pop(t, None) is not None:
                 self.dirty = True
         self.codes = {h: c for h, c in self.codes.items() if c["exp"] > now}
+        for t in [t for t, r in self.removed.items() if (r.get("at") or 0) + REMOVED_TTL <= now]:
+            self.removed.pop(t, None)
+            self.dirty = True
         return dead
 
     # ------------------------------------------------------------------ listing (never returns secrets)

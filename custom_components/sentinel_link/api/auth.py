@@ -98,9 +98,9 @@ class _redirect(web.HTTPFound):
         self.headers["Location"] = uri + ("&" if "?" in uri else "?") + urlencode(params)
 
 
-def _json_err(status: int, error: str, desc: str) -> web.Response:
+def _json_err(status: int, error: str, desc: str, **extra: str) -> web.Response:
     """OAuth2-style error (RFC 6749 section 5.2)."""
-    return web.json_response({"error": error, "error_description": desc}, status=status, headers=_JSON_HEADERS)
+    return web.json_response({"error": error, "error_description": desc, **extra}, status=status, headers=_JSON_HEADERS)
 
 
 async def _form(request: web.Request) -> dict[str, str]:
@@ -376,6 +376,9 @@ class TokenView(HomeAssistantView):
             st.log(user, st.role_for(user), "auth:token", cid, "ok", {"grant": "authorization_code"})
         elif grant == "refresh_token":
             out = st.book.refresh(f.get("refresh_token", ""), cid)
+            if out is None and st.book.phone_removed(f.get("refresh_token", ""), cid):
+                # The phone's own token, so not a guess. The app forgets the hub instead of asking to sign in again (TEZ-671).
+                return _json_err(400, "invalid_grant", "This phone was removed from the hub", reason="phone_removed")
             if out is None:
                 st.throttle.fail(f"ip:{ip}")
                 return _json_err(400, "invalid_grant", "The refresh token is invalid or was revoked")
