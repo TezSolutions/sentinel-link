@@ -33,7 +33,8 @@ def redact(text: str) -> str:
     return _LONG_HEX.sub("***hex***", t)
 
 
-_LEVEL_RE = re.compile(r"^\d{4}-\d\d-\d\d[ T][\d:.]+\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\b")
+# the hub writes the offset too since 2026.11: "2026-12-29 05:24:08.491+05:30 WARNING"
+_LEVEL_RE = re.compile(r"^\d{4}-\d\d-\d\d[ T][\d:.]+(?:[+-]\d\d:?\d\d|Z)?\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\b")
 
 
 def line_level(line: str) -> str | None:

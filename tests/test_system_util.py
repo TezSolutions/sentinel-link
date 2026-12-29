@@ -34,6 +34,8 @@ def test_redact_keeps_normal_text():
 def test_line_level():
     assert su.line_level("2026-10-10 07:51:23.650 WARNING (Main) x") == "WARNING"
     assert su.line_level("2026-10-10T07:51:23 ERROR y") == "ERROR"
+    assert su.line_level("2026-12-29 05:24:08.491+05:30 WARNING (Main) x") == "WARNING"        # hub 2026.11
+    assert su.line_level("2026-12-29 05:24:08.491-0800 ERROR z") == "ERROR"
     assert su.line_level("Traceback (most recent call last):") is None
 
 
