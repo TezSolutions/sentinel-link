@@ -343,6 +343,9 @@ class PushHookView(HomeAssistantView):
             ha_body = None
         if not isinstance(ha_body, dict):
             return web.json_response({"message": "Invalid notification"}, status=400)
+        if not await gs.push_allowed(wid, dev):
+            # Taken and dropped, not refused: an error here would stop the hub's automation before it alerts the others.
+            return web.json_response({}, status=201)
         if not dev.get("relay_url"):
             gs.metrics["push_dropped"] += 1
             gs.log(actor_id=dev.get("user_id"), actor=None, role=None, kind="push", command="notify/relay",
@@ -407,6 +410,13 @@ class MemberView(_GwBase):
     url = f"{GW}/members/{{user_id}}"
     name = "api:sentinel_link:gateway:member"
 
+    def _refused(self, gs: GatewayState, user: Any, member: P.Member, user_id: str, target: Any) -> web.Response | None:
+        why = P.member_change_error(target, user, support=gs.is_support(user_id))
+        if why is None:
+            return None
+        gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="deny", command=f"http:{self.name}", result="denied:unauthorized")
+        return _err(403, "unauthorized", why)
+
     async def put(self, request: web.Request, user_id: str) -> web.Response:
         c = await self._ctx(request, _OWNER)
         if isinstance(c, web.Response):
@@ -415,6 +425,8 @@ class MemberView(_GwBase):
         target = await hass.auth.async_get_user(user_id)
         if target is None or target.system_generated:
             return _err(404, "not_found", "No such user")
+        if (why := self._refused(gs, user, member, user_id, target)) is not None:
+            return why
         try:
             body = await request.json()
         except ValueError:
@@ -433,9 +445,11 @@ class MemberView(_GwBase):
         c = await self._ctx(request, _OWNER)
         if isinstance(c, web.Response):
             return c
-        _hass, gs, user, member, _ = c
+        hass, gs, user, member, _ = c
         if user_id == user.id:
             return _err(409, "self_demotion", "Owners cannot remove their own role here")
+        if (why := self._refused(gs, user, member, user_id, await hass.auth.async_get_user(user_id))) is not None:
+            return why
         gs.set_member(user_id, None)
         gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="gateway/member/remove",
                result="ok")

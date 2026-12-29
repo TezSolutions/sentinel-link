@@ -99,17 +99,35 @@ def pair_qr(node_id: str, host: str, port: int, fp: str, *, fp2: str | None = No
     return q + f"&api={_enc(api)}"
 
 
-def invite_target_error(member: Any, user: Any, by: Any = None) -> str | None:
-    """Why this hub user cannot get a phone invite (from `by`), or None. The code signs in as its person, so only an administrator makes one for an administrator."""
+def invite_target_error(member: Any, user: Any, by: Any, *, support: bool, manages: bool) -> str | None:
+    """Why `by` cannot make a phone setup code for this hub user, or None. The code signs in as its person, so for somebody else it needs the
+    right to manage that account (`manages`, TEZ-1075), and for an administrator an administrator. support: the Tez Solutions support account."""
     if user is None or not getattr(user, "is_active", False):
         return "no active hub user with that id"
     if getattr(user, "system_generated", False):
         return "system users cannot have a phone"
+    if support:
+        return "the support account cannot have a phone"
     if member is None or member.role not in INVITE_ROLES:
         return "only owner, adult, child and guest members can have a phone"
-    if by is not None and getattr(user, "is_admin", False) and not getattr(by, "is_admin", False):
-        return "only an administrator can add a phone for an administrator"
-    return None
+    if user.id == by.id:
+        return None
+    if getattr(user, "is_admin", False):         # nobody "manages" an administrator's account, not even another administrator
+        return None if getattr(by, "is_admin", False) else "only an administrator can add a phone for an administrator"
+    return None if manages else "you can add a phone only for yourself and for people whose account you can manage"
+
+
+def invite_error(hass: Any, gs: Any, target: Any, by: Any) -> str | None:
+    """invite_target_error with what the hub knows about both people. Every door asks here."""
+    api = (hass.data.get("hub_mgmt") or {}).get("user_api")
+    if target is None:
+        manages = False
+    elif hasattr(api, "manages_account"):
+        manages = api.manages_account(by, target)
+    else:                                         # a hub without (or with an older) hub_mgmt
+        manages = bool(getattr(by, "is_admin", False))
+    return invite_target_error(gs.member_for(target) if target else None, target, by,
+                               support=target is not None and gs.is_support(target.id), manages=manages)
 
 
 def advertised(hass: Any) -> dict[str, Any] | None:
@@ -130,7 +148,7 @@ class InviteError(Exception):
 async def make_invite(hass: Any, gs: Any, target: Any, by: Any) -> dict[str, Any]:
     """The "Add phone" code for one person: used by the gateway API and by the portal's Phones page."""
     from ..api import discovery
-    why = invite_target_error(gs.member_for(target) if target else None, target, by)
+    why = invite_error(hass, gs, target, by)
     if why:
         raise InviteError(400, "not_allowed", why)
     ad = advertised(hass)
