@@ -8,7 +8,8 @@ Item:   {ts, kind, key, args, subject{type,id,name,area}, actor{type,id,name}}
 Kinds:  light, switch, door_window, motion, lock, scene, rule, sign_in, hub, other
 Keys:   turned_on, turned_off, opened, closed, locked, unlocked, motion_detected, motion_clear, changed_to (args.value),
         unavailable, scene_activated, rule_ran, script_ran, rule_enabled, rule_disabled, hub_started, hub_stopped,
-        signed_in, sign_in_failed, support_file_downloaded
+        signed_in, sign_in_failed, support_file_downloaded,
+        phone_added, phone_removed, phone_refused, phone_expired, setup_code_outside (args.phone)
 """
 from __future__ import annotations
 
@@ -197,16 +198,22 @@ def _item(ts, kind, key, args, subject, actor, row, dev, info, user) -> dict[str
     return {"ts": iso(ts), "kind": kind, "key": key, "args": args, "subject": subj, "actor": actor, "_t": ts}
 
 
+PHONE_KEYS = ("phone_added", "phone_removed", "phone_refused", "phone_expired", "setup_code_outside")
+
+
 def sign_in_item(e: dict[str, Any]) -> dict[str, Any] | None:
     """A sign-in history entry (login_log, already passed through LoginLog.present for the viewer) as an activity item."""
     try:
         ts = float(e["ts"])
     except (KeyError, TypeError, ValueError):
         return None
-    if e.get("kind") in ("identity", "access"):       # not a sign-in: these are on the Sign-in history page only
+    phone = e.get("kind") == "access" and e.get("outcome") in PHONE_KEYS
+    if e.get("kind") in ("identity", "access") and not phone:       # not a sign-in: these are on the Sign-in history page only
         return None
     if e.get("kind") == "support_bundle":
         key = "support_file_downloaded"
+    elif phone:
+        key = e["outcome"]
     elif e.get("outcome") == "success":
         key = "signed_in"
     else:
@@ -214,6 +221,8 @@ def sign_in_item(e: dict[str, Any]) -> dict[str, Any] | None:
     args: dict[str, Any] = {"door": e.get("door")}
     if e.get("ip"):
         args["address"] = e["ip"]
+    if phone:
+        args["phone"] = (e.get("item") or "Phone") + (f", by {e['by']}" if e.get("by") else "")
     if e.get("outcome") and key == "sign_in_failed":
         args["reason"] = e["outcome"]
     person = {"type": "person", "id": e.get("user_id"), "name": e.get("name")}

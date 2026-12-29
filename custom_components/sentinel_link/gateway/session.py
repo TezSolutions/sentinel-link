@@ -33,6 +33,7 @@ except ImportError:  # pragma: no cover
     from homeassistant.helpers.target import TargetSelectorData as TargetSelection  # type: ignore[assignment]
     from homeassistant.helpers.target import async_extract_referenced_entity_ids
 
+from ..api.tokens import is_phone
 from . import policy as P
 from . import rules as R
 
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 RESUB_DELAY = 0.5      # coalesce a burst of registry updates into one resubscribe
 RECHECK_EVERY = 60.0   # the session re-reads the user, their member entry and their Link session this often
+PHONE_COMMANDS = frozenset({"mobile_app/push_notification_channel", "mobile_app/push_notification_confirm", "unsubscribe_events", "ping"})
 DENIED, HANDLED, PASS = "denied", "handled", "pass"
 
 
@@ -216,6 +218,7 @@ class GatewaySession:
         self.user_name: str | None = None
         self.session_id: str | None = None    # Link refresh session or long-lived token: the device binding
         self.token: dict[str, Any] | None = None
+        self.phone = False                    # opened with the Sentinel app's token
         self.children: dict[int, _Child] = {}
         self._unsubs: list[Callable[[], None]] = []
         self._resub_handle: asyncio.TimerHandle | None = None
@@ -321,7 +324,7 @@ class GatewaySession:
                             result="no_role", session=self.sid)
             return False
         user, rec, _ = res
-        self.member, self.token = member, rec
+        self.member, self.token, self.phone = member, rec, is_phone(rec)
         self.user_id, self.user_name = user.id, user.name
         self.session_id = rec.get("refresh_id") or rec["id"]
         self.scope = Scope(self.hass, member)
@@ -412,6 +415,10 @@ class GatewaySession:
         mid, t = m["id"], m["type"]
         if mid <= conn.last_id:
             conn.async_handle(m)  # HA's own id-reuse error
+            return
+        if self.phone and t not in PHONE_COMMANDS:       # the app uses this socket for direct alerts only (TEZ-1016)
+            self._deny(mid, t, P.UNAUTHORIZED, f"The phone app may not use {t}.")
+            conn.last_id = mid
             return
         cls, err = self.gs.allowlist.decide(member, t)
         if err is not None:

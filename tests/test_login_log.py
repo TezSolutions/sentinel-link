@@ -344,7 +344,7 @@ def test_every_role_that_can_open_the_portal_has_the_logins_capability():
     init = (C / "__init__.py").read_text()
     for role in ('"installer": {', '"homeowner": {'):
         assert '"logins"' in init[init.index(role):init.index(role) + 200]
-    assert '"logins"}' in init[init.index("_ADMIN_CAPS ="):init.index("_ADMIN_CAPS =") + 220]
+    assert '"logins"' in init[init.index("_ADMIN_CAPS ="):init.index("_ADMIN_CAPS =") + 220]
 
 
 def test_portal_blocks_the_internal_note_command_from_browsers():
@@ -383,3 +383,12 @@ def test_access_entries_are_not_failed_sign_ins():
     for i, o in enumerate(("token_added", "token_removed", "token_expired", "phone_refused") * 3):
         assert lg.append(now=T0 + i, **mk(outcome=o), kind="access", item="x")["outcome"] == o
     assert not any("failed_burst" in e["flags"] for e in lg.entries) and lg.known_ips == {}
+
+
+def test_phone_entries():
+    lg = L.LoginLog()
+    for i, out in enumerate(("phone_added", "phone_removed", "phone_refused", "phone_expired", "setup_code_outside")):
+        e = lg.append(now=T0 + i, **mk(outcome=out, door="link_app"), kind="access", item="Amy's phone")
+        assert e["outcome"] == out and (e["kind"], e["item"]) == ("access", "Amy's phone") and out not in L.FAILED
+    assert lg.verify()["ok"]
+    assert L.device_label("Mozilla/5.0 (Linux; Android 16; wv) Chrome/140.0 HomeSentinel/1.0.0 SentinelPhone/" + "a" * 32) == "Sentinel app on Android"

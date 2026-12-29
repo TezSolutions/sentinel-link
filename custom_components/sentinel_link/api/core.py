@@ -210,8 +210,18 @@ class ApiState:
                     pass
                 self.subscribers.pop(sid, None)
 
+    async def _end_idle_phones(self) -> None:
+        """A phone nobody used for 90 days is signed out (TEZ-1016). It stays in the list of phones until somebody removes it
+        or its person signs in on it again; the portal session opened in its app ends too."""
+        gs = self.hass.data.get("sentinel_link_gateway")
+        for rec in self.book.idle_phones():
+            self.close_tokens(self.book.revoke(rec["id"]))
+            if gs is not None:
+                await gs.phone_expired(rec["id"], rec["user_id"])
+
     async def _sweep(self, _now: Any = None) -> None:
         """Every minute: expire tokens, revoke those of removed/disabled users, close their streams, flush to disk."""
+        await self._end_idle_phones()
         self.book.purge()
         gone, self.book.expired = self.book.expired, []
         try:

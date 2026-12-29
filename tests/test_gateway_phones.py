@@ -102,3 +102,13 @@ def test_remote_host_file(tmp_path):
     f.write_bytes(b"\xff\xfe")
     assert phones.read_remote_host(str(f)) is None
     assert "&r=villa.home.tezsolutions.in&c=" in phones.pair_qr("a", "h", 443, PIN, remote="villa.home.tezsolutions.in", code="q")
+
+
+def test_portal_mark_same_vector_as_the_app():
+    # Home Sentinel PortalTest.clientMarks
+    assert phones.portal_mark("ab" * 32) == "5f466b01a3a9ba71f90e68478aaa3092"
+    assert phones.portal_mark("ab" * 32) != phones.portal_mark("ac" * 32)
+
+
+def test_the_token_book_knows_the_app_by_its_client_id():
+    assert T.PHONE_CLIENT_ID == phones.HS_CLIENT_ID

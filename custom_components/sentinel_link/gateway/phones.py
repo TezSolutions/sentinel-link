@@ -47,6 +47,13 @@ def session_proof_ok(push_key: str, access_token: str, proof: Any) -> bool:
     return isinstance(proof, str) and hmac.compare_digest(session_proof(push_key, access_token).encode(), proof.encode())
 
 
+def portal_mark(webhook_id: str) -> str:
+    """How the portal page inside the app names its phone: ``SentinelPhone/<mark>`` in the web view's user agent. It is made
+    from the phone's webhook id, which only the hub and that phone know, and says nothing about it. It is no proof and
+    opens nothing: it only decides which portal sessions end with the phone. Same vector as the app's PortalTest."""
+    return hashlib.sha256(b"sentinel-portal-phone:" + webhook_id.encode()).hexdigest()[:32]
+
+
 def may_register(book: Any, rec: dict[str, Any]) -> bool:
     """False for a session that was started with Google or Apple."""
     session = book.tokens.get(rec.get("refresh_id") or "") or {}
@@ -112,10 +119,36 @@ def advertised(hass: Any) -> dict[str, Any] | None:
     return {"node_id": ad.node_id, "host": ad.addrs[0], "port": discovery.PORT, "fp": ad.fp, "fp2": getattr(ad, "fp2", None)}
 
 
+class InviteError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status, self.code = status, code
+
+
+async def make_invite(hass: Any, gs: Any, target: Any, by: Any) -> dict[str, Any]:
+    """The "Add phone" code for one person: used by the gateway API and by the portal's Phones page."""
+    from ..api import discovery
+    why = invite_target_error(gs.member_for(target) if target else None, target)
+    if why:
+        raise InviteError(400, "not_allowed", why)
+    ad = advertised(hass)
+    if ad is None:
+        raise InviteError(409, "not_advertised", "The hub is not advertising on the LAN yet (no address or key): try again in a minute")
+    ensure_client(gs.api.book)
+    code, exp = gs.api.book.new_invite(target.id, by.id)
+    # read at each invite, so turning the remote route on or off needs no hub restart
+    remote = await hass.async_add_executor_job(read_remote_host, hass.config.path(REMOTE_HOST_FILE))
+    member = gs.member_for(by)
+    gs.log(actor_id=by.id, actor=by.name, role=member.role if member else None, kind="admin", command="gateway/phones/invites",
+           result="ok", detail={"user_id": target.id})
+    return {"user_id": target.id, "expires_at": exp, "expires_in": int(exp - time.time()),
+            "qr": pair_qr(ad["node_id"], ad["host"], ad["port"], ad["fp"], fp2=ad["fp2"], remote=remote, code=code),
+            "short_pin": discovery.short_pin(ad["fp"]), "host": ad["host"]}
+
+
 def _views() -> list[type]:
     from aiohttp import web
 
-    from ..api import discovery
     from .views import _GwBase, _err, _H, _read
 
     class PhoneInvitesView(_GwBase):
@@ -136,23 +169,9 @@ def _views() -> list[type]:
             if not isinstance(b, dict) or not isinstance(b.get("user_id"), str):
                 return _err(400, "invalid_body", "Body must be {\"user_id\": \"...\"}")
             target = await hass.auth.async_get_user(b["user_id"])
-            why = invite_target_error(gs.member_for(target) if target else None, target)
-            if why:
-                return _err(400, "not_allowed", why)
-            ad = advertised(hass)
-            if ad is None:
-                return _err(409, "not_advertised", "The hub is not advertising on the LAN yet (no address or key): try again in a minute")
-            st = gs.api
-            ensure_client(st.book)
-            code, exp = st.book.new_invite(target.id, user.id)
-            # read at each invite, so turning the remote route on or off needs no hub restart
-            remote = await hass.async_add_executor_job(read_remote_host, hass.config.path(REMOTE_HOST_FILE))
-            gs.log(actor_id=user.id, actor=user.name, role=_member.role, kind="admin", command="gateway/phones/invites",
-                   result="ok", detail={"user_id": target.id})
-            return web.json_response({
-                "user_id": target.id, "expires_at": exp, "expires_in": int(exp - time.time()),
-                "qr": pair_qr(ad["node_id"], ad["host"], ad["port"], ad["fp"], fp2=ad["fp2"], remote=remote, code=code),
-                "short_pin": discovery.short_pin(ad["fp"]), "host": ad["host"],
-            }, headers=_H)
+            try:
+                return web.json_response(await make_invite(hass, gs, target, user), headers=_H)
+            except InviteError as e:
+                return _err(e.status, e.code, str(e))
 
     return [PhoneInvitesView]
