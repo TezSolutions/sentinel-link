@@ -93,7 +93,7 @@ class _GwBase(HomeAssistantView):
         st, gs = g
         h = request.headers.get("Authorization", "")
         token = h[7:].strip() if h[:7].lower() == "bearer " else None
-        auth = await st.authenticate(token) if token else None
+        auth = await st.authenticate(token, request) if token else None
         if auth is None:
             return _err(401, "unauthorized", "Missing, invalid, expired or revoked Sentinel Link token")
         user, rec, _ = auth

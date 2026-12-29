@@ -107,7 +107,7 @@ async def main():
             ok("hub door success recorded", find(username="e2elginst", door="hub", outcome="success"), mine[:5])
             ok("hub door wrong password recorded", find(username="e2elginst", door="hub", outcome="wrong_password"), mine[:6])
             ok("unknown account recorded without the typed name", any(e["outcome"] == "wrong_password" and e["username"] is None for e in rows) and not any("e2elg-nobody" in json.dumps(e) for e in rows))
-            ok("entries carry address and short device", all(e.get("ip") for e in mine) and all(len(e.get("device", "")) <= 60 for e in mine), mine[:2])
+            ok("entries carry address and short device", all(e.get("ip") for e in mine if e["kind"] == "signin") and all(len(e.get("device", "")) <= 60 for e in mine), mine[:2])
             bridge = [e["ip"] for e in find(door="portal") if (e["ip"] or "").startswith("172.")]
             if bridge:   # Docker's userland proxy hides LAN/VPN source addresses from the portal; only Caddy-forwarded visitors keep theirs
                 print("WARN portal sign-ins from LAN/VPN show the Docker bridge address", bridge[:1])
@@ -139,7 +139,7 @@ async def main():
             # ---------------------------------------------------------------- the vendor is visible but masked
             d = await pws(adm, type="hub_mgmt/login_list", limit=1000, user="tez-solutions-support")
             sup = d["result"]["logins"] if d.get("ok") else []
-            ok("support entries (if any) are masked", all(e["name"] == "Tez Solutions support" and e["username"] == "tez-solutions-support" and e["user_id"] is None and "support" in e["flags"] for e in sup), sup[:1])
+            ok("support entries (if any) are masked", all(e["name"] == "Tez Solutions support" and e["username"] == "tez-solutions-support" and e["user_id"] is None and "support" in e["flags"] for e in sup if e["outcome"] == "success"), sup[:1])
             ordinary = any(u["username"] == "tez-admin" and u.get("role") != "superadmin" for u in users)   # tez-home has a normal user with that name
             if ordinary:
                 print("SKIP vendor-name check: an ordinary user is called tez-admin on this node")
@@ -148,7 +148,7 @@ async def main():
 
             # ---------------------------------------------------------------- REST API
             async def mint(name, scopes):
-                d = await pws(adm, type="sentinel_link/token_create", user_id=admin_id, name="e2elg " + name, scopes=scopes)
+                d = await pws(adm, type="sentinel_link/token_create", user_id=admin_id, name="e2elg " + name, max_role="admin" if scopes else "manager", scopes=scopes)
                 if d.get("ok"):
                     tokens.append(d["result"]["id"])
                 return d
@@ -199,7 +199,7 @@ async def main():
             ok("repeated failures raise a flag", fl and any("failed_burst" in e["flags"] and e["username"] == "e2elginst" for e in fl["logins"]), fl and fl["logins"][:2])
 
             # ---------------------------------------------------------------- realtime (admin token sees everybody; installer token only its own)
-            ti = await pws(adm, type="sentinel_link/token_create", user_id=created.get("e2elginst"), name="e2elg inst", scopes=[])
+            ti = await pws(adm, type="sentinel_link/token_create", user_id=created.get("e2elginst"), name="e2elg inst", max_role="viewer", scopes=[])
             if ti.get("ok"):
                 tokens.append(ti["result"]["id"])
             ok("installer token minted", ti.get("ok"), ti)

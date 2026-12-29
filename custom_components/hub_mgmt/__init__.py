@@ -43,7 +43,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from . import logins as logins_cmds
 from . import agent, user_api, activity, agenda, areas, automations, debug, energy, entities, integrations, media, notices, places, scenes, setup, system, training, user_util, users, vdevices, templates, vision
-from . import discovery_util, flow_text_util, home, home_util, signin
+from . import discovery_util, flow_text_util, home, home_util, service_tokens, signin
 
 DOMAIN = "hub_mgmt"
 CONF_ALLOWED = "allowed_users"
@@ -103,7 +103,7 @@ CAPS = {
 ADMIN_ROLES = ("admin", "superadmin")
 # Commands newer than the first portal release, so the portal can hide what an older node cannot do (UI hint only)
 FEATURES = ("integ_diagnostics", "usb_scan", "agent_scope", "automation_inventory", "automation_editor", "routines", "runs",
-            "rule_templates", "virtual_devices", "scene_preview", "scene_adopt", "code_view", "signin_methods")
+            "rule_templates", "virtual_devices", "scene_preview", "scene_adopt", "code_view", "signin_methods", "service_tokens")
 # which target roles a caller may assign / remove / reset ("user" = no role)
 MANAGEABLE = {
     "superadmin": {"user", *STORED_ROLES},
@@ -206,7 +206,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.data[DOMAIN] = state
     from .user_api import UserApi
     state["user_api"] = UserApi(hass)   # called in-process by the Link API (/users); same rules as the portal
-    from .login_service import LoginService, end_start_gap_sessions, install_flow_hook
+    from .login_service import LoginService, end_start_gap_sessions, install_flow_hook, only_known_people
+    only_known_people(hass)
     logins = LoginService(hass)
     logins.node = hass.config.location_name or ""
     await logins.async_load()
@@ -285,7 +286,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         websocket_api.async_register_command(hass, cmd)
     for cmd in (*training.COMMANDS, *entities.COMMANDS, *areas.COMMANDS, *users.COMMANDS, *integrations.COMMANDS, *scenes.COMMANDS, *system.COMMANDS, *setup.COMMANDS, *debug.COMMANDS, *logins_cmds.COMMANDS, *agent.COMMANDS, *home.COMMANDS,
                 *activity.COMMANDS, *notices.COMMANDS, *automations.COMMANDS, *vdevices.COMMANDS, *templates.COMMANDS,
-                *energy.COMMANDS, *places.COMMANDS, *agenda.COMMANDS, *media.COMMANDS, *signin.COMMANDS, *vision.COMMANDS):
+                *energy.COMMANDS, *places.COMMANDS, *agenda.COMMANDS, *media.COMMANDS, *signin.COMMANDS, *service_tokens.COMMANDS, *vision.COMMANDS):
         websocket_api.async_register_command(hass, cmd)
     agent.async_setup_exposure_sync(hass)      # Sentinel Agent: HA exposure = union of the roles, after every start
 
@@ -754,6 +755,7 @@ def ws_whoami(hass, connection, msg):
             "trainer": training._is_trainer(hass, connection.user),
             "caps": sorted(CAPS.get(_role(hass, connection.user), ())),
             "features": list(FEATURES),
+            "local_only": bool(connection.user.local_only),     # the portal keeps such an account out from the internet (TEZ-1054)
         },
     )
 

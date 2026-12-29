@@ -221,6 +221,36 @@ async def ws_mfa_disable(hass, connection, msg):
     connection.send_result(msg["id"], {"ok": True, "signed_out": n})
 
 
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/step_up", vol.Required("code"): str})
+@websocket_api.async_response
+@_profile
+async def ws_step_up(hass, connection, msg):
+    """The authenticator code again, before the portal does something risky for a session on the internet (TEZ-1017). Only the portal
+    itself sends this; it keeps the result with the session. Shares its limit with the other code checks of the same person."""
+    u = connection.user
+    mod = _totp(hass)
+    if mod is None or not await _mfa_on(hass, u):
+        connection.send_error(msg["id"], "not_on", "Two-step sign-in is not on")
+        return
+    try:
+        code = uu.clean_code(msg["code"])
+    except uu.Bad as err:
+        return _bad(connection, msg, err)
+    key = "mfa:" + u.id
+    w = THROTTLE.wait(key)
+    if w:
+        connection.send_error(msg["id"], "throttled", f"Too many wrong codes. Try again in {w // 60 + 1} min.")
+        return
+    if not await mod.async_validate(u.id, {"code": code}):
+        THROTTLE.fail(key)
+        _audit(hass, u, "step_up_failed", u.id, "denied")
+        connection.send_error(msg["id"], "wrong_code", "That code is not right.")
+        return
+    THROTTLE.ok(key)
+    _audit(hass, u, "step_up", u.id, "ok")
+    connection.send_result(msg["id"], {"ok": True})
+
+
 # ------------------------------------------------------------------ own sessions
 def _sessions_of(hass, user, current_id):
     out = []
@@ -371,6 +401,6 @@ async def ws_user_session_revoke(hass, connection, msg):
     connection.send_result(msg["id"], {"ok": True})
 
 
-COMMANDS = (ws_profile, ws_profile_update, ws_profile_password, ws_mfa_start, ws_mfa_confirm, ws_mfa_disable,
+COMMANDS = (ws_profile, ws_profile_update, ws_profile_password, ws_mfa_start, ws_mfa_confirm, ws_mfa_disable, ws_step_up,
             ws_my_sessions, ws_my_session_revoke, ws_my_sessions_revoke_others,
             ws_user_detail, ws_user_rename, ws_user_set_active, ws_user_mfa_reset, ws_user_signout, ws_user_session_revoke)

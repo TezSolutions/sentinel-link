@@ -167,9 +167,11 @@ class ApiState:
         return gs is not None and gs.member_for(user) is not None
 
     # ------------------------------------------------------------------ Link credentials
-    async def authenticate(self, token: str) -> tuple[Any, dict[str, Any], str | None] | None:
+    async def authenticate(self, token: str, request: Any) -> tuple[Any, dict[str, Any], str | None] | None:
         """Validate a Link bearer token -> (hub user, token record, effective role). Users and roles are read
-        LIVE from the hub, so removing/disabling a user or changing a role takes effect on the next call."""
+        LIVE from the hub, so removing/disabling a user or changing a role takes effect on the next call.
+        The app session of a site-only account is worth nothing from the internet, as with the hub's own sessions, and works again
+        on the site (TEZ-971). So is a service token of such an account, unless it was made before that rule: those keep working."""
         rec = self.book.authenticate(token)
         if rec is None:
             return None
@@ -178,6 +180,10 @@ class ApiState:
             self.close_tokens(self.book.revoke_user(rec["user_id"]))
             self.persist()
             return None
+        if tok.follows_site_rule(rec):
+            from .auth import _outside, site_only
+            if site_only(user, _outside(request)):
+                return None
         return user, rec, self.role_for(user, rec.get("max_role"))
 
     @callback
@@ -207,11 +213,16 @@ class ApiState:
     async def _sweep(self, _now: Any = None) -> None:
         """Every minute: expire tokens, revoke those of removed/disabled users, close their streams, flush to disk."""
         self.book.purge()
+        gone, self.book.expired = self.book.expired, []
         try:
             await self.cloud.check_admin()
         except Exception:  # noqa: BLE001
             _LOGGER.debug("cloud admin check failed", exc_info=True)
         users = {u.id: u for u in await self.hass.auth.async_get_users()}
+        if gone:
+            from .auth import record_access
+            for t in gone:
+                await record_access(self.hass, "token_expired", user=users.get(t["user_id"]), item=t["name"])
         owners = {r["user_id"] for r in list(self.book.tokens.values()) + list(self.book.access.values())}
         for uid in owners:
             u = users.get(uid)

@@ -111,39 +111,82 @@ def test_removing_client_revokes_everything():
 
 
 # ---------------------------------------------------------------- long-lived tokens
-def test_long_lived_default_never_expires_and_authenticates():
+def test_long_lived_ends_after_a_year_by_default():
     b = T.TokenBook()
-    rec, tok = b.create_long_lived("u1", "Wall panel")
-    assert rec["expires"] is None and tok.startswith("sll_")
-    assert b.authenticate(tok, now=10 ** 11)["user_id"] == "u1"                         # ~3000 years later
-    assert b.authenticate(tok + "x") is None and b.authenticate("sll_nope") is None
-    assert b.authenticate(tok.replace("sll_", "sla_")) is None
+    rec, tok = b.create_long_lived("u1", "Wall panel", max_role="operator", now=1000)
+    assert rec["expires"] == 1000 + 365 * 86400 and tok.startswith("sll_")
+    assert b.authenticate(tok, now=1000 + 364 * 86400)["user_id"] == "u1"
+    assert b.authenticate(tok, now=1000 + 366 * 86400) is None
+    assert b.authenticate(tok + "x", now=1001) is None and b.authenticate("sll_nope") is None
+    assert b.authenticate(tok.replace("sll_", "sla_"), now=1001) is None
 
 
-def test_long_lived_optional_expiry_and_cap_validation():
+def test_long_lived_needs_an_end_and_a_limit():
     b = T.TokenBook()
     rec, tok = b.create_long_lived("u1", "Temp", expires_in_days=1, max_role="viewer", now=1000)
     assert rec["max_role"] == "viewer"
     assert b.authenticate(tok, now=1000 + 86400 + 1) is None
-    for bad in ({"name": ""}, {"name": "x", "expires_in_days": 0}, {"name": "x", "expires_in_days": True},
-                {"name": "x", "max_role": "admin"}, {"name": "x", "max_role": "root"}):
-        r, e = b.create_long_lived("u1", **bad)
-        assert r is None and e
+    good = {"name": "x", "max_role": "viewer"}
+    assert b.create_long_lived("u1", **good)[0]
+    for bad in ({"name": ""}, {"expires_in_days": 0}, {"expires_in_days": True}, {"expires_in_days": 366}, {"expires_in_days": "30"},
+                {"max_role": None}, {"max_role": ""}, {"max_role": "admin"}, {"max_role": "root"}):
+        r, e = b.create_long_lived("u1", **{**good, **bad})
+        assert r is None and e, bad
+
+
+def test_admin_limit_only_for_a_token_made_to_manage_users():
+    b = T.TokenBook()
+    assert b.create_long_lived("u1", "x", max_role="admin")[0] is None
+    assert b.create_long_lived("u1", "x", max_role="admin", scopes=["users:write"])[0]["max_role"] == "admin"
+
+
+def test_custom_role_can_be_the_limit_for_its_own_user_only():
+    b = T.TokenBook()
+    assert b.create_long_lived("u1", "x", max_role="cleaner", own_role="cleaner")[0]["max_role"] == "cleaner"
+    assert b.create_long_lived("u1", "x", max_role="cleaner", own_role="gardener")[0] is None
+    assert b.create_long_lived("u1", "x", max_role="cleaner")[0] is None
+    assert T.effective_role("cleaner", "cleaner") == "cleaner"
+    assert T.effective_role("cleaner", "gardener") is None and T.effective_role("admin", "cleaner") is None
+
+
+def test_old_tokens_keep_working_and_are_marked():
+    b = T.TokenBook()
+    rec, tok = b.create_long_lived("u1", "old panel", max_role="operator", now=1000)
+    d = json.loads(json.dumps(b.to_dict()))
+    for r in (d["tokens"].values() if isinstance(d["tokens"], dict) else d["tokens"]):
+        r.update(expires=None, max_role=None)                                           # as they were made before TEZ-1017
+    b2 = T.TokenBook()
+    b2.load(d)
+    assert b2.authenticate(tok, now=10 ** 11)["user_id"] == "u1"
+    assert b2.list()[0]["old_rules"] == ["no_end_date", "no_role_limit"]
+    assert b.list()[0]["old_rules"] == []
+    b3 = book_with_app()
+    b3.issue_session("u1", "com.acme.app")
+    assert b3.list()[0]["old_rules"] == []                                              # an app session is not a service token
+
+
+def test_a_token_that_ran_out_is_kept_for_the_history():
+    b = T.TokenBook()
+    b.create_long_lived("u1", "panel", expires_in_days=1, max_role="viewer", now=1000)
+    b.purge(now=1000 + 86399)
+    assert b.expired == []
+    b.purge(now=1000 + 86401)
+    assert [r["name"] for r in b.expired] == ["panel"] and "hash" not in b.expired[0] and not b.tokens
 
 
 def test_per_user_token_limit():
     b = T.TokenBook()
     for i in range(T.MAX_TOKENS_PER_USER):
-        assert b.create_long_lived("u1", f"t{i}")[0]
-    assert b.create_long_lived("u1", "one more")[0] is None
-    assert b.create_long_lived("u2", "other user")[0]
+        assert b.create_long_lived("u1", f"t{i}", max_role="viewer")[0]
+    assert b.create_long_lived("u1", "one more", max_role="viewer")[0] is None
+    assert b.create_long_lived("u2", "other user", max_role="viewer")[0]
 
 
 def test_revoke_user_and_presented_revoke():
     b = book_with_app()
-    _, t1 = b.create_long_lived("u1", "a")
+    _, t1 = b.create_long_lived("u1", "a", max_role="operator")
     s = b.issue_session("u1", "com.acme.app")
-    _, t2 = b.create_long_lived("u2", "b")
+    _, t2 = b.create_long_lived("u2", "b", max_role="operator")
     assert b.revoke_presented("sll_aaaaaaaaaaaa.zzzzzzzzzzzzzzzzzzzzzzzz") == []        # wrong secret revokes nothing
     assert b.revoke_presented(t2)
     assert b.authenticate(t2) is None
@@ -176,7 +219,7 @@ def test_removed_phone_is_told_so_and_its_session_is_over():
 
 def test_revoke_phone_leaves_other_sessions_and_long_lived_tokens():
     b = book_with_app()
-    rec, tok = b.create_long_lived("u1", "script")
+    rec, tok = b.create_long_lived("u1", "script", max_role="operator")
     keep, end = b.issue_session("u1", "com.acme.app"), b.issue_session("u1", "com.acme.app")
     assert b.revoke_phone(rec["id"]) == [] and b.revoke_phone("") == []
     assert b.authenticate(tok) and not b.removed
@@ -196,7 +239,7 @@ def test_removed_phones_are_bounded():
 
 def test_only_hashes_are_stored_or_listed():
     b = book_with_app()
-    rec, tok = b.create_long_lived("u1", "Panel")
+    rec, tok = b.create_long_lived("u1", "Panel", max_role="operator")
     s = b.issue_session("u1", "com.acme.app")
     blob = json.dumps(b.to_dict()) + json.dumps(b.list())
     for secret in (tok.split(".", 1)[1], s["refresh_token"].split(".", 1)[1], s["access_token"].split(".", 1)[1]):
@@ -206,7 +249,7 @@ def test_only_hashes_are_stored_or_listed():
 
 def test_persistence_roundtrip_keeps_tokens_not_access():
     b = book_with_app()
-    _, tok = b.create_long_lived("u1", "Panel")
+    _, tok = b.create_long_lived("u1", "Panel", max_role="operator")
     s = b.issue_session("u1", "com.acme.app")
     b2 = T.TokenBook()
     b2.load(json.loads(json.dumps(b.to_dict())))
@@ -231,26 +274,83 @@ def test_throttle_locks_and_expires():
     assert not t.fail("u", 62) and not t.fail("u", 63)
 
 
+def guess(t, ip, user, n, outside=True, now=0.0):
+    for i in range(n):
+        for k in T.password_keys(ip, user, outside):
+            t.fail(k, now + i)
+        if outside:
+            t.note_guess(user, now + i)
+
+
+def shut(t, ip, user, outside, now=100.0):
+    return any(t.locked(k, now) for k in T.password_keys(ip, user, outside))
+
+
+def test_a_stranger_cannot_lock_a_person_out():
+    t = T.Throttle()
+    guess(t, "203.0.113.7", "nora", 5)
+    assert shut(t, "203.0.113.7", "nora", True)
+    assert not shut(t, "198.51.100.1", "nora", True)                                    # nora on her phone, elsewhere
+    assert not shut(t, "192.168.1.20", "nora", False)                                   # nora at home
+    for i in range(60):                                                                # the same from sixty addresses
+        guess(t, f"198.18.0.{i}", "nora", 5)
+    assert not shut(t, "198.51.100.1", "nora", True) and not shut(t, "192.168.1.20", "nora", False)
+
+
+def test_many_guesses_slow_the_answers_down_but_not_for_ever():
+    t = T.Throttle()
+    assert t.delay("nora", 0) == 0
+    guess(t, "203.0.113.7", "nora", 9)
+    assert t.delay("nora", 100) == 0
+    guess(t, "203.0.113.8", "nora", 1)
+    assert t.delay("nora", 100) == 0.5
+    guess(t, "203.0.113.9", "nora", 500)
+    assert t.delay("nora", 510) == 5.0 and t.delay("tina", 510) == 0
+    assert t.delay("nora", 510 + 601) == 0
+
+
+def test_one_address_on_many_names_is_shut_out():
+    t = T.Throttle()
+    for i in range(20):
+        guess(t, "203.0.113.7", f"user{i}", 1)
+    assert shut(t, "203.0.113.7", "nora", True) and not shut(t, "203.0.113.8", "nora", True)
+
+
+def test_an_ipv6_customer_is_one_address():
+    assert T.password_keys("2001:db8:1:2::1", "n", True) == T.password_keys("2001:db8:1:2:ffff::9", "n", True)
+    assert T.password_keys("2001:db8:1:2::1", "n", True) != T.password_keys("2001:db8:1:3::1", "n", True)
+    assert T.net_key("::ffff:203.0.113.7") == "203.0.113.7" and T.net_key("junk") == "?"
+
+
+def test_codes_do_lock_the_code_step_and_only_from_that_side():
+    t = T.Throttle()
+    for i in range(10):
+        for k in T.code_keys(f"203.0.113.{i}", "uid", True):
+            t.fail(k, i)
+    assert any(t.locked(k, 20) for k in T.code_keys("198.51.100.1", "uid", True))
+    assert not any(t.locked(k, 20) for k in T.code_keys("192.168.1.20", "uid", False))
+
+
 # ---------------------------------------------------------------- scopes (users:write / users:password)
 def test_token_has_no_scopes_by_default():
-    rec, _tok = book_with_app().create_long_lived("u1", "panel")
+    rec, _tok = book_with_app().create_long_lived("u1", "panel", max_role="operator")
     assert rec["scopes"] == [] and T.TokenBook.public(rec)["scopes"] == []
 
 
 def test_scopes_are_stored_sorted_and_deduplicated():
-    rec, _t = book_with_app().create_long_lived("u1", "cloud", scopes=["users:write", "users:password", "users:write"])
+    rec, _t = book_with_app().create_long_lived("u1", "cloud", scopes=["users:write", "users:password", "users:write"], max_role="admin")
     assert rec["scopes"] == ["users:password", "users:write"]
 
 
 @pytest.mark.parametrize("bad", [["admin"], ["users:*"], ["users:write", "root"]])
 def test_unknown_scope_refused(bad):
-    rec, errs = book_with_app().create_long_lived("u1", "x", scopes=bad)
+    rec, errs = book_with_app().create_long_lived("u1", "x", scopes=bad, max_role="admin")
     assert rec is None and any("scopes" in e for e in errs)
 
 
 def test_scopes_survive_persistence_and_authenticate():
     b = book_with_app()
-    rec, tok = b.create_long_lived("u1", "cloud", scopes=["users:write"])
+    rec, tok = b.create_long_lived("u1", "cloud", scopes=["users:write"], max_role="admin")
     b2 = T.TokenBook(); b2.load(json.loads(json.dumps(b.to_dict())))
     got = b2.authenticate(tok)
     assert got and got["scopes"] == ["users:write"]

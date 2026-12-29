@@ -89,7 +89,8 @@ class LoginService:
 
     # ------------------------------------------------------------------ recording
     async def record(self, *, user=None, username: str | None = None, door: str, outcome: str, ip: str | None = None,
-                     ua: str | None = None, kind: str = "signin", method: str | None = None) -> dict[str, Any] | None:
+                     ua: str | None = None, kind: str = "signin", method: str | None = None, item: str | None = None,
+                     by: str | None = None) -> dict[str, Any] | None:
         try:
             from . import _ha_username
             if user is None and username:
@@ -99,7 +100,7 @@ class LoginService:
             else:
                 uname, name, role, uid = None, ll.UNKNOWN_NAME, None, None     # what was typed is not stored for unknown accounts
             e = self.log.append(kind=kind, user_id=uid, username=uname, name=name, role=role, door=door, outcome=outcome,
-                                ip=(ip or None), device=ll.device_label(ua), method=method)
+                                ip=(ip or None), device=ll.device_label(ua), method=method, item=item, by=by)
             self.log.prune()
             self._save()
             self._announce(e)
@@ -213,6 +214,28 @@ async def lacks_second_step(request, step: str | None, response) -> bool:
         return json.loads(response.body).get("type") not in ("form", "abort")
     except Exception:  # noqa: BLE001
         return True
+
+
+def only_known_people(hass) -> None:
+    """A sign-in never creates a person (TEZ-1017).
+
+    When the hub finds a password right but no person for it, it makes one, in the ADMINISTRATOR group.  That happened to somebody who was removed
+    in the 0.2 s in which their password was being checked: they came back as an administrator.  Here people are only made on purpose (Users page, Link
+    API, set-up), so a sign-in with credentials the hub does not know yet is refused.  Other ways to sign in than a password are left alone."""
+    import homeassistant.auth as ha_auth
+    auth = hass.auth
+    if getattr(auth.async_get_or_create_user, "only_known_people", False):
+        return
+    orig, refuse = auth.async_get_or_create_user, getattr(ha_auth, "DuplicateCredentialsError", ValueError)    # the hub answers the first with "Sign in again"
+
+    async def get_user(credentials):
+        if credentials.is_new and credentials.auth_provider_type == "homeassistant":
+            _LOGGER.warning("Refused a sign-in for an account that no longer exists")
+            raise refuse("This account no longer exists")
+        return await orig(credentials)
+
+    get_user.only_known_people = True
+    auth.async_get_or_create_user = get_user
 
 
 START_GAP_S = 15 * 60        # longer than a hub start, and than the 10 minutes a one-time code can wait before it is used

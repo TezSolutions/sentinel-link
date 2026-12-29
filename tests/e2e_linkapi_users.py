@@ -75,16 +75,19 @@ async def main():
             vendor_id = None
 
             async def mint(name, scopes, user_id=admin_id):
-                d = await pws(adm, type="sentinel_link/token_create", user_id=user_id, name="e2eul " + name, scopes=scopes)
+                d = await pws(adm, type="sentinel_link/token_create", user_id=user_id, name="e2eul " + name, max_role="admin" if scopes else "manager", scopes=scopes)
                 if d.get("ok"):
                     tokens.append(d["result"]["id"])
                 return d
 
-            t_none, t_w, t_wp = (await mint("none", []), await mint("write", ["users:write"]), await mint("write+pw", ["users:write", "users:password"]))
+            t_none = await mint("none", ["cloud:manage"])       # an admin limit needs a scope (TEZ-1017); this one gives nothing on /users
+            t_w, t_wp = await mint("write", ["users:write"]), await mint("write+pw", ["users:write", "users:password"])
             ok("tokens minted via portal", all(d.get("ok") for d in (t_none, t_w, t_wp)), (t_none, t_w, t_wp))
             ok("token record lists its scopes", t_wp["result"].get("scopes") == ["users:password", "users:write"], t_wp["result"])
-            ok("token without scopes has none", t_none["result"].get("scopes") == [], t_none["result"])
-            bad = await pws(adm, type="sentinel_link/token_create", user_id=admin_id, name="e2eul bad", scopes=["admin"])
+            ok("the other token has no users scope", t_none["result"].get("scopes") == ["cloud:manage"], t_none["result"])
+            r = await pws(adm, type="sentinel_link/token_create", user_id=admin_id, name="e2eul nolimit")
+            ok("a token without a role limit is refused", not r.get("ok"), r)
+            bad = await pws(adm, type="sentinel_link/token_create", user_id=admin_id, name="e2eul bad", max_role="admin", scopes=["admin"])
             ok("unknown scope refused", not bad.get("ok"), bad)
             A0, AW, AWP = Api(http, t_none["result"]["token"]), Api(http, t_w["result"]["token"]), Api(http, t_wp["result"]["token"])
             ANON = Api(http, None)
@@ -100,7 +103,7 @@ async def main():
             ok("list hides the vendor account", not any(u.get("role") == "superadmin" for u in j.get("users", [])), names)
             ok("list says which roles may be assigned", isinstance(j.get("assignable"), list) and "admin" not in j["assignable"] and "superadmin" not in j["assignable"], j.get("assignable"))
             ok("list carries no secrets", not re.search(r"(?i)password|hash|token", json.dumps(j.get("users", []))), None)
-            ok("list matches the portal's list", sorted(names) == sorted(u["username"] for u in (await pws(adm, type="hub_mgmt/users_list"))["result"]["users"]), names)
+            ok("list matches the portal's list", sorted(map(str, names)) == sorted(str(u["username"]) for u in (await pws(adm, type="hub_mgmt/users_list"))["result"]["users"]), names)
 
             # ---------------------------------------------------------------- scopes
             s, j = await A0.call("POST", "/users", {"name": "E2EUL x", "username": "e2eulx", "role": "viewer"}); ok("create without users:write -> 403 missing_scope", s == 403 and code(j) == "missing_scope", (s, j))
@@ -183,12 +186,12 @@ async def main():
             # ---------------------------------------------------------------- scope escalation via /auth/tokens
             s, j = await AW.call("POST", "/auth/tokens", {"name": "e2eul esc", "scopes": ["users:password"]}); ok("token cannot grant a scope it does not hold", s == 403 and code(j) == "scope_escalation", (s, j))
             s, j = await A0.call("POST", "/auth/tokens", {"name": "e2eul esc2", "scopes": ["users:write"]}); ok("scope-less token cannot grant any scope", s == 403, (s, j))
-            s, j = await AW.call("POST", "/auth/tokens", {"name": "e2eul child", "scopes": ["users:write"]})
+            s, j = await AW.call("POST", "/auth/tokens", {"name": "e2eul child", "max_role": "admin", "scopes": ["users:write"]})
             ok("token can pass on a scope it holds", s == 201 and j.get("scopes") == ["users:write"], (s, j))
             if s == 201:
                 tokens.append(j["id"]); child = Api(http, j["token"])
                 s2, j2 = await child.call("GET", "/users"); ok("child token works", s2 == 200, (s2, j2))
-            s, j = await A0.call("POST", "/auth/tokens", {"name": "e2eul plain"})
+            s, j = await A0.call("POST", "/auth/tokens", {"name": "e2eul plain", "max_role": "viewer"})
             ok("default token has no scopes", s == 201 and j.get("scopes") == [], (s, j))
             if s == 201:
                 tokens.append(j["id"])

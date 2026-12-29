@@ -5,7 +5,7 @@
 (() => {
   "use strict";
   const CLIENT_ID = "@@GOOGLE_WEB_CLIENT_ID@@";            // filled in at deploy from the "home-sentinel" project (S3)
-  const ALLOWED = /^https:\/\/[a-z0-9-]{1,63}\.mgmt\.tezsolutions\.in$/;
+  const ALLOWED = /^https:\/\/[a-z0-9-]{1,63}\.portal\.tezsolutions\.in$/;
   const q = new URLSearchParams(location.search);
   const nonce = q.get("nonce") || "", origin = q.get("origin") || "", hub = (q.get("hub") || "").slice(0, 60);
   const $ = id => document.getElementById(id);

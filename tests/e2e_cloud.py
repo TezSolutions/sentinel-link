@@ -204,11 +204,11 @@ async def main():
                 uid = me["result"]["id"]
                 r = await a.call(type="sentinel_link/client_save", client_id=CID, name="E2E cloud test app", redirect_uris=[REDIR])
                 ok("register OAuth app", r["success"], r.get("error"))
-                r = await a.call(type="sentinel_link/token_create", user_id=uid, name="e2e cloud full", scopes=["cloud:manage", "users:write", "users:password"])
+                r = await a.call(type="sentinel_link/token_create", user_id=uid, name="e2e cloud full", max_role="admin", scopes=["cloud:manage", "users:write", "users:password"])
                 ok("admin token with cloud:manage", r["success"], r.get("error"))
                 T = r["result"]["token"]
-                r = await a.call(type="sentinel_link/token_create", user_id=uid, name="e2e cloud read")
-                ok("admin token without scopes", r["success"], r.get("error"))
+                r = await a.call(type="sentinel_link/token_create", user_id=uid, name="e2e cloud read", max_role="admin", scopes=["users:write"])
+                ok("admin token without cloud:manage", r["success"], r.get("error"))
                 T0 = r["result"]["token"]
 
                 # --- before pairing

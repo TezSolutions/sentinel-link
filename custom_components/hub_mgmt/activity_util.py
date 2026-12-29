@@ -203,6 +203,8 @@ def sign_in_item(e: dict[str, Any]) -> dict[str, Any] | None:
         ts = float(e["ts"])
     except (KeyError, TypeError, ValueError):
         return None
+    if e.get("kind") in ("identity", "access"):       # not a sign-in: these are on the Sign-in history page only
+        return None
     if e.get("kind") == "support_bundle":
         key = "support_file_downloaded"
     elif e.get("outcome") == "success":
