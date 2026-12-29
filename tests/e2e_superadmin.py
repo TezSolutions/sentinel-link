@@ -98,8 +98,10 @@ async def main():
             ok("role counts do not reveal the vendor account", "superadmin" not in json.dumps(d["result"]), counts)
 
             # ---- link api user overview hides it
-            st, d = await ws(adm, type="sentinel_link/overview")
-            ok("Link API overview hides the vendor account", "tez-admin" not in json.dumps(d), None)
+            st, d = await ws(adm, type="sentinel_link/users"); lst = (d.get("result") or {}).get("users") or []
+            ids = [u.get("id") for u in lst]; _, d2 = await ws(adm, type="hub_mgmt/users_list")      # this list has ids, no login names
+            ok("Link API user list names the customer's admin", next((u["id"] for u in d2["result"]["users"] if u["username"] == ADMIN), None) in ids, d)
+            ok("Link API user list hides the vendor account", bool(ids) and bool(uid) and uid not in ids and "tez-admin" not in json.dumps(lst), ids)
 
             # ---- support bundle
             for who, jr, full in (("customer admin", adm, False), ("super admin", sup, True)):
