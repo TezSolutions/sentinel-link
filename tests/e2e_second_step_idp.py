@@ -270,10 +270,13 @@ async def main():
                 st, d = await p(b, "/portal/login", username="gina", password=PW["gina"]); st, d = await p(b, "/portal/login/mfa", token=d.get("token"), code=totp.now()); got.append((st, d.get("code"), say in str(d)))
             ok("gina, tailnet: password and right code get the right message, six times", got == [(403, "site_only", True)] * 6 and not is_in(b), got)
             st, d = await p(b, "/portal/login", username="nora", password=PW["nora"]); ok("nora, tailnet: the right password gets the same message", st == 403 and say in str(d) and not is_in(b), (st, d))
-            st, d = await p(b, "/portal/login", username="gina", password=PW["gina"]); tk, got = d.get("token"), []
-            for _ in range(6):
-                st, d = await p(b, "/portal/login/mfa", token=tk, code=wrong()); got.append(st)
-            ok("gina, tailnet: wrong codes are still counted", bool(tk) and got[0] == 401 and got[-1] == 429, got)
+            got = []
+            for _ in range(6):                  # a new sign-in for each code: the hub ends one after three wrong codes
+                st, d = await p(b, "/portal/login", username="gina", password=PW["gina"])
+                if d.get("mfa"):
+                    st, d = await p(b, "/portal/login/mfa", token=d["token"], code=wrong())
+                got.append((st, "code is not right" in str(d)))
+            ok("gina, tailnet: wrong codes are still counted, five and then a pause", got == [(401, True)] * 5 + [(429, False)], got)
         async with person(LAN) as b:
             st, d = await p(b, "/portal/login", username="nora", password=PW["nora"]); ok("nora, site: portal signs in as before", st == 200 and is_in(b), (st, d))
         async with person(LAN) as b:            # password on the site, code from the internet (TEZ-1054)
