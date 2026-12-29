@@ -219,6 +219,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     from .login_service import LoginService, end_start_gap_sessions, install_flow_hook, only_known_people, watch_local_only
     only_known_people(hass)
     watch_local_only(hass)
+    from .open_streams import watch_lost_access
+    await watch_lost_access(hass)
     logins = LoginService(hass)
     logins.node = hass.config.location_name or ""
     await logins.async_load()

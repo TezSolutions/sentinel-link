@@ -39,6 +39,10 @@ NVR) and seeded dashboards (the Admin and Music dashboards the image provisions,
 New devices found, Home and dashboard-import commands as owner, installer, homeowner and a plain user, and scans every
 result for backend words. Needs Docker and the image; nothing outside a temp dir is touched.
 
+`tests/lab_open_streams.sh <tez-sentinel-image checkout>` (TEZ-1078, about a minute) runs the real hub core behind the real nginx file of
+`cloud-865`, with a camera, live video and service pages. It checks what happens to open streams, old tokens and fixed links when a person
+becomes "local only", is disabled (in the hub or on our Users page) or is removed. **Run it at every hub core upgrade**: `hub_mgmt/open_streams.py` uses internals of the hub.
+
 `tests/fixtures/ha_flow_strings_<version>.json.gz` holds the config-flow strings of every integration the pinned hub core can
 discover; `test_flow_text_util.py` runs all of them through the sanitiser. Regenerate it with
 `tests/contract/flow_strings/extract.py` (run inside the hub-core image) when the pin moves.
