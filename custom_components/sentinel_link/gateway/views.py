@@ -2,7 +2,8 @@
 
   GET  /api/sentinel_link/v1/gateway/websocket                     HA WebSocket protocol, allowlist v1 + role
   POST /api/sentinel_link/v1/gateway/mobile_app/registrations      HA's own registration, push_url -> notify hook
-  POST /api/sentinel_link/v1/gateway/mobile_app/webhook/{id}       HA's own webhook handler, bound to the device
+  POST /api/sentinel_link/v1/gateway/mobile_app/webhook/{id}       HA's own webhook handler, bound to the device; only
+                                                                   what the app sends (phone_rules.py, TEZ-1071)
   POST /api/sentinel_link/v1/gateway/push/{hook}                   loopback notify hook (HA's push_url)
   GET  /api/sentinel_link/v1/gateway/status                        owner, support
   GET/PUT/DELETE  .../gateway/members[/{user_id}]                  owner (support: read)
@@ -20,18 +21,20 @@ import json
 import logging
 import time
 from http import HTTPStatus
-from typing import Any
+from typing import Any, Callable
 
 from aiohttp import web
 
 from homeassistant.components.http import KEY_HASS, HomeAssistantView
 from homeassistant.core import HomeAssistant
+from homeassistant.util import slugify
 from homeassistant.util.aiohttp import MockRequest
 
 from ..api.core import API_DATA, ApiState
 from ..api.tokens import is_phone
 from ..api.views import PHONE_TOKEN_TEXT
 from . import GW_DATA, GatewayState
+from . import phone_rules
 from . import policy as P
 from . import push
 from .migrate import phone_linked
@@ -176,6 +179,14 @@ def _rewrite_app_data(gs: GatewayState, app_data: Any, dev: dict[str, Any]) -> t
     return out, None
 
 
+def _free_name(hass: HomeAssistant, name: Any, own: Callable[[Any], bool]) -> Any:
+    """The phone's name, changed when another phone on the hub has it. `own` tells this phone's registration from the others."""
+    if not isinstance(name, str):
+        return name                     # HA refuses it
+    taken = {slugify(str(e.data.get("device_name") or "")) for e in hass.config_entries.async_entries("mobile_app") if not own(e.data)}
+    return phone_rules.free_name(name, taken, slugify)
+
+
 class RegistrationsView(_GwBase):
     url = f"{GW}/mobile_app/registrations"
     name = "api:sentinel_link:gateway:mobile_app:registrations"
@@ -207,7 +218,9 @@ class RegistrationsView(_GwBase):
         app_data, why = _rewrite_app_data(gs, body.get("app_data"), dev)
         if why:
             return _err(400, "push_url_refused", why)
-        body = {**body, "app_data": app_data,
+        name = _free_name(hass, body.get("device_name"), lambda d: bool(body.get("device_id")) and
+                          (d.get("app_id"), d.get("device_id")) == (body.get("app_id"), body["device_id"]))
+        body = {**body, "app_data": app_data, **({"device_name": name} if name is not None else {}),
                 # HA's own webhook encryption is not used through the gateway: TLS protects the hop, and the
                 # gateway must read update_registration to keep push_url on the notify hook.
                 "supports_encryption": False}
@@ -263,6 +276,20 @@ class WebhookProxyView(_GwBase):
         if body.get("encrypted") or typ in ("enable_encryption",):
             return _err(400, "encryption_not_supported",
                         "HA webhook encryption is not used through the gateway (TLS protects this hop)")
+        data, why = phone_rules.check(typ, body.get("data"), member.role, dev.get("alerts") or [])
+        if why:
+            gs.metrics["denied"] += 1
+            event = body["data"].get("event_type") if typ == "fire_event" and isinstance(body.get("data"), dict) else None
+            gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="deny", command="mobile_app/webhook",
+                   result="denied:not_allowed", detail={"webhook": webhook_id[:8], "reason": f"{why}:{str(typ)[:40]}",
+                                                        **({"event_type": event[:60]} if isinstance(event, str) else {})})
+            return _err(403, "not_allowed", "No alert on this phone has this button" if why == "button"
+                        else "The phone app may not send this")
+        # HA gets only what was checked, written again: no other fields, nothing that HA would read in another way.
+        body = {"type": typ, **({"data": data} if data is not None else {})}
+        if typ == "update_registration" and isinstance(data, dict) and "device_name" in data:
+            name = _free_name(hass, data["device_name"], lambda d: d.get("webhook_id") == webhook_id)
+            body = {**body, "data": {**data, "device_name": name}}
         pending: dict[str, Any] | None = None
         if typ == "update_registration" and isinstance(body.get("data"), dict) and "app_data" in body["data"]:
             pending = dict(dev)
@@ -270,10 +297,9 @@ class WebhookProxyView(_GwBase):
             if why:
                 return _err(400, "push_url_refused", why)
             body = {**body, "data": {**body["data"], "app_data": app_data}}
-            raw = json.dumps(body).encode()
         from homeassistant.components import webhook as ha_webhook
         resp = await ha_webhook.async_handle_webhook(
-            hass, webhook_id, MockRequest(raw, mock_source="sentinel_gateway", method="POST", remote=request.remote))
+            hass, webhook_id, MockRequest(json.dumps(body).encode(), mock_source="sentinel_gateway", method="POST", remote=request.remote))
         # HA answers an update_registration that fails its schema with 200 "{}" and keeps the old registration, so
         # the relay URL changes only once HA has taken the update (its answer is the registration, never "{}").
         if pending is not None and resp.status == HTTPStatus.OK and _json_object(resp) and pending["relay_url"] != dev.get("relay_url"):
@@ -339,6 +365,7 @@ class PushHookView(HomeAssistantView):
         except Exception:  # noqa: BLE001 - QueueFull
             gs.metrics["push_dropped"] += 1
             return web.json_response({"message": "Push queue full"}, status=429)
+        gs.alert_sent(wid, ha_body)
         return web.json_response({}, status=201)
 
 

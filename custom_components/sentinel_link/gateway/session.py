@@ -563,7 +563,19 @@ class GatewaySession:
         if dev is None or dev.get("session") != self.session_id or dev.get("user_id") != self.user_id:
             self._deny(mid, t, P.UNAUTHORIZED, "Not a device registered by this session.")
             return DENIED
-        return PASS
+        if t != "mobile_app/push_notification_channel":
+            return PASS
+        wid = m["webhook_id"]
+
+        def sent(msg: dict[str, Any]) -> dict[str, Any]:      # its buttons may come back to the webhook (TEZ-1071)
+            if msg.get("type") == "event":
+                self.gs.alert_sent(wid, json_loads(json_bytes(msg.get("event"))))
+            return msg
+
+        ch = _Child(self, mid, m, "push", sent)
+        self.children[mid] = ch
+        ch.start()
+        return HANDLED
 
     def _check_call(self, m: dict[str, Any]) -> tuple[str, str, dict[str, Any] | None] | None:
         member, scope = self.member, self.scope

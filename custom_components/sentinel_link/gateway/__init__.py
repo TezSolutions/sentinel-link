@@ -21,7 +21,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 
 from . import audit as audit_mod
-from . import policy, push
+from . import phone_rules, policy, push
 
 if TYPE_CHECKING:
     from ..api.core import ApiState
@@ -137,6 +137,9 @@ class GatewayState:
         else:
             self.members[user_id] = policy.Member.from_dict(d).to_dict()
         self.invalid_members = self.invalid_members - {user_id}
+        for dev in self.devices.values():       # buttons sent to them in their earlier role stop working (TEZ-1071)
+            if dev.get("user_id") == user_id:
+                dev.pop("alerts", None)
         self.save()
         # a role change takes effect at once: the user's open sessions close and reconnect with the new role
         for s in list(self.sessions):
@@ -237,6 +240,15 @@ class GatewayState:
             await self.save_now()
             self._drop_hub_sessions(ids)
         await self.history("phone_expired", user_id, dev.get("name") if dev else None)
+
+    @callback
+    def alert_sent(self, webhook_id: str, alert: Any) -> None:
+        """An alert goes to this phone, over either channel: its buttons may come back (phone_rules.py). Saved, because a
+        button may be pressed after a restart of the hub."""
+        dev, buttons = self.devices.get(webhook_id), phone_rules.alert_buttons(alert)
+        if dev is not None and buttons:
+            phone_rules.remember(dev.setdefault("alerts", []), buttons)
+            self.save()
 
     @callback
     def phone_refused(self, user: Any, rec: dict[str, Any], what: str) -> None:

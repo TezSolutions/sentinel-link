@@ -9,11 +9,12 @@ e.g. inside the pinned HA image:  python3 tests/e2e_gateway.py <phase>
   rbac               S3's 21 cases x 6 roles through the real gateway + negative cases for the new scopes
   rules              the five S3 rules, each against real HA
   mobile             mobile_app registration, webhook proxy, notify path (sealed) to a local mock relay, local push
+  phone              what a phone may send to its own webhook, for every role; buttons on alerts (TEZ-1071)
   audit              the audit log holds what it must, and no values
   migrate            T12: an old phone app user moves to Home Sentinel (alerts, presence, old phone removed);
                      needs automation: and person: in the node's configuration.yaml
   bench <n> <runs>   round trip light.toggle: native HA vs gateway Owner vs gateway Adult, interleaved
-  all                setup, rbac, rules, mobile, audit
+  all                setup, rbac, rules, mobile, phone, audit
 
 Needs the core's demo integration, S3's areas (living, kids, garage) and a relay TLS cert for RELAY_HOST
 ($GW_CERTS/relay.pem, relay.key) whose CA the core trusts. The core checks strictly (Python 3.13 and later): the CA needs keyUsage
@@ -1016,6 +1017,148 @@ async def cmd_mobile() -> None:
     await runner.cleanup()
 
 
+# ------------------------------------------------------------------ what a phone may send (TEZ-1071)
+async def cmd_phone() -> None:
+    """Each person's own phone: the app's messages pass, everything else of HA's webhook is refused, and a button press
+    counts only when that button was in an alert sent to this phone."""
+    print("== a phone's own webhook: owner, adult, limited adult, child, guest")
+    lt, users = tokens(), _load("users.json")
+    relay = MockRelay()
+    runner = await relay.start()
+    hidden = "switch.decorative_lights"
+    async with aiohttp.ClientSession() as s:
+        ow = await GwWs.open(s, lt["owner"])
+        nat = await GwWs.open(s, await owner_ha(s), NATIVE_WS)
+        ev_id = (await nat.call({"type": "subscribe_events", "event_type": "mobile_app_notification_action"}))["_id"]
+        ack_id = (await nat.call({"type": "subscribe_events", "event_type": "sentinel_push_ack"}))["_id"]
+        odd_id = (await nat.call({"type": "subscribe_events", "event_type": "t1071_event"}))["_id"]
+
+        async def state(e: str) -> str | None:
+            return next((x["state"] for x in (await ow.call({"type": "get_states"}))["result"] if x["entity_id"] == e), None)
+
+        async def add_phone(role: str, name: str, **app: Any) -> dict[str, Any]:
+            tk = await app_session(s, "gwowner" if role == "owner" else f"gw{role}", (_load("owner.json") if role == "owner" else users[role])["password"])
+            st, b = await rest(s, "POST", "/mobile_app/registrations", tk, {
+                "app_id": HS_CLIENT, "app_name": "Sentinel", "app_version": "1", "device_name": name, "manufacturer": "Tez", "model": "T",
+                "os_name": "Android", "os_version": "16", "device_id": secrets.token_hex(8), "supports_encryption": False,
+                "app_data": {"push_websocket_channel": True, "push_token": "tok-" + role,
+                             "push_url": f"https://{RELAY_HOST}:{RELAY_PORT}/push/v1/send", **app}})
+            check(f"{role}: phone registers", st == 201, st)
+            return {"role": role, "tk": tk, "wid": b["webhook_id"], "name": name}
+
+        async def send(ph: dict[str, Any], typ: Any, data: Any = None, **more: Any) -> tuple[int, Any]:
+            return await rest(s, "POST", f"/mobile_app/webhook/{ph['wid']}", ph["tk"], {"type": typ, **({} if data is None else {"data": data}), **more})
+
+        async def press(ph: dict[str, Any], **ev: Any) -> int:
+            return (await send(ph, "fire_event", {"event_type": "mobile_app_notification_action", "event_data": ev}))[0]
+
+        async def alert(name: str, message: str, title: str | None = None, **data: Any) -> bool:
+            return bool((await ow.call({"type": "call_service", "domain": "notify", "service": "mobile_app_" + name.lower().replace(" ", "_"),
+                                        "service_data": {"message": message, **({"title": title} if title else {}), "data": data}})).get("success"))
+
+        async def channel(ph: dict[str, Any]) -> tuple[GwWs, int]:
+            c = await GwWs.open(s, ph["tk"])
+            return c, (await c.call({"type": "mobile_app/push_notification_channel", "webhook_id": ph["wid"], "support_confirm": True}))["_id"]
+
+        async def got(c: GwWs, mid: int, ph: dict[str, Any], secs: float = 5) -> dict | None:
+            e = await c.event(mid, secs)
+            if e:
+                await c.call({"type": "mobile_app/push_notification_confirm", "webhook_id": ph["wid"], "confirm_id": e["hass_confirm_id"]})
+            return e
+
+        phones = {r: await add_phone(r, f"T1071 {r}") for r in ("owner", "adult", "nscope", "child", "guest")}
+        await asyncio.sleep(2)
+        before = await state(hidden)
+        odd = [("call_service", {"domain": "switch", "service": "toggle", "service_data": {"entity_id": hidden}}),
+               ("render_template", {"a": {"template": "{{ states|count }}"}}), ("conversation_process", {"text": "turn on the lights"}),
+               ("stream_camera", {"camera_entity_id": "camera.demo_camera"}), ("get_zones", None), ("scan_tag", {"tag_id": "t1071"}),
+               ("brand_new_type", {}), (["call_service"], None), (None, None),
+               ("fire_event", {"event_type": "t1071_event", "event_data": {}}), ("fire_event", None), ("fire_event", [])]
+        for role, ph in phones.items():
+            res = [(str(t), (await send(ph, t, d))[0]) for t, d in odd]
+            check(f"{role}: everything the app doesn't send is refused with 403", all(st == 403 for _, st in res), [x for x in res if x[1] != 403])
+            st1, _ = await send(ph, "enable_encryption")
+            st2, _ = await send(ph, "fire_event", encrypted=True, encrypted_data="x")
+            check(f"{role}: encryption still refused", (st1, st2) == (400, 400), (st1, st2))
+            res = [("get_config", (await send(ph, "get_config"))[0]),
+                   ("register_sensor", (await send(ph, "register_sensor", {"type": "sensor", "unique_id": "battery_level", "name": "Battery Level", "state": 80}))[0]),
+                   ("update_sensor_states", (await send(ph, "update_sensor_states", [{"type": "sensor", "unique_id": "battery_level", "state": 64}]))[0]),
+                   ("update_registration", (await send(ph, "update_registration", {"app_version": "2", "device_name": ph["name"], "manufacturer": "Tez", "model": "T", "os_version": "16"}))[0])]
+            check(f"{role}: the app's own messages pass", all(st in (200, 201) for _, st in res), res)
+            st, _ = await send(ph, "update_location", {"location_name": "home"})
+            check(f"{role}: home/away {'refused, as in the app' if role == 'guest' else 'passes'}", st == (403 if role == "guest" else 200), st)
+            check(f"{role}: a button nobody sent is refused", await press(ph, action="UNLOCK", message="made up") == 403)
+        after = await state(hidden)
+        check("the switch no phone may touch did not change", before is not None and after == before, (before, after))
+        check("no event came through", not await nat.drain(odd_id, 1) and not await nat.drain(ev_id, 1))
+        child, adult = phones["child"], phones["adult"]
+        await nat.drain(ack_id, 0.2)
+        st, _ = await send(child, "fire_event", {"event_type": "sentinel_push_ack", "event_data": {"probe": "p1", "rx_ms": "1", "via": "local", "x": {"y": 1}}})
+        e = await nat.event(ack_id, 5)
+        check("push test answer passes, only its own three fields", st == 200 and (e or {}).get("data") == {"probe": "p1", "rx_ms": "1", "via": "local"}, (st, e and e.get("data")))
+
+        # the direct channel at home
+        c, mid = await channel(child)
+        extra = {"door": "front", "n": 1.5}
+        await alert(child["name"], "Someone is at the gate", "Gate", tag="gate", action_data=extra, actions=[
+            {"action": "OPEN_GATE", "title": "Open"}, {"action": "ANSWER", "title": "Answer", "behavior": "textInput"}, {"action": "URI", "title": "See", "uri": "/x"}])
+        check("child: alert with buttons arrives on the direct channel", ((await got(c, mid, child)) or {}).get("message") == "Someone is at the gate")
+        ok = {"action": "OPEN_GATE", "tag": "gate", "message": "Someone is at the gate", "title": "Gate", "action_data": extra}
+        for why, bad in (("another button", {**ok, "action": "UNLOCK"}), ("a link button", {**ok, "action": "URI"}), ("other action data", {**ok, "action_data": {"door": "back"}}),
+                         ("another tag", {**ok, "tag": "x"}), ("another text", {**ok, "message": "x"}), ("a reply on a plain button", {**ok, "reply_text": "x"})):
+            check(f"child: {why} refused", await press(child, **bad) == 403)
+        check("the same button from another phone refused", await press(adult, **ok) == 403)
+        check("no event came through", not await nat.drain(ev_id, 1))
+        st = await press(child, **ok, entity_id="lock.front_door")
+        e = await nat.event(ev_id, 5)
+        check("child: the real button works, and only what was in the alert goes on", st == 200 and (e or {}).get("data") == ok, (st, e and e.get("data")))
+        check("...in the name of the child", ((e or {}).get("context") or {}).get("user_id") == users["child"]["user_id"])
+        st = await press(child, **{**ok, "action": "ANSWER"}, reply_text="coming")
+        e = await nat.event(ev_id, 5)
+        check("child: a typed answer works", st == 200 and ((e or {}).get("data") or {}).get("reply_text") == "coming", st)
+        await asyncio.sleep(3)
+        store = "/gw/node/config/.storage/sentinel_link_gateway"
+        saved = open(store).read() if os.path.exists(store) else ""
+        check("the buttons are saved for after a restart, without the alert's text", '"alerts"' in saved and "Someone is at the gate" not in saved and "OPEN_GATE" not in saved)
+
+        # another phone's name: its alerts, and the buttons on them, must not move to this phone
+        a, amid = await channel(adult)
+        st, b = await send(child, "update_registration", {"app_version": "2", "device_name": adult["name"], "manufacturer": "Tez", "model": "T", "os_version": "16"})
+        check("child: a phone can't take the name of another phone", st == 200 and (b or {}).get("device_name") == adult["name"] + " (2)", (st, (b or {}).get("device_name")))
+        await alert(adult["name"], "For the adult", actions=[{"action": "ADULT_ONLY", "title": "Go"}])
+        check("the adult's alert still reaches the adult's phone", ((await got(a, amid, adult)) or {}).get("message") == "For the adult")
+        check("...and not the child's", await c.event(mid, 1) is None and await press(child, action="ADULT_ONLY", message="For the adult") == 403)
+        await c.close()
+        await a.close()
+
+        # away from home: through the relay
+        n0 = len(relay.got)
+        await asyncio.sleep(1)
+        await alert(adult["name"], "Garage is open", actions=[{"action": "CLOSE_GARAGE", "title": "Close"}])
+        await relay.wait(n0 + 1, 10)
+        await nat.drain(ev_id, 0.2)
+        st = await press(adult, action="CLOSE_GARAGE", message="Garage is open")
+        e = await nat.event(ev_id, 5)
+        check("adult: a button on an alert from the relay works", len(relay.got) > n0 and st == 200 and ((e or {}).get("data") or {}).get("action") == "CLOSE_GARAGE", st)
+        r1 = await press(adult, action="CLOSE_GARAGE", message="Garage is open")
+        await rest(s, "PUT", f"/members/{users['adult']['user_id']}", lt["owner"], {"role": "child", "areas": []})
+        r2 = await press(adult, action="CLOSE_GARAGE", message="Garage is open")
+        await rest(s, "PUT", f"/members/{users['adult']['user_id']}", lt["owner"], MEMBERS["adult"])
+        check("a changed role ends the buttons sent before it", (r1, r2) == (200, 403), (r1, r2))
+
+        _, ab = await rest(s, "GET", "/audit?limit=1000&kind=deny", lt["owner"])
+        rows = [x for x in (ab or {}).get("rows") or [] if x.get("command") == "mobile_app/webhook" and x.get("result") == "denied:not_allowed"]
+        reasons = {(x["role"], x["detail"]["reason"]) for x in rows}
+        check("refusals are in the audit, with who and what", {("child", "type:call_service"), ("guest", "location_role:update_location"), ("child", "button:fire_event"),
+                                                               ("owner", "type:brand_new_type")} <= reasons, sorted(reasons)[:8])
+        check("...without the text of an alert", not any(x in json.dumps(rows) for x in ("at the gate", "OPEN_GATE", "UNLOCK")))
+        for ph in phones.values():
+            await rest(s, "DELETE", f"/devices/{ph['wid']}", ph["tk"])
+        await ow.close()
+        await nat.close()
+    await runner.cleanup()
+
+
 # ------------------------------------------------------------------ migrate (TEZ-671 step 6, plan 12.2, T12)
 async def ha_rest(s: aiohttp.ClientSession, method: str, path: str, token: str, body: Any = None) -> tuple[int, Any]:
     async with s.request(method, f"{BASE}{path}", json=body, headers={"Authorization": f"Bearer {token}"}) as r:
@@ -1310,12 +1453,12 @@ async def hs_signin_role_checks(s: aiohttp.ClientSession, lt: dict[str, str]) ->
 
 def main() -> None:
     a = sys.argv[1:] or [""]
-    phases = {"setup": cmd_setup, "rbac": cmd_rbac, "rules": cmd_rules, "mobile": cmd_mobile, "audit": cmd_audit,
+    phases = {"setup": cmd_setup, "rbac": cmd_rbac, "rules": cmd_rules, "mobile": cmd_mobile, "phone": cmd_phone, "audit": cmd_audit,
               "migrate": cmd_migrate}
     if a[0] == "bench":
         asyncio.run(cmd_bench(int(a[1]) if len(a) > 1 else 2000, int(a[2]) if len(a) > 2 else 3))
     elif a[0] == "all":
-        for p in ("setup", "rbac", "rules", "mobile", "audit"):
+        for p in ("setup", "rbac", "rules", "mobile", "phone", "audit"):
             asyncio.run(phases[p]())
     elif a[0] in phases:
         asyncio.run(phases[a[0]]())
