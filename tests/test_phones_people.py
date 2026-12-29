@@ -149,11 +149,10 @@ class House(Hub):
     def async_remove_refresh_token(self, rt):
         del self.hub_sessions[rt.id]
 
-    async def async_deactivate_user(self, user):    # no event of its own
-        user.is_active = False
-
-    async def async_activate_user(self, user):
-        user.is_active = True
+    async def async_update_user(self, user, name=None, is_active=None):     # like the core: the change, then the event
+        if is_active is not None:
+            user.is_active = is_active
+        self.fire("user_updated", {"user_id": user.id})
 
     def async_add_executor_job(self, fn, *a):
         f = asyncio.get_running_loop().create_future()
