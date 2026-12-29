@@ -20,8 +20,8 @@ QR = ("in.tezsolutions.homesentinel://pair?id=mz6pe8&h=192.168.1.20&p=443"
 
 
 class U:
-    def __init__(self, active=True, system=False, admin=False):
-        self.is_active, self.system_generated, self.is_admin = active, system, admin
+    def __init__(self, active=True, system=False, admin=False, uid="target"):
+        self.is_active, self.system_generated, self.is_admin, self.id = active, system, admin, uid
 
 
 class M:
@@ -58,24 +58,39 @@ def test_invite_is_single_use_bound_and_expires():
     assert "invites" not in b.to_dict()                                           # never persisted
 
 
+def why(role, user, by=None, support=False, manages=True):
+    return phones.invite_target_error(M(role) if role else None, user, by or U(uid="by"), support=support, manages=manages)
+
+
 def test_invite_targets():
-    assert phones.invite_target_error(M("adult"), U()) is None
-    assert phones.invite_target_error(M("guest"), U()) is None
-    assert phones.invite_target_error(M("support"), U())                          # plan section 9
-    assert phones.invite_target_error(M("agent"), U())
-    assert phones.invite_target_error(None, U())                                  # not a household member
-    assert phones.invite_target_error(M("adult"), U(active=False))
-    assert phones.invite_target_error(M("adult"), U(system=True))
+    assert why("adult", U()) is None
+    assert why("guest", U()) is None
+    assert why("support", U())                          # plan section 9
+    assert why("agent", U())
+    assert why(None, U())                               # not a household member
+    assert why("adult", U(active=False))
+    assert why("adult", U(system=True))
 
 
 def test_only_an_administrator_invites_an_administrator():
     """The code signs in as its person: a home owner's account must not become the administrator's (TEZ-1066)."""
-    adm, home = U(admin=True), U()
-    assert phones.invite_target_error(M("owner"), adm, home) == "only an administrator can add a phone for an administrator"
-    assert phones.invite_target_error(M("owner"), adm, adm) is None
-    assert phones.invite_target_error(M("owner"), home, home) is None and phones.invite_target_error(M("adult"), home, adm) is None
-    src = (GW / "phones.py").read_text() + (GW.parents[1] / "hub_mgmt/phones.py").read_text()
-    assert "target) if target else None, target, by)" in src and "invite_target_error(m, u, connection.user)" in src      # both doors and the page's list ask it
+    adm, home = U(admin=True, uid="adm"), U(uid="home")
+    for manages in (True, False):
+        assert why("owner", adm, home, manages=manages) == "only an administrator can add a phone for an administrator"
+        assert why("owner", adm, adm, manages=manages) is None and why("owner", adm, U(admin=True, uid="adm2"), manages=manages) is None
+        assert why("owner", home, home, manages=manages) is None           # one's own phone
+    assert why("adult", home, adm) is None
+
+
+def test_somebody_elses_phone_needs_the_right_to_manage_the_account():
+    """TEZ-1075: what the caller says goes for every role; the doors are tested in test_phones_people.py."""
+    for role in ("owner", "adult", "child", "guest"):
+        assert why(role, U(), manages=False) and why(role, U(), manages=True) is None
+
+
+def test_no_phone_for_the_support_account():
+    vendor = U(admin=True, uid="vendor")
+    assert why("owner", vendor, U(admin=True, uid="adm"), support=True) and why("owner", vendor, vendor, support=True)
 
 
 def test_session_proof_same_vector_as_the_app():

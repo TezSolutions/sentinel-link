@@ -39,6 +39,11 @@ class UserApi:
         from . import _is_manager
         return _is_manager(self.hass, caller)
 
+    def manages_account(self, caller, user) -> bool:
+        """May `caller` manage this person's account (role table and household limits)? The gateway asks here before a phone setup code (TEZ-1075)."""
+        from . import _manageable_roles, _role
+        return _role(self.hass, user) in _manageable_roles(self.hass, caller)
+
     def _allowed(self, caller) -> None:
         """First line of every change, whichever door it came through (TEZ-1039)."""
         if not self.may_manage(caller):

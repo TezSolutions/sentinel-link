@@ -2,6 +2,18 @@
 
 Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This file starts at 1.10.4; for earlier versions see the git log.
 
+## Not released yet
+
+- **No alerts for a disabled person** (TEZ-1075): nothing goes to the relay for their phone, also not what still waited, and the direct
+  channel on the home network closes at once. The hub gets no error, so an automation goes on to the next phone. After the account
+  is enabled again, alerts come back.
+- **Phone setup codes** (TEZ-1075): for somebody else's phone, the caller needs the right to manage that account, at the gateway as in the
+  portal. A home owner can no longer make one for an installer or another home owner. Nobody can make one for the Tez Solutions support account.
+  An administrator can still make one for another administrator.
+- **Home roles** (TEZ-1075): only an administrator can set or remove the home role of an administrator or of the support account.
+- **A removed person's phones** leave the list of phones, and the phone is told that it was removed. Phones left over from people who
+  were removed earlier go at the next start (TEZ-1075).
+
 ## 1.10.4 (29 Dec 2026)
 
 - **Removed the site location lookup** (ip2location.io) and the key for it that was written in the code: the lookup itself, the

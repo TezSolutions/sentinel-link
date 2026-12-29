@@ -9,11 +9,12 @@ e.g. inside the pinned HA image:  python3 tests/e2e_gateway.py <phase>
   rbac               S3's 21 cases x 6 roles through the real gateway + negative cases for the new scopes
   rules              the five S3 rules, each against real HA
   mobile             mobile_app registration, webhook proxy, notify path (sealed) to a local mock relay, local push
+  people             TEZ-1075: alerts of a disabled person, setup codes and home roles by a home owner, phones of a removed person
   audit              the audit log holds what it must, and no values
   migrate            T12: an old phone app user moves to Home Sentinel (alerts, presence, old phone removed);
                      needs automation: and person: in the node's configuration.yaml
   bench <n> <runs>   round trip light.toggle: native HA vs gateway Owner vs gateway Adult, interleaved
-  all                setup, rbac, rules, mobile, audit
+  all                setup, rbac, rules, mobile, people, audit
 
 Needs the core's demo integration, S3's areas (living, kids, garage) and a relay TLS cert for RELAY_HOST
 ($GW_CERTS/relay.pem, relay.key) whose CA the core trusts. The core checks strictly (Python 3.13 and later): the CA needs keyUsage
@@ -1017,6 +1018,114 @@ async def cmd_mobile() -> None:
 
 
 # ------------------------------------------------------------------ migrate (TEZ-671 step 6, plan 12.2, T12)
+async def cmd_people() -> None:
+    """TEZ-1075 on the real hub core: its own events, its mobile_app and its user store. Needs setup's owner, tokens, relay host and credential."""
+    print("== people who are disabled or removed; whose phone and home role a home owner may touch")
+    lt, users = tokens(), _load("users.json")
+    relay = MockRelay()
+    runner = await relay.start()
+    made: dict[str, str] = {}
+    async with aiohttp.ClientSession() as s:
+        async def hub(t: str, **kw: Any) -> dict:
+            return (await native_cmds(s, await owner_ha(s), [{"type": t, **kw}]))[0]
+
+        async def dropped() -> int:
+            _, b = await rest(s, "GET", "/status", lt["owner"])
+            return int(((b or {}).get("metrics") or {}).get("push_dropped", -1))
+
+        async def alert(service: str, text: str) -> bool:
+            return bool((await hub("call_service", domain="notify", service=service, service_data={"message": text})).get("success"))
+
+        async def phone(who: str, name: str) -> tuple[str, str]:
+            tk = await app_session(s, f"gwp{who}", pw)
+            st, b = await rest(s, "POST", "/mobile_app/registrations", tk, {
+                "app_id": HS_CLIENT, "app_name": "Sentinel", "app_version": "1", "device_name": name, "manufacturer": "T", "model": "T",
+                "os_name": "Android", "os_version": "16", "device_id": f"p1gw-{who}", "supports_encryption": False,
+                "app_data": {"push_url": f"https://{RELAY_HOST}:{RELAY_PORT}/push/v1/send", "push_token": f"tok-{who}", "push_websocket_channel": True}})
+            check(f"{name} registers", st == 201, st)
+            return tk or "", (b or {}).get("webhook_id", "")
+
+        pw = secrets.token_urlsafe(18)
+        try:
+            for who, role, home in (("home", "homeowner", "owner"), ("home2", "homeowner", "owner"), ("inst", "installer", "adult"),
+                                    ("mgr", "manager", "adult"), ("gone", "viewer", "adult")):
+                r = await hub("hub_mgmt/user_create", name=f"GWP {who}", username=f"gwp{who}", password=pw, role=role)
+                made[who] = ((r.get("result") or {}).get("id")) or ""
+                st, _ = await rest(s, "PUT", f"/members/{made[who]}", lt["owner"], {"role": home})
+                check(f"{who} is made, with a home role", bool(made[who]) and st == 200, (code(r), st))
+            home = await app_session(s, "gwphome", pw, ADMIN_APP) or ""
+
+            print("-- setup codes")        # 409: allowed, but this container does not advertise the hub on the LAN
+            for label, tk, uid, may in (("home owner: own phone", home, made["home"], True), ("home owner: a manager", home, made["mgr"], True),
+                                        ("home owner: another home owner", home, made["home2"], False), ("home owner: an installer", home, made["inst"], False),
+                                        ("home owner: the administrator", home, users["owner"]["user_id"], False),
+                                        ("administrator: a home owner", lt["owner"], made["home2"], True), ("administrator: an installer", lt["owner"], made["inst"], True)):
+                st, b = await rest(s, "POST", "/phones/invites", tk, {"user_id": uid})
+                check(f"setup code, {label}: {'yes' if may else 'no'}", st in ((200, 409) if may else (400,)), (st, (b or {}).get("error")))
+
+            print("-- home roles")
+            sup = users["support"]["user_id"]      # in the administrator group; its home role is `support`
+            for m, body in (("PUT", {"role": "child", "areas": []}), ("DELETE", None)):
+                for label, uid in (("the hub's owner", users["owner"]["user_id"]), ("another administrator", sup)):
+                    st, _ = await rest(s, m, f"/members/{uid}", home, body)
+                    check(f"home owner: {m} home role of {label} refused", st == 403, st)
+            _, b = await rest(s, "GET", "/members", lt["owner"])
+            row = next((x for x in (b or {}).get("members", []) if x["user_id"] == sup), {})
+            check("the administrator still has the role from before", (row.get("member") or {}).get("role") == "support", row.get("member"))
+            st, _ = await rest(s, "PUT", f"/members/{made['mgr']}", home, {"role": "adult"})
+            check("home owner still sets a manager's home role", st == 200, st)
+
+            print("-- a disabled person")
+            tk, wid = await phone("mgr", "P1GW People")
+            await asyncio.sleep(2)
+            check("alert before", await alert("mobile_app_p1gw_people", "before") and await relay.wait(1, 10), len(relay.got))
+            ws = await GwWs.open(s, tk)
+            ch = await ws.call({"type": "mobile_app/push_notification_channel", "webhook_id": wid, "support_confirm": False})
+            check("direct channel open", ch.get("success"), code(ch))
+            t = time.monotonic()
+            r = await hub("hub_mgmt/user_set_active", user_id=made["mgr"], active=False)
+            try:
+                await asyncio.wait_for(ws.closed.wait(), 5)
+            except asyncio.TimeoutError:
+                pass
+            check("disabled: the direct channel closes at once", r.get("success") and ws.closed.is_set(), (code(r), f"{time.monotonic() - t:.1f} s"))
+            n0, d0 = len(relay.got), await dropped()
+            for service in ("mobile_app_p1gw_people", "notify"):
+                if service == "notify" and "notify" not in ((await hub("get_services")).get("result") or {}).get("notify", {}):
+                    continue
+                check(f"disabled: notify.{service} still succeeds for the caller", await alert(service, "disabled"))
+            await asyncio.sleep(2)
+            mine = [g for g in relay.got[n0:] if json.loads(g["body"]).get("registration_info", {}).get("webhook_id") == wid]
+            check("disabled: nothing for this phone reaches the relay", not mine and await dropped() > d0, (len(mine), d0, await dropped()))
+            check("...nor the direct channel", ws.events.get(ch["_id"], asyncio.Queue()).empty())
+            await hub("hub_mgmt/user_set_active", user_id=made["mgr"], active=True)
+            n0 = len(relay.got)
+            check("enabled again: alerts are back", await alert("mobile_app_p1gw_people", "back") and await relay.wait(n0 + 1, 10))
+
+            print("-- a removed person")
+            _, wid = await phone("gone", "P1GW Gone")
+
+            async def listed() -> set[str]:
+                _, b = await rest(s, "GET", "/devices", lt["owner"])
+                page = (await hub("hub_mgmt/phones_list")).get("result") or {}
+                return {x["webhook_id"] for x in (b or {}).get("devices", [])} | {p["user_id"] for p in page.get("phones", [])}
+            check("their phone is in both lists", {wid, made["gone"]} <= await listed())
+            r = await hub("hub_mgmt/user_remove", user_id=made["gone"])
+            await asyncio.sleep(2)
+            check("removed: it is in neither", r.get("success") and not {wid, made["gone"]} & await listed(), code(r))
+            entries = (await hub("config_entries/get", domain="mobile_app")).get("result") or []
+            check("the hub dropped its registration, the others stay", not any(e["title"] == "P1GW Gone" for e in entries)
+                  and any(e["title"] == "P1GW People" for e in entries), [e["title"] for e in entries])
+        finally:
+            for who, uid in made.items():
+                if uid:
+                    await rest(s, "DELETE", f"/members/{uid}", lt["owner"])
+                    await hub("hub_mgmt/user_remove", user_id=uid)
+            _, b = await rest(s, "GET", "/devices", lt["owner"])
+            check("no phone of the test people is left", not {d["user_id"] for d in (b or {}).get("devices", [])} & set(made.values()))
+            await runner.cleanup()
+
+
 async def ha_rest(s: aiohttp.ClientSession, method: str, path: str, token: str, body: Any = None) -> tuple[int, Any]:
     async with s.request(method, f"{BASE}{path}", json=body, headers={"Authorization": f"Bearer {token}"}) as r:
         try:
@@ -1310,12 +1419,12 @@ async def hs_signin_role_checks(s: aiohttp.ClientSession, lt: dict[str, str]) ->
 
 def main() -> None:
     a = sys.argv[1:] or [""]
-    phases = {"setup": cmd_setup, "rbac": cmd_rbac, "rules": cmd_rules, "mobile": cmd_mobile, "audit": cmd_audit,
+    phases = {"setup": cmd_setup, "rbac": cmd_rbac, "rules": cmd_rules, "mobile": cmd_mobile, "people": cmd_people, "audit": cmd_audit,
               "migrate": cmd_migrate}
     if a[0] == "bench":
         asyncio.run(cmd_bench(int(a[1]) if len(a) > 1 else 2000, int(a[2]) if len(a) > 2 else 3))
     elif a[0] == "all":
-        for p in ("setup", "rbac", "rules", "mobile", "audit"):
+        for p in ("setup", "rbac", "rules", "mobile", "people", "audit"):
             asyncio.run(phases[p]())
     elif a[0] in phases:
         asyncio.run(phases[a[0]]())

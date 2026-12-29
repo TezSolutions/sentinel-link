@@ -23,6 +23,7 @@ from typing import Any, Iterable
 # ------------------------------------------------------------------ roles
 OWNER, SUPPORT, ADULT, CHILD, GUEST, AGENT = "owner", "support", "adult", "child", "guest", "agent"
 ROLES = (OWNER, SUPPORT, ADULT, CHILD, GUEST, AGENT)
+ADMIN_GROUP = "system-admin"     # the hub core's GROUP_ID_ADMIN
 
 # ------------------------------------------------------------------ command classes
 PLUMB = "plumb"                  # protocol housekeeping; every role
@@ -164,6 +165,19 @@ def resolve_member(members: dict[str, dict[str, Any]], user_id: str, is_owner: b
     if is_owner or is_admin:
         return Member(OWNER)
     return None
+
+
+def is_administrator(user: Any) -> bool:
+    """The hub's own owner, or anybody in its administrator group, also while the account is disabled (the hub's `is_admin` is False then)."""
+    return bool(getattr(user, "is_owner", False)) or any(getattr(g, "id", None) == ADMIN_GROUP for g in getattr(user, "groups", None) or ())
+
+
+def member_change_error(target: Any, by: Any, *, support: bool) -> str | None:
+    """Why `by` may not set or remove the home role of `target` (TEZ-1075), or None. Household limits hold for administrators too, so a home
+    owner could take away an administrator's rights with it. support: the target is the Tez Solutions support account."""
+    if getattr(by, "is_admin", False) or not (support or is_administrator(target)):
+        return None
+    return "only an administrator can change the home role of an administrator or of the support account"
 
 
 # ------------------------------------------------------------------ scope
