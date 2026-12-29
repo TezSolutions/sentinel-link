@@ -152,6 +152,7 @@ class Hub:
     def __init__(self, mods, hooked=True):
         self.mods, self.flows, self.n, self.records, self.codes = mods, {}, 0, [], []
         self.remote = LAN                  # what the hub made of the connection (its trusted proxies already applied)
+        self.blocked = {}                  # username -> why the hub core refuses this account, asked after the last step
         self.app = web.Application(middlewares=[self._remote])
         self.app.router.add_post("/auth/login_flow", self.start)
         self.app.router.add_post("/auth/login_flow/{flow_id}", self.step)
@@ -191,12 +192,15 @@ class Hub:
         if fl["step"] == "init":
             if d.get("password") != "right":
                 return web.json_response({**form, "errors": {"base": "invalid_auth"}})
+            fl["user"] = d["username"]
             if d["username"] == "tina":
                 fl["step"] = "mfa"
                 return web.json_response({**form, "step_id": "mfa"})
         elif d.get("code") != "123456":
             return web.json_response({**form, "errors": {"base": "invalid_code"}})
         del self.flows[fid]
+        if fl["user"] in self.blocked:
+            return web.json_response({"message": "Login blocked: " + self.blocked[fl["user"]]}, status=403)
         self.codes.append(f"code-{fid}")
         return web.json_response({"type": "create_entry", "flow_id": fid, "result": self.codes[-1]})
 
@@ -310,6 +314,45 @@ def test_sessions_made_while_the_hub_was_starting_are_ended(mods):
                                                             async_remove_refresh_token=lambda r: gone.append(r.name)))
     assert asyncio.run(mods.svc.end_start_gap_sessions(hass, types.SimpleNamespace(record=record))) == 1
     assert gone == ["gap"] and rec == [("nora", "needs_2fa", INTERNET)]
+
+
+class OpenSocket:
+    """What the hub keeps per open connection: its address, and a bound method that closes it."""
+
+    def __init__(self, auth, rt, remote):
+        self.remote, self.open = remote, True
+        auth._revoke_callbacks.setdefault(rt.id, set()).add(self.async_auth_revoked)
+
+    def async_auth_revoked(self):
+        self.open = False
+
+
+def test_hub_connections_from_the_internet_end_when_the_account_becomes_local_only(mods):
+    """TEZ-1068: judged per connection; one session is open on the site and outside at the same time.  No session is removed."""
+    rt = lambda i, ip=LAN: types.SimpleNamespace(id=i, last_used_ip=ip)  # noqa: E731
+    phone, idle, other = rt("phone"), rt("idle", INTERNET), rt("other", INTERNET)
+    ivan = types.SimpleNamespace(id="ivan", local_only=False, refresh_tokens={r.id: r for r in (phone, idle)})
+    nora = types.SimpleNamespace(id="nora", local_only=False, refresh_tokens={"other": other})
+    removed, heard = [], {}
+
+    async def get_user(uid):
+        return {"ivan": ivan, "nora": nora}.get(uid)
+    auth = types.SimpleNamespace(_revoke_callbacks={}, async_get_user=get_user, async_remove_refresh_token=lambda r: removed.append(r.id))
+    hass = types.SimpleNamespace(auth=auth, bus=types.SimpleNamespace(async_listen=heard.__setitem__))
+    mods.svc.watch_local_only(hass)
+    far, site, tailnet, portal, unknown = (OpenSocket(auth, phone, a) for a in (INTERNET, LAN, TAILNET, "172.18.0.5", None))
+    noras = OpenSocket(auth, other, INTERNET)
+    changed = lambda uid: asyncio.run(heard["user_updated"](types.SimpleNamespace(data={"user_id": uid})))  # noqa: E731
+    changed("ivan"); changed("gone")            # another change of the account
+    assert all(c.open for c in (far, site, tailnet, portal, unknown, noras))
+    ivan.local_only = True
+    changed("nora"); assert far.open
+    changed("ivan")
+    assert not far.open and not unknown.open and all(c.open for c in (site, tailnet, portal, noras)) and removed == []
+    del auth._revoke_callbacks                  # a later hub without them: by session, as the next best thing
+    assert mods.svc.end_internet_connections(hass, ivan) == 1 and removed == ["idle"]
+    src = (CC / "hub_mgmt/__init__.py").read_text()
+    assert "\n    watch_local_only(hass)\n" in src
 
 
 # ------------------------------------------------------------------ Sentinel Link pages
@@ -790,6 +833,43 @@ def test_portal_login(mods, ip, user, want, hooked):
         assert j == {"error": mods.addr.REFUSED_TEXT, "code": "needs_2fa"}
     if want == 200:
         assert j["mfa"] is True
+
+
+@needs_stack
+@pytest.mark.parametrize("ip", [TAILNET, INTERNET])
+@pytest.mark.parametrize("why,want", [("User cannot authenticate remotely", "site_only"), ("User is local only", "site_only"), ("User is not active", None)])
+def test_portal_says_why_the_hub_refused_an_account(mods, ip, why, want):
+    """TEZ-1068: password and code are right and the hub refuses the account: the right message, and no failed try.  A wrong code still counts."""
+    p = _load("portal_under_test", STACK / "portal/portal.py")
+
+    async def go():
+        hub = Hub(mods)
+        hub.blocked = {"tina": why, "nora": why}
+        async with TestServer(hub.app) as srv, aiohttp.ClientSession() as http:
+            p.HA = f"http://127.0.0.1:{srv.port}"
+            app = web.Application()
+            app["http"] = http
+            app.router.add_post("/portal/login", p.h_login)
+            app.router.add_post("/portal/login/mfa", p.h_login_mfa)
+            async with TestClient(TestServer(app)) as c:
+                async def post(path, **body):
+                    r = await c.post(path, json=body, headers={"X-Requested-With": "portal", "X-Real-IP": ip})
+                    assert not r.cookies
+                    return r.status, await r.json()
+
+                async def sign_in(code):
+                    st, j = await post("/portal/login", username="tina", password="right")
+                    return *await post("/portal/login/mfa", token=j["token"], code=code), j["token"]
+                for _ in range(12):             # more than any limit
+                    st, j, token = await sign_in("123456")
+                    assert st == 403 and j.get("code") == want and j["restart"] is True and "code is not right" not in j["error"]
+                    assert (j["error"] == p.SITE_ONLY_TEXT) is (want == "site_only") and token not in p.MFA_PENDING
+                st, j = await post("/portal/login", username="nora", password="right")
+                assert (st, j["error"]) == (403, p.SITE_ONLY_TEXT if want else j["error"]) and "does not support" not in j["error"]
+                assert not p.FAILS
+                st, j, token = await sign_in("000000")
+                assert (st, j["error"]) == (401, "That code is not right.") and token in p.MFA_PENDING and p.FAILS
+    asyncio.run(go())
 
 
 @needs_stack
