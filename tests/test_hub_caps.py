@@ -62,7 +62,7 @@ def test_vendor_account_hidden_from_other_admins():
 
 
 def test_whoami_reports_caps():
-    assert '"caps": sorted(CAPS.get(' in SRC
+    assert '"caps": sorted(_caps_of(' in SRC
 
 
 def test_every_portal_role_has_the_sign_in_history_capability():

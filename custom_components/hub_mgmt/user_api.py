@@ -34,6 +34,16 @@ class UserApi:
         self.hass.bus.async_fire(EVENT, {"action": action, "user_id": user.id, "name": user.name,
                                          "role": _role(self.hass, user), "by": getattr(caller, "name", None), **extra})
 
+    def may_manage(self, caller) -> bool:
+        """The `users` right of this person, household limits included. The Link API asks here too (sign-in links, access keys)."""
+        from . import _is_manager
+        return _is_manager(self.hass, caller)
+
+    def _allowed(self, caller) -> None:
+        """First line of every change, whichever door it came through (TEZ-1039)."""
+        if not self.may_manage(caller):
+            raise ApiError("forbidden", "Your account cannot manage users", 403)
+
     async def _get(self, user_id: str, caller):
         """The target, or `not_found` (the vendor account is not found for anyone but the vendor)."""
         from . import _role
@@ -44,6 +54,7 @@ class UserApi:
 
     async def _manageable(self, user_id: str, caller):
         from . import _removable_user
+        self._allowed(caller)
         user = await self._get(user_id, caller)
         if not _removable_user(self.hass, user, caller):
             raise ApiError("forbidden", "You cannot manage this account", 403)
@@ -68,6 +79,7 @@ class UserApi:
     # ------------------------------------------------------------------ write
     async def create(self, caller, *, name: str, username: str, password: str, role: str) -> dict[str, Any]:
         from . import DOMAIN, USERNAME_RE, STORED_ROLES, _manageable_roles, _save
+        self._allowed(caller)
         username = (username or "").strip().lower()
         try:
             name = user_util.clean_display_name(name)
@@ -118,6 +130,7 @@ class UserApi:
 
     async def set_password(self, caller, user_id: str, password: str) -> None:
         from . import _ha_username, _removable_user, users
+        self._allowed(caller)
         user = await self._get(user_id, caller)
         username = _ha_username(user)
         if not _removable_user(self.hass, user, caller) or not username:

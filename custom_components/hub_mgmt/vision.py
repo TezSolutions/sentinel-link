@@ -111,6 +111,23 @@ def names_people(hass, user) -> bool:
     return policy is not None and member is not vu.CORRUPT and (member is None or member.role in (policy.OWNER, policy.SUPPORT, policy.ADULT))
 
 
+def manages_people(hass, user) -> bool:
+    """The household half of the `users` right (TEZ-1039): may this person make, change or remove accounts, set passwords, and manage other
+    people's access keys and sign-in links? policy.Member.manages_people is the rule; an assignment that cannot be read refuses.
+    The hub's own owner account and the vendor always may, so a bad assignment can never lock everybody out. It holds for an
+    administrator with an assignment too. Without the gateway nobody's limits can be read: only administrators may."""
+    from . import _role
+    role = _role(hass, user)
+    if role == "superadmin" or user.is_owner:
+        return True
+    member, policy = _member(hass, user)
+    if member is vu.CORRUPT:
+        return False
+    if policy is None:
+        return role == "admin"
+    return member is None or member.manages_people
+
+
 def usable(hass, user) -> Any:
     """entity_id -> bool: what this person may name in a rule or a scene."""
     ok, people = sees(hass, user), names_people(hass, user)

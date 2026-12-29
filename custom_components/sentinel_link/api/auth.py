@@ -510,7 +510,7 @@ class TokensView(_Base):
         if isinstance(c, web.Response):
             return c
         _hass, st, user, role = c
-        everyone = st.rbac().is_admin_role(role) and request.query.get("all") == "1"
+        everyone = st.rbac().is_admin_role(role) and request.query.get("all") == "1" and st.manages_people(user)
         rows = st.book.list(None if everyone else user.id)
         names = {u.id: u.name for u in await _hass.auth.async_get_users()}
         for r in rows:
@@ -566,7 +566,7 @@ class TokenItemView(_Base):
             return c
         _hass, st, user, role = c
         rec = st.book.tokens.get(token_id)
-        if rec is None or (rec["user_id"] != user.id and not st.rbac().is_admin_role(role)):
+        if rec is None or (rec["user_id"] != user.id and not (st.rbac().is_admin_role(role) and st.manages_people(user))):
             return _err(404, "not_found", "Token not found")
         gone = st.book.revoke(token_id)
         st.close_tokens(gone)

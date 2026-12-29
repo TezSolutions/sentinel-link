@@ -80,7 +80,7 @@ def _iter_devices(dreg):
 # single source of truth shared with the external API (it reads hass.data[DOMAIN]
 # ["user_roles"] live, so panel changes apply there immediately).
 #   installer : Device Mgmt (pairing, devices, discovered)
-#   homeowner : Users tab (add/remove/reset, assign manager/operator/viewer)
+#   homeowner : Users tab (add/remove/reset, assign manager/operator/viewer), unless the owner limited them (TEZ-1039)
 #   manager / operator / viewer : API-only access levels, no panel tabs
 #   user      : plain HA user, no stored role (no API access)
 STORED_ROLES = ("installer", "homeowner", "manager", "operator", "viewer")
@@ -119,8 +119,14 @@ def _role(hass, user) -> str:
     return hass.data[DOMAIN]["user_roles"].get(user.id, "user")
 
 
+def _caps_of(hass, user) -> frozenset[str]:
+    """What this person may do: the role's capabilities, without `users` for anyone the owner has limited (TEZ-1039)."""
+    caps = frozenset(CAPS.get(_role(hass, user), ()))
+    return caps if "users" not in caps or vision.manages_people(hass, user) else caps - {"users"}
+
+
 def _has_cap(hass, user, cap: str) -> bool:
-    return cap in CAPS.get(_role(hass, user), ())
+    return cap in _caps_of(hass, user)
 
 
 def _is_installer(hass, user) -> bool:
@@ -134,7 +140,7 @@ def _is_manager(hass, user) -> bool:
 
 
 def _manageable_roles(hass, caller) -> set[str]:
-    return MANAGEABLE.get(_role(hass, caller), set())
+    return MANAGEABLE.get(_role(hass, caller), set()) if _is_manager(hass, caller) else set()
 
 
 async def _save(hass) -> None:
@@ -175,7 +181,7 @@ def _guard(check, message):
 
 
 _authorized = _guard(_is_installer, "Not an installer user")
-_manager_only = _guard(_is_manager, "Not a homeowner")
+_manager_only = _guard(_is_manager, "Your account cannot manage users")
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -752,7 +758,7 @@ def ws_whoami(hass, connection, msg):
             "manager": _is_manager(hass, connection.user),
             "assignable": sorted(_manageable_roles(hass, connection.user) - {"user"}),
             "trainer": training._is_trainer(hass, connection.user),
-            "caps": sorted(CAPS.get(_role(hass, connection.user), ())),
+            "caps": sorted(_caps_of(hass, connection.user)),
             "features": list(FEATURES),
         },
     )

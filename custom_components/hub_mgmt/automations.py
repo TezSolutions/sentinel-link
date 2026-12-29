@@ -36,8 +36,8 @@ def _device_cmds() -> dict[str, dict[str, tuple]]:
 
 
 def _caps(hass, user) -> frozenset[str]:
-    from . import CAPS, _role
-    return frozenset(CAPS.get(_role(hass, user), ()))
+    from . import _caps_of
+    return _caps_of(hass, user)
 
 
 def _err(connection, msg, key: str, **args: Any) -> None:

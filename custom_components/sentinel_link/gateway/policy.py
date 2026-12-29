@@ -101,6 +101,13 @@ class Member:
     def scoped(self) -> bool:
         return bool(ROLE_DEFS[self.role]["scoped"]) or bool(self.areas is not None or self.deny_entities)
 
+    @property
+    def manages_people(self) -> bool:
+        """May this member make, change or remove accounts and other people's ways to sign in (TEZ-1039)? A new account has no limits, so
+        whoever has limits must not make one: the owner, and support and adults without any limit. Never a child, a guest or the agent."""
+        limited = self.areas is not None or bool(self.deny_entities) or bool(self.deny_commands)
+        return self.role == OWNER or (self.role in (SUPPORT, ADULT) and not limited)
+
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"role": self.role}
         if self.areas is not None:

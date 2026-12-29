@@ -166,6 +166,18 @@ class ApiState:
         gs = self.hass.data.get("sentinel_link_gateway")
         return gs is not None and gs.member_for(user) is not None
 
+    def manages_people(self, user: Any) -> bool:
+        """On top of the admin role: may this person touch OTHER people's sign-in links and tokens? The hub's own rule for managing users
+        (hub_mgmt, TEZ-1039), so an administrator with household limits is refused here as in /users."""
+        api = (self.hass.data.get("hub_mgmt") or {}).get("user_api")
+        if hasattr(api, "may_manage"):
+            return api.may_manage(user)
+        gs = self.hass.data.get("sentinel_link_gateway")      # a hub without (or with an older) hub_mgmt
+        if gs is None or getattr(user, "is_owner", False):
+            return True
+        m = gs.member_for(user)
+        return m is not None and m.manages_people
+
     # ------------------------------------------------------------------ Link credentials
     async def authenticate(self, token: str) -> tuple[Any, dict[str, Any], str | None] | None:
         """Validate a Link bearer token -> (hub user, token record, effective role). Users and roles are read
