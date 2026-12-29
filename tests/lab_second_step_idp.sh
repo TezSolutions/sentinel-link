@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Google and Apple replace only the password (TEZ-1017), and "local only" accounts (TEZ-971, TEZ-1060), on a real hub core with the real portal.py, in ONE throwaway container without a way out (internal network).
+# Google and Apple replace only the password (TEZ-1017), and "local only" accounts (TEZ-971, TEZ-1060, TEZ-1068), on a real hub core with the real portal.py, in ONE throwaway container without a way out (internal network).
 #   tests/lab_second_step_idp.sh <tez-sentinel-image checkout> [home-assistant image]
 set -euo pipefail
 IMG="$(cd "${1:?usage: lab_second_step_idp.sh <tez-sentinel-image checkout> [image]}" && pwd)"; HAI="${2:-ghcr.io/home-assistant/home-assistant:2026.12.1}"
