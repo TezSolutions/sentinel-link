@@ -44,7 +44,9 @@ class AuditLog:
         if not rows:
             return
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        data = "".join(json.dumps(r, separators=(",", ":"), ensure_ascii=False) + "\n" for r in rows)
+        # A broken character (half of a pair) can't be written as UTF-8 and would take all rows of this write with it. As a
+        # JSON escape it can, and reads back the same.
+        data = "".join(json.dumps(r, separators=(",", ":"), ensure_ascii=False) + "\n" for r in rows).encode("utf-8", "backslashreplace")
         try:
             size = os.path.getsize(self.path)
         except OSError:
@@ -52,7 +54,7 @@ class AuditLog:
         if size and size + len(data) > self.max_bytes:
             self._rotate()
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
+        with os.fdopen(fd, "ab") as f:
             f.write(data)
 
     def _rotate(self) -> None:

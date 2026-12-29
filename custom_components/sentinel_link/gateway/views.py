@@ -27,7 +27,6 @@ from aiohttp import web
 
 from homeassistant.components.http import KEY_HASS, HomeAssistantView
 from homeassistant.core import HomeAssistant
-from homeassistant.util import slugify
 from homeassistant.util.aiohttp import MockRequest
 
 from ..api.core import API_DATA, ApiState
@@ -37,7 +36,7 @@ from . import GW_DATA, GatewayState
 from . import phone_rules
 from . import policy as P
 from . import push
-from .migrate import phone_linked
+from .migrate import phone_linked, phone_service
 from .session import GatewaySession
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,6 +62,25 @@ async def _read(request: web.Request, limit: int) -> bytes | None:
         if len(buf) > limit:
             return None
     return bytes(buf)
+
+
+def _parse(raw: bytes) -> Any:
+    """The JSON value of a phone's message. ValueError when it is no JSON, or nested deeper than any real message."""
+    try:
+        v = json.loads(raw)
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+    if not phone_rules.shallow(v):
+        raise ValueError("nested too deep")
+    return v
+
+
+def _write(body: Any) -> bytes | None:
+    """A checked message for the hub, or None when a text in it has a broken character: the hub can't save that."""
+    try:
+        return json.dumps(body, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return None
 
 
 def _client_ip(request: web.Request) -> str | None:
@@ -180,11 +198,25 @@ def _rewrite_app_data(gs: GatewayState, app_data: Any, dev: dict[str, Any]) -> t
 
 
 def _free_name(hass: HomeAssistant, name: Any, own: Callable[[Any], bool]) -> Any:
-    """The phone's name, changed when another phone on the hub has it. `own` tells this phone's registration from the others."""
+    """The phone's name, changed when another phone on the hub has its alert service. `own` tells this phone's registration
+    from the others. The caller holds gs.phone_lock until the hub has taken the name."""
+    name = phone_rules.as_text(name)
     if not isinstance(name, str):
         return name                     # HA refuses it
-    taken = {slugify(str(e.data.get("device_name") or "")) for e in hass.config_entries.async_entries("mobile_app") if not own(e.data)}
-    return phone_rules.free_name(name, taken, slugify)
+    taken = {phone_service(str(e.data.get("device_name") or "")) for e in hass.config_entries.async_entries("mobile_app") if not own(e.data)}
+    return phone_rules.free_name(name, taken, phone_service)
+
+
+def _own_entry(user_id: str, app_id: Any, device_id: Any) -> Callable[[Any], bool]:
+    """Is this hub registration the same app on the same phone of the same person? Then a new registration replaces it."""
+    return lambda d: device_id is not None and (d.get("user_id"), d.get("app_id"), d.get("device_id")) == (user_id, app_id, device_id)
+
+
+def _foreign_id(hass: HomeAssistant, app_id: Any, device_id: Any, own: Callable[[Any], bool]) -> bool:
+    """Does another registration use this device id? The hub would replace it (same app), or share its device and its
+    home/away tracker (another app)."""
+    return any(not own(e.data) and (e.unique_id == f"{app_id}-{device_id}" or str(e.data.get("device_id")) == device_id)
+               for e in hass.config_entries.async_entries("mobile_app"))
 
 
 class RegistrationsView(_GwBase):
@@ -208,7 +240,7 @@ class RegistrationsView(_GwBase):
         if raw is None:
             return _err(413, "too_large", "Body too large")
         try:
-            body = json.loads(raw or b"null")
+            body = _parse(raw or b"null")
         except ValueError:
             return _err(400, "invalid_body", "Body must be JSON")
         if not isinstance(body, dict):
@@ -218,14 +250,22 @@ class RegistrationsView(_GwBase):
         app_data, why = _rewrite_app_data(gs, body.get("app_data"), dev)
         if why:
             return _err(400, "push_url_refused", why)
-        name = _free_name(hass, body.get("device_name"), lambda d: bool(body.get("device_id")) and
-                          (d.get("app_id"), d.get("device_id")) == (body.get("app_id"), body["device_id"]))
-        body = {**body, "app_data": app_data, **({"device_name": name} if name is not None else {}),
+        body = {**body, "app_data": app_data,
                 # HA's own webhook encryption is not used through the gateway: TLS protects the hop, and the
                 # gateway must read update_registration to keep push_url on the notify hook.
                 "supports_encryption": False}
+        app_id, device_id = phone_rules.as_text(body.get("app_id")), phone_rules.as_text(body.get("device_id"))
+        own = _own_entry(user.id, app_id, device_id)
         from homeassistant.components.mobile_app.http_api import RegistrationsView as HaRegistrationsView
-        resp = await HaRegistrationsView().post(_RegRequest(json.dumps(body).encode(), hass, user, request.remote))
+        async with gs.phone_lock:
+            if isinstance(device_id, str) and (not device_id.strip() or _foreign_id(hass, app_id, device_id, own)):
+                del body["device_id"]       # the hub makes a new one, and the other phone stays
+            if "device_name" in body:
+                body["device_name"] = _free_name(hass, body["device_name"], own)
+            out_body = _write(body)
+            if out_body is None:
+                return _err(400, "invalid_body", "A text in the body is not valid")
+            resp = await HaRegistrationsView().post(_RegRequest(out_body, hass, user, request.remote))
         if resp.status != HTTPStatus.CREATED:
             return resp
         out = json.loads(resp.body)
@@ -267,7 +307,7 @@ class WebhookProxyView(_GwBase):
         if raw is None:
             return _err(413, "too_large", "Webhook body too large")
         try:
-            body = json.loads(raw)
+            body = _parse(raw)
         except ValueError:
             return _err(400, "invalid_body", "Body must be JSON")
         if not isinstance(body, dict):
@@ -287,34 +327,57 @@ class WebhookProxyView(_GwBase):
                         else "The phone app may not send this")
         # HA gets only what was checked, written again: no other fields, nothing that HA would read in another way.
         body = {"type": typ, **({"data": data} if data is not None else {})}
-        if typ == "update_registration" and isinstance(data, dict) and "device_name" in data:
-            name = _free_name(hass, data["device_name"], lambda d: d.get("webhook_id") == webhook_id)
-            body = {**body, "data": {**data, "device_name": name}}
+        if typ == "update_registration":
+            async with gs.phone_lock:
+                return await self._update_registration(request, hass, gs, dev, webhook_id, body)
+        resp = await self._to_hub(request, hass, webhook_id, body)
+        if typ == "get_config" and resp.status == HTTPStatus.OK and _json_object(resp):
+            cfg = json.loads(resp.body)
+            if member.role not in phone_rules.LOCATION_ROLES:       # no home/away for them, so no need to know where the home is
+                for k in ("latitude", "longitude", "elevation"):
+                    cfg.pop(k, None)
+            # The app offers home/away only when the hub has linked this phone to the person who uses it.
+            return web.json_response({**cfg, "sentinel_person_linked": phone_linked(hass, webhook_id, user.id)}, headers=_H)
+        return resp
+
+    @staticmethod
+    async def _to_hub(request: web.Request, hass: HomeAssistant, webhook_id: str, body: dict[str, Any]) -> web.Response:
+        raw = _write(body)
+        if raw is None:
+            return _err(400, "invalid_body", "A text in the body is not valid")
+        from homeassistant.components import webhook as ha_webhook
+        return await ha_webhook.async_handle_webhook(
+            hass, webhook_id, MockRequest(raw, mock_source="sentinel_gateway", method="POST", remote=request.remote))
+
+    async def _update_registration(self, request: web.Request, hass: HomeAssistant, gs: GatewayState, dev: dict[str, Any],
+                                   webhook_id: str, body: dict[str, Any]) -> web.Response:
+        """Under gs.phone_lock: nobody else can take the name between the check and the hub's answer."""
+        data = body.get("data")
+        if isinstance(data, dict) and "device_name" in data:
+            body = {**body, "data": {**data, "device_name": _free_name(hass, data["device_name"], lambda d: d.get("webhook_id") == webhook_id)}}
         pending: dict[str, Any] | None = None
-        if typ == "update_registration" and isinstance(body.get("data"), dict) and "app_data" in body["data"]:
+        if isinstance(body.get("data"), dict) and "app_data" in body["data"]:
             pending = dict(dev)
             app_data, why = _rewrite_app_data(gs, body["data"]["app_data"], pending)
             if why:
                 return _err(400, "push_url_refused", why)
             body = {**body, "data": {**body["data"], "app_data": app_data}}
-        from homeassistant.components import webhook as ha_webhook
-        resp = await ha_webhook.async_handle_webhook(
-            hass, webhook_id, MockRequest(json.dumps(body).encode(), mock_source="sentinel_gateway", method="POST", remote=request.remote))
+        resp = await self._to_hub(request, hass, webhook_id, body)
         # HA answers an update_registration that fails its schema with 200 "{}" and keeps the old registration, so
         # the relay URL changes only once HA has taken the update (its answer is the registration, never "{}").
-        if pending is not None and resp.status == HTTPStatus.OK and _json_object(resp) and pending["relay_url"] != dev.get("relay_url"):
+        if resp.status != HTTPStatus.OK or not _json_object(resp):
+            return resp
+        if pending is not None and pending["relay_url"] != dev.get("relay_url"):
             dev["relay_url"] = pending["relay_url"]
             gs.save()
-        if typ == "update_registration" and resp.status == HTTPStatus.OK and _json_object(resp):
-            name = str((body.get("data") or {}).get("device_name") or "")[:60]
-            if name and name != dev.get("name"):        # renamed in the app: the list of phones shows the new name
-                dev["name"] = name
-                gs.save()
-        if typ == "get_config" and resp.status == HTTPStatus.OK and _json_object(resp):
-            # The app offers home/away only when the hub has linked this phone to the person who uses it.
-            return web.json_response({**json.loads(resp.body),
-                                      "sentinel_person_linked": phone_linked(hass, webhook_id, user.id)}, headers=_H)
-        return resp
+        name = str((body.get("data") or {}).get("device_name") or "")[:60]
+        if name and name != dev.get("name"):        # renamed in the app: the list of phones shows the new name
+            dev["name"] = name
+            gs.save()
+        out = json.loads(resp.body)
+        if isinstance(out.get("app_data"), dict):
+            out["app_data"].pop("push_url", None)       # the phone's own notify hook: whoever knows it can send that phone buttons
+        return web.json_response(out, headers=_H)
 
 
 class PushHookView(HomeAssistantView):

@@ -5,12 +5,14 @@ HA runs them with no look at the household role, so a child's phone could read a
 hands on only what the app sends, for every role, and refuses the rest, also types HA adds later.
 
 A button on an alert is an HA event that can start an automation, and the phone writes that event itself. So the gateway
-remembers the buttons of the alerts it really sent to each phone and accepts only those. It keeps digests, not the text.
+remembers the buttons of the alerts it really sent to each phone and accepts only those, for a day and until the hub withdraws
+or replaces the alert. It keeps digests, not the text.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -28,6 +30,28 @@ MAX_ALERTS = 100        # alerts with buttons kept per phone; the app's inbox ke
 MAX_BUTTONS = 10        # per alert; the app shows three
 MAX_CUT = 64            # the app cuts a button key and a tag to this
 MAX_REPLY = 500
+BUTTON_SECS = 24 * 3600     # a button works this long after its alert was sent
+MAX_DEPTH = 50              # nested objects and lists in one message
+CLEAR = "clear_notification"     # the hub's message that withdraws the alerts with a tag
+
+#: The app's sensors (its SensorCatalog): (type, unique id) -> what the hub registers, and which values are right.
+_NETWORKS = ("wifi", "cellular", "ethernet", "none")
+_BATTERY = ("charging", "discharging", "full", "not_charging", "unknown")
+SENSORS: dict[tuple[str, str], tuple[dict[str, str], Callable[[Any], bool]]] = {
+    ("sensor", "battery_level"): ({"name": "Battery level", "device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"},
+                                  lambda v: type(v) is int and 0 <= v <= 100),
+    ("sensor", "battery_state"): ({"name": "Battery state"}, lambda v: v in _BATTERY),
+    ("binary_sensor", "charging"): ({"name": "Charging", "device_class": "battery_charging"}, lambda v: isinstance(v, bool)),
+    ("sensor", "network_type"): ({"name": "Network type", "entity_category": "diagnostic"}, lambda v: v in _NETWORKS),
+    ("sensor", "app_version"): ({"name": "App version", "entity_category": "diagnostic"}, lambda v: isinstance(v, str) and len(v) <= MAX_CUT),
+}
+
+
+def shallow(v: Any, left: int = MAX_DEPTH) -> bool:
+    """False when a message is nested deeper than any real one: writing it again could run out of stack."""
+    if not isinstance(v, (dict, list)):
+        return True
+    return left > 0 and all(shallow(x, left - 1) for x in (v.values() if isinstance(v, dict) else v))
 
 
 def _text(v: Any) -> str | None:
@@ -69,15 +93,27 @@ def alert_buttons(alert: Any) -> list[str]:
     return out[:MAX_BUTTONS]
 
 
-def remember(sent: list[list[str]], buttons: list[str]) -> None:
-    """Add one alert to a phone's list, newest last. The same alert on both channels counts once."""
-    if buttons in sent:
-        sent.remove(buttons)
-    sent.append(buttons)
-    del sent[:-MAX_ALERTS]
+def remember(sent: list[dict[str, Any]], alert: Any, now: float | None = None) -> bool:
+    """Take in one alert that goes to a phone: {"t": sent at, "tag": digest or None, "b": its buttons}, newest last. An alert
+    with the same tag replaces the earlier one, also when it has no buttons, and ``clear_notification`` withdraws it: the
+    earlier buttons go. The same alert on both channels counts once. Returns whether the list changed."""
+    now = time.time() if now is None else now
+    buttons = alert_buttons(alert)
+    data = alert.get("data") if isinstance(alert, dict) else None
+    tag = _cut(data.get("tag")) if isinstance(data, dict) else None
+    mark = hashlib.sha256(tag.encode("utf-8", "replace")).hexdigest()[:32] if tag is not None else None
+    if isinstance(alert, dict) and alert.get("message") == CLEAR:
+        buttons = []
+    kept = [a for a in sent if now - a["t"] < BUTTON_SECS and not (a["tag"] == mark if mark else buttons and a["b"] == buttons)]
+    if buttons:
+        kept.append({"t": int(now), "tag": mark, "b": buttons})
+    kept = kept[-MAX_ALERTS:]
+    changed = kept != sent
+    sent[:] = kept
+    return changed
 
 
-def button_event(ev: Any, sent: list[list[str]]) -> dict[str, Any] | None:
+def button_event(ev: Any, sent: list[dict[str, Any]], now: float | None = None) -> dict[str, Any] | None:
     """The event for a button press, or None when no alert sent to this phone had that button. Only the fields that were
     compared go on, plus a typed answer for a button that asks for one."""
     if not isinstance(ev, dict) or not isinstance(ev.get("action"), str) or not isinstance(ev.get("message", ""), str):
@@ -85,7 +121,8 @@ def button_event(ev: Any, sent: list[list[str]]) -> dict[str, Any] | None:
     tag, title, extra, reply = (ev.get(k) for k in ("tag", "title", "action_data", "reply_text"))
     if not all(v is None or isinstance(v, t) for v, t in ((tag, str), (title, str), (extra, dict), (reply, str))):
         return None
-    known = {d for a in sent for d in a}
+    now = time.time() if now is None else now
+    known = {d for a in sent if now - a["t"] < BUTTON_SECS for d in a["b"]}
     takes_reply = _digest(ev["action"], tag, ev.get("message", ""), title, extra, True) in known
     if not takes_reply and (reply is not None or _digest(ev["action"], tag, ev.get("message", ""), title, extra, False) not in known):
         return None
@@ -94,12 +131,37 @@ def button_event(ev: Any, sent: list[list[str]]) -> dict[str, Any] | None:
     return {k: v for k, v in out.items() if v is not None}
 
 
-def check(typ: Any, data: Any, role: str, sent: list[list[str]]) -> tuple[Any, str | None]:
+def _sensor(s: Any, register: bool) -> dict[str, Any] | None:
+    """One sensor message with only its known fields, or None when the app has no such sensor. A value that can't be right
+    becomes "no value": refusing it would stop the phone's other sensors too."""
+    key = (s.get("type"), s.get("unique_id")) if isinstance(s, dict) else (None, None)
+    if not all(isinstance(k, str) for k in key) or key not in SENSORS:
+        return None
+    fixed, right = SENSORS[key]
+    state = s.get("state")
+    return {"type": key[0], "unique_id": key[1], "state": state if isinstance(state, (str, int, bool)) and right(state) else None,
+            **(fixed if register else {})}
+
+
+def sensors(typ: str, data: Any) -> Any:
+    """The data of register_sensor (one) or update_sensor_states (a list), written again; None when a sensor is not the app's."""
+    if typ == "register_sensor":
+        return _sensor(data, True)
+    if not isinstance(data, list) or len(data) > MAX_CUT:
+        return None
+    out = [_sensor(s, False) for s in data]
+    return None if None in out else out
+
+
+def check(typ: Any, data: Any, role: str, sent: list[dict[str, Any]]) -> tuple[Any, str | None]:
     """(data to hand on, None) or (None, why it is refused)."""
     if not isinstance(typ, str) or typ not in TYPES:
         return None, "type"
     if typ == "update_location" and role not in LOCATION_ROLES:
         return None, "location_role"
+    if typ in ("register_sensor", "update_sensor_states"):
+        out = sensors(typ, data)
+        return out, None if out is not None else "sensor"
     if typ != "fire_event":
         return data, None
     event, body = (data.get("event_type"), data.get("event_data")) if isinstance(data, dict) else (None, None)
@@ -112,10 +174,18 @@ def check(typ: Any, data: Any, role: str, sent: list[list[str]]) -> tuple[Any, s
     return ({"event_type": event, "event_data": ok}, None) if ok is not None else (None, "button")
 
 
-def free_name(name: str, taken: set[str], slugify: Callable[[str], str]) -> str:
-    """`name`, or `name (2)` and so on when another phone has it. The hub names a phone's alert service after the phone, and
-    of two phones with one name only the last gets the alerts of both: also the buttons on them."""
+def as_text(v: Any) -> Any:
+    """A name or id as the hub reads it (its cv.string): numbers and booleans become text. It refuses None, lists and objects."""
+    return str(v) if isinstance(v, (bool, int, float)) else v
+
+
+def free_name(name: str, taken: set[str], service: Callable[[str], str]) -> str:
+    """`name`, or `name (2)` and so on when another phone has it. The hub names a phone's alert service after the phone
+    (`service`), and of two phones with one service only the last gets the alerts of both: also the buttons on them. A name
+    that leaves nothing for the service (empty, or only emoji) gets a word."""
+    if service(name) == service(""):
+        name = f"{name.strip()} Phone".strip()
     out, n = name, 2
-    while slugify(out) in taken:
+    while service(out) in taken:
         out, n = f"{name} ({n})", n + 1
     return out

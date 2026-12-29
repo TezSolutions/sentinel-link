@@ -65,6 +65,7 @@ class GatewayState:
         self.app_sessions: list[str] = []                  # portal sessions opened in an app that did not say which phone it is
         self.ended: list[str] = []                         # portal sessions of removed phones, ended again after a hard stop
         self._refused_at: dict[str, float] = {}            # phone session -> when a refusal last went into the history
+        self.phone_lock = asyncio.Lock()                   # one phone at a time takes a name or an id on the hub (TEZ-1071)
         self.sessions: set[Any] = set()                    # live gateway WebSocket sessions
         self.relay_credential: str | None = None
         self.push_queue: asyncio.Queue[tuple[str, bytes, bool, float]] = asyncio.Queue(PUSH_QUEUE_MAX)
@@ -306,9 +307,8 @@ class GatewayState:
     def alert_sent(self, webhook_id: str, alert: Any) -> None:
         """An alert goes to this phone, over either channel: its buttons may come back (phone_rules.py). Saved, because a
         button may be pressed after a restart of the hub."""
-        dev, buttons = self.devices.get(webhook_id), phone_rules.alert_buttons(alert)
-        if dev is not None and buttons:
-            phone_rules.remember(dev.setdefault("alerts", []), buttons)
+        dev = self.devices.get(webhook_id)
+        if dev is not None and phone_rules.remember(dev.setdefault("alerts", []), alert):
             self.save()
 
     @callback

@@ -7,10 +7,17 @@ Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This f
 - **A phone may send only what the Home Sentinel app sends** (TEZ-1071). Before, the phone's own address on the gateway passed on
   every message type of the hub, so the phone of a child, a guest or a limited adult could read and switch the whole house. Now
   six types pass, for every role; the rest gets 403 and a line in the audit. A guest's phone can't report home or away.
-- **A button on an alert counts only when that alert was sent to that phone.** The hub keeps a digest of the buttons of the last
-  100 alerts with buttons per phone, not their text. A changed home role clears them. After this update, buttons on alerts that
-  are already on a phone no longer work.
-- **Two phones can't have the same name.** The second one gets "(2)". Before, it also took over the alerts of the first.
+- **A button on an alert counts only when that alert was sent to that phone,** and for 24 hours. It ends earlier when the hub
+  withdraws the alert or replaces it (same tag). The hub keeps a digest of the buttons of the last 100 alerts with buttons per
+  phone, not their text. A changed home role clears them. After this update, buttons on alerts that are already on a phone no
+  longer work.
+- **A phone can't take the place of another phone.** One that asks for another phone's name gets "(2)" after it. One that registers with the
+  device id of somebody else's phone gets a new id. Before, it took over the alerts of the first, with their buttons.
+  **Before this update, look for two phones with the same name:** the first one to report in gets the "(2)", and automations
+  then alert the other one.
+- **A phone reports only the app's five sensors** (battery level, battery state, charging, network type, app version), without extra data.
+- **A guest's phone no longer gets the home's coordinates,** and no phone gets its internal alert address.
+- **The audit log** keeps a refusal with a broken character in it; before, that line and others written with it were lost.
 - **No alerts for a disabled person** (TEZ-1075): nothing goes to the relay for their phone, also not what still waited, and the direct
   channel on the home network closes at once. The hub gets no error, so an automation goes on to the next phone. After the account
   is enabled again, alerts come back.
