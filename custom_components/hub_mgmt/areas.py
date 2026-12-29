@@ -23,6 +23,7 @@ from homeassistant.helpers import (
 from . import area_util as au
 from . import ent_util as eu
 from .entities import NO_DEVICE, _audit, _cap, _device_shown, _ent_name, _role, _sees  # noqa: F401  (shared helpers)
+from .vision import moves
 
 _LOGGER = logging.getLogger(__name__)
 _areas = _cap("areas", "Not allowed to manage areas")
@@ -221,6 +222,9 @@ def ws_area_delete(hass, connection, msg):
     ok = _sees(hass, connection.user)        # a person limited to areas must not move things they cannot see into one they can
     if not all(_device_shown(ereg, d, ok) for d in devs) or not all(ok(e.entity_id) for e in ents):
         connection.send_error(msg["id"], "forbidden", "This area has devices that you cannot see. Ask the owner to delete it.")
+        return
+    if devs and not moves(hass, connection.user)(a.id):      # seeing one value of a device is not enough to move all of it (TEZ-1040)
+        connection.send_error(msg["id"], "forbidden", "This area is not one of your rooms. Ask the owner to delete it.")
         return
     refs: list[str] = []
     st = hass.data.get("sentinel_link_api")
@@ -424,6 +428,10 @@ def ws_bulk_assign(hass, connection, msg):
     from . import ent_util as eu
     if any(e.entity_id.split(".", 1)[0] in eu.HARD_DENY_DOMAINS for e in ents) and role not in ("admin", "superadmin"):
         connection.send_error(msg["id"], "forbidden", "Only an administrator can change those entities")
+        return
+    may_move = moves(hass, connection.user)
+    if "area_id" in msg and not all(may_move(d.area_id) for d in devs):      # seeing one value of a device is not enough to move all of it (TEZ-1040)
+        connection.send_error(msg["id"], "forbidden", "One of the selected devices is not in your rooms. Ask the owner to move it.")
         return
     for d in devs:
         kw: dict[str, Any] = {}

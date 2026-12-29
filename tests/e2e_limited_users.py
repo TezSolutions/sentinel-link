@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""People with household limits cannot manage users, through the portal or the Link API (TEZ-1039).
+"""People with household limits, through the portal and the Link API: they cannot manage users (TEZ-1039), see only their own sign-ins and
+not the alert settings, and cannot move a device that is only partly in their rooms (TEZ-1040).
 usage: e2e_limited_users.py <host> <admin_user>      (HA_UI_PASS from env/~/.bashrc; HUB_URL for the hub core, see run_all.sh)
-Uses only throwaway users prefixed 'e2elu' and one throwaway Link app; all are removed in `finally`. Never touches real users or devices."""
-import asyncio, base64, hashlib, json, os, re, secrets, sys
+Uses only throwaway users and rooms prefixed 'e2elu' and one throwaway Link app; all are removed in `finally`. Never touches real users. One real
+device is moved between rooms (as in e2e_areas.py, it is not switched or reconfigured) and put back; the alert settings are put back too."""
+import asyncio, base64, hashlib, json, os, re, secrets, sys, time
 from urllib.parse import parse_qs, urlparse
 import aiohttp
 
@@ -86,6 +88,43 @@ async def core(s, *msgs):
     return out
 
 
+async def stream(s, token, action):
+    """What the Link API's live stream sends to this token while `action` runs."""
+    seen = []
+    async with s.ws_connect(API.replace("https", "wss") + "/ws") as w:
+        await w.receive_json(); await w.send_json({"type": "auth", "access_token": token}); await w.receive_json()
+        await w.send_json({"type": "subscribe", "initial": False}); await w.receive_json()
+
+        async def read():
+            while True:
+                seen.append(await w.receive_json())
+        t = asyncio.create_task(read()); await action(); await asyncio.sleep(1.5); t.cancel()
+    return [m for m in seen if m.get("type") in ("login", "login_alert")]
+
+
+async def history(who, uid, s, tk, free, other):
+    """Sign-in history and its alert settings at every door. tk: this person's token with the settings scope. free: may see and change all."""
+    http = new(); d = await ws(s, "hub_mgmt/login_list", limit=1000); r = d.get("result") or {}; e = r.get("logins") or []
+    others = lambda rows: [x for x in rows if x.get("user_id") != uid]  # noqa: E731
+    ok(f"{who}: portal history shows {'everybody' if free else 'only their own sign-ins'}", e and r.get("scope") == ("all" if free else "own") and bool(others(e)) == free, (r.get("scope"), len(e), len(others(e))))
+    d = await ws(s, "hub_mgmt/login_list", limit=5, user=ADMIN); ok(f"{who}: portal history of the administrator {'found' if free else 'empty'}", bool((d.get("result") or {}).get("logins")) == free, d)
+    d = await ws(s, "hub_mgmt/login_summary"); ok(f"{who}: portal summary", (d.get("result") or {}).get("scope") == ("all" if free else "own"), d)
+    t = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 7200))
+    d = await ws(s, "hub_mgmt/activity", start=t, kinds=["sign_in"], limit=100); e = (d.get("result") or {}).get("items") or []
+    ok(f"{who}: activity shows {'everybody' if free else 'only their own sign-ins'}", d.get("ok") and e and any(x["subject"]["id"] != uid for x in e) == free, d)
+    st, d = await rest(http, tk, "GET", "/logins?limit=1000"); e = (d or {}).get("logins") or []
+    ok(f"{who}: Link API history shows {'everybody' if free else 'only their own sign-ins'}", st == 200 and e and d["scope"] == ("all" if free else "own") and bool(others(e)) == free, (st, len(e), len(others(e))))
+    st, d = await rest(http, tk, "GET", "/logins/summary"); ok(f"{who}: Link API summary", st == 200 and d["scope"] == ("all" if free else "own"), (st, d))
+    ev = await stream(http, tk, other)
+    ok(f"{who}: live stream {'tells' if free else 'does not tell'} of another person's sign-in", bool(others([m["entry"] for m in ev])) == free and (free or not [m for m in ev if m["type"] == "login_alert"]), ev)
+    # reading and changing the settings: the same values go back in, so nothing changes where it is allowed
+    d = await ws(s, "hub_mgmt/login_settings"); ok(f"{who}: portal settings {'read' if free else 'refused'}", bool(d.get("ok")) == free and (free or err(d) == "unauthorized"), d)
+    v = {"alerts": d["result"]["alerts"]} if free else {"alerts": {"failed": False, "new_ip": False, "support": False}}
+    d = await ws(s, "hub_mgmt/login_settings_save", values=v); ok(f"{who}: portal settings change {'works' if free else 'refused'}", bool(d.get("ok")) == free and (free or err(d) == "unauthorized"), d)
+    st, d = await rest(http, tk, "GET", "/logins/settings"); ok(f"{who}: Link API settings {'read' if free else 'refused'}", st == (200 if free else 403), (st, d))
+    st, d = await rest(http, tk, "PUT", "/logins/settings", v); ok(f"{who}: Link API settings change {'works' if free else 'refused'}", st == (200 if free else 403), (st, d)); await http.close()
+
+
 async def main():
     adm, st = await login(ADMIN, P); http = new(); tokens = []
     ok("admin portal login", st == 200, st)
@@ -103,7 +142,10 @@ async def main():
                     await ws(adm, "hub_mgmt/user_remove", user_id=u["id"])
         return [n for n in await users() if (n or "").startswith("e2elu")]
 
-    at = None
+    async def move(s, dev, area):
+        return await ws(s, "hub_mgmt/bulk_assign", device_ids=[dev], area_id=area)
+
+    at = alerts = spot = None; rooms = {}
     try:
         d = await ws(adm, "sentinel_link/client_save", client_id=CID, name="e2elu app", redirect_uris=[REDIR]); ok("test app registered", d.get("ok"), d)
         at = await link_token(http, ADMIN, P); ok("admin signs in on the Link API", at)
@@ -153,6 +195,59 @@ async def main():
                 st, d = await rest(http, tk, m, p, b); ok(f"{who}: Link API {m} {p.split('/')[1]} refused", st == 403, (st, d))
             await nothing_changed(who); await s.close()
 
+        # ---- sign-in history and rooms (TEZ-1040)
+        alerts = (await ws(adm, "hub_mgmt/login_settings"))["result"]["alerts"]
+        for n in ("Mine", "Far"):
+            d = await ws(adm, "hub_mgmt/area_create", name="E2ELU " + n); ok("test room " + n, d.get("ok"), d); rooms[n] = d["result"]["id"]
+        for dev in reversed((await ws(adm, "hub_mgmt/device_list"))["result"]):
+            det = (await ws(adm, "hub_mgmt/device_detail", device_id=dev["id"])).get("result") or {}
+            vals = [x["entity_id"] for x in det.get("entity_list", []) if not x["disabled"] and x["domain"] in ("sensor", "binary_sensor", "light", "switch")]
+            if dev["id"] != "_none" and len(vals) >= 2:
+                break
+        else:
+            dev = vals = None
+        ok("a device with two or more values", vals)
+        if vals:
+            reg = (await core(http, {"type": "config/entity_registry/get", "entity_id": vals[0]}))[0]["result"]
+            spot = (dev["id"], dev["area_id"], vals[0], reg["area_id"])
+
+        async def other():
+            x = new(); await link_token(x, "e2elumgr", PW); await x.close()      # a good sign-in: wrong ones would lock this address out
+
+        for who, body in (("adult", {"role": "adult", "areas": [rooms["Mine"]]}), ("child", {"role": "child", "areas": [rooms["Mine"]]}), ("free", {"role": "adult"})):
+            free = who == "free"; await limit(who, body); s, st = await login("e2elu" + who, PW); ok(f"{who}: portal sign-in", st == 200, st)
+            d = await ws(adm, "sentinel_link/token_create", user_id=ids[who], name="e2elu hist", max_role="manager", scopes=["logins:settings"], expires_in_days=1)
+            tk = (d.get("result") or {}).get("token"); ok(f"{who}: token with the settings scope", tk, d); tokens.append((d.get("result") or {}).get("id"))
+            await history(who, ids[who], s, tk, free, other)
+            ok(f"{who}: the alert settings are as before", (await ws(adm, "hub_mgmt/login_settings"))["result"]["alerts"] == alerts)
+            if not vals:
+                await s.close(); continue
+
+            async def seen():
+                d = await ws(s, "hub_mgmt/device_detail", device_id=dev["id"]); return {x["entity_id"] for x in (d.get("result") or {}).get("entity_list", [])}
+
+            async def where():
+                return (await ws(adm, "hub_mgmt/device_detail", device_id=dev["id"]))["result"]["area_id"]
+            await ws(adm, "hub_mgmt/entity_update", entity_id=vals[0], area_id=rooms["Mine"])
+            for place, area in (("in another room", rooms["Far"]), ("in no room", None)):
+                await move(adm, dev["id"], area); before = await seen()
+                ok(f"{who}: device {place}: sees {'all' if free else 'one value'}", len(before) >= 2 if free else before == {vals[0]}, before)
+                d = await move(s, dev["id"], rooms["Mine"])
+                ok(f"{who}: device {place}: {'can' if free else 'cannot'} move it to the own room", bool(d.get("ok")) == free and (free or err(d) == "forbidden"), d)
+                ok(f"{who}: device {place}: {'is moved' if free else 'stays, and shows no more than before'}", await where() == (rooms["Mine"] if free else area) and (free or await seen() == before))
+            await move(adm, dev["id"], rooms["Far"])
+            for dry in (True, False):
+                d = await ws(s, "hub_mgmt/area_delete", area_id=rooms["Far"], move_to=rooms["Mine"], dry_run=dry)
+                ok(f"{who}: delete the other room and take its device{', dry run' if dry else ''}: {'works' if free else 'refused'}", bool(d.get("ok")) == free and (free or err(d) == "forbidden"), d)
+            ok(f"{who}: the device is {'moved' if free else 'still in the other room'}", await where() == rooms["Mine" if free else "Far"])
+            if free:
+                rooms["Far"] = (await ws(adm, "hub_mgmt/area_create", name="E2ELU Far"))["result"]["id"]
+            await move(adm, dev["id"], rooms["Mine"]); ok(f"{who}: sees a device that is in the own room", len(await seen()) >= 2)
+            d = await move(s, dev["id"], rooms["Far"]); ok(f"{who}: can move a device out of the own room", d.get("ok") and await where() == rooms["Far"], d)
+            await s.close()
+        if vals:
+            d = await move(adm, dev["id"], rooms["Mine"]); ok("owner: moves the device", d.get("ok"), d)
+
         # an administrator with limits: the only one of them the Link API lets as far as /users
         for name, body in (("limited adult", {"role": "adult", "areas": []}), ("child", {"role": "child", "areas": []})):
             await limit("adm", body); v, g = "/users/" + ids["view"], "/users/" + ids["mgr"]
@@ -192,7 +287,16 @@ async def main():
         # a limit counts at once, for a session and a token that are already open
         await limit("adm", {"role": "adult", "deny_entities": ["camera.e2elu_hidden"]})
         st, d = await rest(http, at2, "PATCH", "/users/" + ids["view"], {"name": "Hacked"}); ok("a new limit counts at once", st == 403, (st, d))
+        st, d = await rest(http, at2, "GET", "/logins?limit=1000"); ok("administrator with limits: Link API history shows only their own sign-ins", st == 200 and d["scope"] == "own" and all(x["user_id"] == ids["adm"] for x in d["logins"]), (st, d))
+        st, d = await rest(http, at2, "GET", "/logins/settings"); ok("administrator with limits: Link API settings refused", st == 403, (st, d))
     finally:
+        if alerts:
+            d = await ws(adm, "hub_mgmt/login_settings_save", values={"alerts": alerts}); ok("alert settings put back", d.get("ok"), d)
+        if spot:
+            await ws(adm, "hub_mgmt/entity_update", entity_id=spot[2], area_id=spot[3]); await move(adm, spot[0], spot[1])
+            d = (await ws(adm, "hub_mgmt/device_detail", device_id=spot[0]))["result"]; ok("the device is back where it was", d["area_id"] == spot[1], d["area_id"])
+        for a in rooms.values():
+            d = await ws(adm, "hub_mgmt/area_delete", area_id=a); ok("test room removed", d.get("ok"), d)
         for k in tokens:
             if k:
                 await ws(adm, "sentinel_link/token_revoke", token_id=k)

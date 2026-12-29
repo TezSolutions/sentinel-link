@@ -1,6 +1,6 @@
 """Hub Mgmt: sign-in history commands for the node portal (capability `logins`: every role that can open the portal).
 
-What a caller gets is decided in `login_log.py` (homeowner/admin/vendor: everybody; everyone else: only their own; the vendor
+What a caller gets is decided in `login_log.py` (homeowner/admin/vendor: everybody; everyone else, and whoever the owner has limited: only their own; the vendor
 appears to others as "Tez Solutions support").  Settings (retention, which alerts, extra notify services) can be changed by the
 homeowner and the administrator ONLY - the vendor account can read them but never weaken them.
 Nothing here can edit or delete an entry.
@@ -26,11 +26,6 @@ def _svc(hass):
     return hass.data["hub_mgmt"].get("logins")
 
 
-def _role(hass, user):
-    from . import _role as r
-    return r(hass, user)
-
-
 @websocket_api.websocket_command({
     vol.Required("type"): "hub_mgmt/login_list",
     vol.Optional("user"): vol.All(str, vol.Length(max=80)), vol.Optional("door"): vol.In(ll.DOORS), vol.Optional("outcome"): vol.In(ll.OUTCOMES), vol.Optional("method"): vol.In(ll.METHODS),
@@ -45,7 +40,7 @@ async def ws_login_list(hass, connection, msg):
         return
     u = connection.user
     q = {k: msg[k] for k in ("user", "door", "outcome", "method", "since", "until", "before") if k in msg}
-    connection.send_result(msg["id"], s.log.query(u.id, _role(hass, u), None, alerts_only=msg["alerts_only"], limit=msg["limit"], **q))
+    connection.send_result(msg["id"], s.log.query(u.id, s.reader_role(u), None, alerts_only=msg["alerts_only"], limit=msg["limit"], **q))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/login_summary"})
@@ -57,7 +52,7 @@ async def ws_login_summary(hass, connection, msg):
         connection.send_error(msg["id"], "unavailable", "Sign-in history is not available")
         return
     u = connection.user
-    connection.send_result(msg["id"], s.log.summary(u.id, _role(hass, u)))
+    connection.send_result(msg["id"], s.log.summary(u.id, s.reader_role(u)))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/login_settings"})
@@ -65,7 +60,7 @@ async def ws_login_summary(hass, connection, msg):
 @_logins
 async def ws_login_settings(hass, connection, msg):
     s = _svc(hass)
-    role = _role(hass, connection.user)
+    role = s.reader_role(connection.user) if s else None
     if s is None or role not in ll.FULL_ROLES:
         connection.send_error(msg["id"], "unauthorized", "Not allowed")
         return
@@ -77,7 +72,7 @@ async def ws_login_settings(hass, connection, msg):
 @_logins
 async def ws_login_settings_save(hass, connection, msg):
     s = _svc(hass)
-    role = _role(hass, connection.user)
+    role = s.reader_role(connection.user) if s else None
     if s is None or role not in SETTINGS_ROLES:
         connection.send_error(msg["id"], "unauthorized", "Only the home owner and the administrator can change these settings")
         return

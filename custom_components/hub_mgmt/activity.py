@@ -168,7 +168,7 @@ async def ws_activity(hass, connection, msg):
             return
 
     info = _info_lookup(hass, ok)
-    user, users, role_of = await _user_lookup(hass, connection.user)
+    user, _users, _role_of = await _user_lookup(hass, connection.user)
     want_hub_rows = kinds is None or bool(kinds - {"sign_in"})
     rows: list[dict[str, Any]] = []
     if want_hub_rows:
@@ -186,17 +186,17 @@ async def ws_activity(hass, connection, msg):
 
     # sign-ins: only in the unfiltered (whole home) view, visible by the same privacy rule as the sign-in history page
     if (kinds is None or "sign_in" in kinds) and not (entity_ids or device_ids or msg.get("area_id")):
-        items.extend(_sign_ins(hass, connection.user, role_of, q_start.timestamp(), q_end.timestamp(), kinds, msg.get("user_id")))
+        items.extend(_sign_ins(hass, connection.user, q_start.timestamp(), q_end.timestamp(), kinds, msg.get("user_id")))
 
     sel, new_cursor, more = au.page(items, cursor, direction, limit)
     connection.send_result(msg["id"], {"items": au.finish(sel), "cursor": au.encode_cursor(new_cursor), "more": more})
 
 
-def _sign_ins(hass, viewer, role_of, t0: float, t1: float, kinds, user_id) -> list[dict[str, Any]]:
+def _sign_ins(hass, viewer, t0: float, t1: float, kinds, user_id) -> list[dict[str, Any]]:
     svc = hass.data.get("hub_mgmt", {}).get("logins")
     if svc is None:
         return []
-    role = role_of(hass, viewer)
+    role = svc.reader_role(viewer)
     out = []
     for e in reversed(svc.log.entries):
         if e["ts"] < t0:

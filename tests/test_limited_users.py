@@ -38,7 +38,7 @@ def m():
     for n in ("homeassistant", "homeassistant.auth", "homeassistant.auth.providers", "homeassistant.components", "homeassistant.helpers",
               "custom_components", "custom_components.sentinel_link", GW):
         mod(n, pkg=True)
-    mod("voluptuous", Required=lambda *a, **k: a[0], Optional=lambda *a, **k: a[0])
+    mod("voluptuous", Required=lambda *a, **k: a[0], Optional=lambda *a, **k: a[0], __getattr__=lambda _n: lambda *a, **k: str)
     mod("homeassistant.auth.const", GROUP_ID_USER="system-users")
 
     class InvalidUser(Exception):
@@ -48,7 +48,9 @@ def m():
     sys.modules["homeassistant.auth.providers"].homeassistant = ha
     sys.modules["homeassistant.components"].websocket_api = mod(
         "homeassistant.components.websocket_api", websocket_command=plain, async_response=lambda f: f)
-    for n in ("area_registry", "device_registry", "entity_registry"):
+    sys.modules["homeassistant.components"].http = mod("homeassistant.components.http", HomeAssistantView=object)
+    mod("homeassistant.helpers.storage", Store=lambda *a: None)
+    for n in ("area_registry", "device_registry", "entity_registry", "floor_registry", "label_registry"):
         setattr(sys.modules["homeassistant.helpers"], n, mod("homeassistant.helpers." + n))
     out = types.SimpleNamespace(policy=load(GW + ".policy", CC / "sentinel_link/gateway/policy.py"))
     pkg = mod(HM, pkg=True)
@@ -65,6 +67,8 @@ def m():
     async def saved(_hass):
         return None
     pkg._save = saved
+    out.service = load(HM + ".login_service", CC / "hub_mgmt/login_service.py")
+    out.logins = load(HM + ".logins", CC / "hub_mgmt/logins.py")
     out.api, out.pkg = load(HM + ".user_api", CC / "hub_mgmt/user_api.py"), pkg
     yield out
     for n in set(sys.modules) - set(before):
@@ -210,3 +214,174 @@ def test_link_doors_ask_the_same_rule():
     idt, auth, ws = ((api / f).read_text() for f in ("idtoken.py", "auth.py", "websocket.py"))
     assert idt.count("st.manages_people(user)") == 2 and auth.count("st.manages_people(user)") == 2
     assert ws.count("st.manages_people(connection.user)") == 2
+
+
+# ------------------------------------------------------------------ TEZ-1040: the sign-in history and its alert settings
+def history(m, hub):
+    """The real history with one entry of every person, and the real portal commands on top of it."""
+    svc = hub.data["hub_mgmt"]["logins"] = m.service.LoginService(hub)
+    svc._save = lambda: None
+    for uid in hub.people:
+        svc.log.append(user_id=uid, username=uid, name=uid, role=None, door="portal", outcome="success", ip="10.0.0.9")
+    m.logins._audit = lambda *a, **k: None
+    return svc
+
+
+def ask(m, hub, who, command, **msg):
+    """(result, error code) of one portal command."""
+    out = []
+    c = types.SimpleNamespace(user=hub.people[who], send_result=lambda _i, r: out.append((r, None)), send_error=lambda _i, code, _t: out.append((None, code)))
+    asyncio.run(getattr(m.logins, "ws_" + command)(hub, c, {"id": 1, "alerts_only": False, "limit": 100, **msg}))
+    return out[0]
+
+
+def own_history_only(m, hub, who):
+    svc = history(m, hub)
+    before = dict(svc.log.settings["alerts"])
+    r = ask(m, hub, who, "login_list")[0]
+    assert r["scope"] == "own" and [e["user_id"] for e in r["logins"]] == [who]
+    assert ask(m, hub, who, "login_list", user="owner")[0]["logins"] == []
+    r = ask(m, hub, who, "login_summary")[0]
+    assert r["scope"] == "own" and r["last_24h"]["success"] == 1
+    assert ask(m, hub, who, "login_settings") == (None, "unauthorized")
+    assert ask(m, hub, who, "login_settings_save", values={"alerts": {"failed": False}, "retention_days": 90}) == (None, "unauthorized")
+    assert svc.log.settings["alerts"] == before and svc.log.settings["retention_days"] == 365
+
+
+@pytest.mark.parametrize("who", ["home", "adm"])
+@pytest.mark.parametrize("kind", LIMITED)
+def test_limited_people_read_only_their_own_sign_ins(m, kind, who):
+    own_history_only(m, Hub(m, {who: LIMITED[kind]}), who)
+
+
+@pytest.mark.parametrize("who", ["home", "adm"])
+def test_unreadable_assignment_reads_only_own_sign_ins(m, who):
+    own_history_only(m, Hub(m, invalid=[who]), who)
+
+
+@pytest.mark.parametrize("who", ["home", "adm"])
+@pytest.mark.parametrize("kind", FREE)
+def test_people_without_limits_read_everybody_and_change_the_alerts(m, kind, who):
+    hub = Hub(m, {who: FREE[kind]} if FREE[kind] else {})
+    svc = history(m, hub)
+    r = ask(m, hub, who, "login_list")[0]
+    assert r["scope"] == "all" and r["total"] == len(hub.people)
+    assert ask(m, hub, who, "login_settings")[0]["can_change"] is True
+    assert ask(m, hub, who, "login_settings_save", values={"alerts": {"failed": False}})[1] is None and svc.log.settings["alerts"]["failed"] is False
+
+
+def test_vendor_still_reads_the_settings_but_never_changes_them(m):
+    hub = Hub(m, {"vendor": {"role": "child"}})
+    history(m, hub)
+    assert ask(m, hub, "vendor", "login_list")[0]["scope"] == "all" and ask(m, hub, "vendor", "login_settings")[0]["can_change"] is False
+    assert ask(m, hub, "vendor", "login_settings_save", values={"retention_days": 90}) == (None, "unauthorized")
+
+
+def test_every_reader_of_the_history_asks_reader_role():
+    """role_of() alone does not know the limits. It names the role in a new entry, and is the fallback for an older hub_mgmt."""
+    files = [*(CC / "hub_mgmt").glob("*.py"), *(CC / "sentinel_link/api").glob("*.py")]
+    calls = sorted((f.name, x) for f in files for x in re.findall(r"\b(?:self|svc|s)\.role_of\((\w+)", f.read_text()))
+    assert calls == [("core.py", "user"), ("login_service.py", "user"), ("login_service.py", "user")]
+    readers = r"\.log\.(?:query|summary|visible|present|scope_for)\("
+    assert {f.name for f in files if re.search(readers, f.read_text())} == {"activity.py", "logins.py", "core.py", "views.py"}
+    for f in ("hub_mgmt/activity.py", "hub_mgmt/logins.py"):
+        assert ".reader_role(" in (CC / f).read_text()
+    assert (CC / "sentinel_link/api/views.py").read_text().count("st.history_role(svc, user)") == 5
+    assert "self.history_role(svc, u)" in (CC / "sentinel_link/api/core.py").read_text()
+
+
+# ------------------------------------------------------------------ TEZ-1040: moving a device that is only partly in one's rooms
+class Homes(Hub):
+    """Device `cam` is in `yard`, with one value put in `hall`; `lamp` is all in `hall`; `box` is in no room, with one value in `hall`."""
+
+    def __init__(self, m, *a, **k):
+        super().__init__(m, *a, **k)
+        N = types.SimpleNamespace
+        self.devs = {i: N(id=i, area_id=r, labels=set(), entry_type=None) for i, r in (("cam", "yard"), ("lamp", "hall"), ("box", None))}
+        self.ents = {e: N(entity_id=e, device_id=d, area_id=r, labels=set()) for e, d, r in (
+            ("sensor.cam_a", "cam", "hall"), ("sensor.cam_b", "cam", None), ("light.lamp", "lamp", None), ("sensor.box_a", "box", "hall"), ("sensor.box_b", "box", None))}
+        self.rooms = {"hall", "yard", "attic"}
+
+
+@pytest.fixture(scope="module")
+def areas(m):
+    """The real areas.py over stand-in registries that hold what Homes says."""
+    H, stub = sys.modules["homeassistant.helpers"], sys.modules[HM + ".entities"]
+    N = types.SimpleNamespace
+
+    def dreg(h):
+        return N(async_get=h.devs.get, async_update_device=lambda i, **k: h.devs[i].__dict__.update(k))
+
+    def ereg(h):
+        return N(async_get=h.ents.get, entities=h.ents, async_update_entity=lambda i, **k: h.ents[i].__dict__.update(k))
+    H.device_registry.async_get, H.entity_registry.async_get = dreg, ereg
+    H.device_registry.DeviceEntryType = N(SERVICE="service")
+    H.area_registry.async_get = lambda h: N(async_get_area=lambda i: N(id=i, name=i) if i in h.rooms else None, async_delete=h.rooms.discard)
+    H.label_registry.async_get = lambda h: N(async_get_label=lambda i: i)
+
+    def shown_ids(h, user):
+        ok = m.pkg.vision._member(h, user)[0]
+
+        def sees(eid):      # the gateway's own rule for one value, as session.Scope asks it
+            e = h.ents[eid]
+            return ok is None or m.policy.entity_in_scope(ok, eid, e.area_id or h.devs[e.device_id].area_id)
+        return sees if user.id == "home" else lambda _e: True
+    stub.__dict__.update(NO_DEVICE="_none", _ent_name=None, _role=m.pkg._role, _sees=shown_ids, _audit=lambda *a, **k: None,
+                         _device_shown=None)
+    m.pkg._iter_devices = lambda reg: list(m.hub.devs.values())
+    spec = importlib.util.spec_from_file_location(HM + ".areas", CC / "hub_mgmt/areas.py")
+    x = sys.modules[HM + ".areas"] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(x)
+    x._device_shown = lambda reg, d, ok: any(ok(e.entity_id) for e in reg.entities.values() if e.device_id == d.id)      # as in entities.py
+    return x
+
+
+def do(m, areas, hub, who, command, **msg):
+    m.hub, out = hub, []
+    c = types.SimpleNamespace(user=hub.people[who], send_result=lambda _i, r: out.append(None), send_error=lambda _i, code, _t: out.append(code))
+    getattr(areas, "ws_" + command)(hub, c, {"id": 1, "dry_run": False, **msg})
+    return out[0]
+
+
+IN_HALL = {"adult": {"role": "adult", "areas": ["hall"]}, "child": {"role": "child", "areas": ["hall"]}, "guest": {"role": "guest", "areas": ["hall"]},
+           "adult, hidden value": {"role": "adult", "areas": ["hall"], "deny_entities": ["sensor.x"]}}
+
+
+@pytest.mark.parametrize("kind", IN_HALL)
+def test_a_partly_visible_device_is_not_moved(m, areas, kind):
+    hub = Homes(m, {"home": IN_HALL[kind]})
+    for dev, room in (("cam", "yard"), ("box", None)):
+        for dest in ("hall", "attic", None):
+            assert do(m, areas, hub, "home", "bulk_assign", device_ids=[dev], area_id=dest) == "forbidden"
+        assert do(m, areas, hub, "home", "bulk_assign", device_ids=["lamp", dev], area_id="hall") in ("forbidden", "not_found")
+        assert hub.devs[dev].area_id == room
+    for msg in ({"move_to": "hall"}, {"dry_run": True}, {}):
+        assert do(m, areas, hub, "home", "area_delete", area_id="yard", **msg) == "forbidden"
+    assert "yard" in hub.rooms and hub.devs["cam"].area_id == "yard" and hub.devs["lamp"].area_id == "hall"
+
+
+def test_a_device_in_ones_own_room_still_moves(m, areas):
+    hub = Homes(m, {"home": IN_HALL["adult"]})
+    assert do(m, areas, hub, "home", "bulk_assign", device_ids=["lamp"], area_id="attic") is None and hub.devs["lamp"].area_id == "attic"
+    assert do(m, areas, hub, "home", "bulk_assign", entity_ids=["sensor.cam_a"], area_id="attic") is None      # one visible value: as before
+    hub = Homes(m, {"home": IN_HALL["adult"]})
+    assert do(m, areas, hub, "home", "bulk_assign", device_ids=["cam"], add_labels=["blue"]) is None and hub.devs["cam"].labels == {"blue"}
+
+
+@pytest.mark.parametrize("who,body", [("home", None), ("home", {"role": "adult"}), ("home", {"role": "owner"}), ("home", {"role": "adult", "deny_entities": ["light.x"]}),
+                                      ("adm", None), ("owner", None)])
+def test_people_without_room_limits_move_everything(m, areas, who, body):
+    hub = Homes(m, {who: body} if body else {})
+    assert do(m, areas, hub, who, "bulk_assign", device_ids=["cam", "box"], area_id="hall") is None
+    assert hub.devs["cam"].area_id == hub.devs["box"].area_id == "hall"
+    hub = Homes(m, {who: body} if body else {})
+    assert do(m, areas, hub, who, "area_delete", area_id="yard", move_to="hall") is None and hub.devs["cam"].area_id == "hall"
+
+
+def test_the_rule_for_moving(m):
+    M = m.policy.Member.from_dict
+    assert M({"role": "adult"}).may_move_device(None) and M({"role": "adult", "entities": ["light.x"]}).may_move_device("yard")
+    for d in ({"role": "child"}, {"role": "guest"}, {"role": "adult", "areas": []}, {"role": "adult", "areas": ["hall"], "entities": ["sensor.cam_a"]}):
+        assert not M(d).may_move_device("yard") and not M(d).may_move_device(None)
+    for hub in (Hub(m, invalid=["home"]), Hub(m, gateway=False)):
+        assert not m.pkg.vision.moves(hub, hub.people["home"])("hall") and m.pkg.vision.moves(hub, hub.people["adm"])("hall")

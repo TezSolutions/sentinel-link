@@ -175,7 +175,7 @@ def build_spec(version: str, server_url: str = "") -> dict[str, Any]:
             f"{BASE}/logins": {
                 "get": {"tags": ["Sign-in history"], "summary": "Sign-in history (audit / compliance)",
                         "description": ("Every sign-in attempt on every door (portal, hub, app sign-in, token page) and every support-file download. "
-                                        "Home owner, administrators and support see EVERYONE's entries (administrators included); everyone else, and any token capped "
+                                        "Home owner, administrators and support see EVERYONE's entries (administrators included); everyone else, anyone with household limits, and any token capped "
                                         "below `manager`, sees only their own. The Tez Solutions support account appears as `Tez Solutions support`. "
                                         "Entries are hash-chained (`integrity`) and cannot be edited or deleted. No passwords, tokens or 2FA codes are stored."),
                         "parameters": [
@@ -195,7 +195,7 @@ def build_spec(version: str, server_url: str = "") -> dict[str, Any]:
                 "get": {"tags": ["Sign-in history"], "summary": "Retention and alert settings (home owner, administrator, support)",
                         "responses": {"200": ok("LoginSettings"), "403": _err("Not allowed")}},
                 "put": {"tags": ["Sign-in history"], "summary": "Change retention (>= 90 days) and alerts (home owner / administrator + scope `logins:settings`)",
-                        "description": "Support can read but never weaken these settings.",
+                        "description": "Support can read but never weaken these settings. People with household limits can neither read nor change them.",
                         "requestBody": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginSettings"}}}},
                         "responses": {"200": ok("LoginSettings"), "400": _err("Invalid"), "403": _err("Not allowed / missing scope")}}},
             f"{BASE}/cloud": {

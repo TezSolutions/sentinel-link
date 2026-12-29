@@ -128,6 +128,18 @@ def manages_people(hass, user) -> bool:
     return member is None or member.manages_people
 
 
+def moves(hass, user) -> Any:
+    """(the device's own area) -> bool: may this person move that device to another room (TEZ-1040)? policy.Member.may_move_device is the
+    rule. It comes on top of sees(), and like there only home owner accounts are held to it."""
+    from . import _role
+    if _role(hass, user) != "homeowner":
+        return lambda _area: True
+    member, policy = _member(hass, user)
+    if policy is None or member is vu.CORRUPT:
+        return lambda _area: False
+    return member.may_move_device if member else lambda _area: True
+
+
 def usable(hass, user) -> Any:
     """entity_id -> bool: what this person may name in a rule or a scene."""
     ok, people = sees(hass, user), names_people(hass, user)

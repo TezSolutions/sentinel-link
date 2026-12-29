@@ -108,6 +108,13 @@ class Member:
         limited = self.areas is not None or bool(self.deny_entities) or bool(self.deny_commands)
         return self.role == OWNER or (self.role in (SUPPORT, ADULT) and not limited)
 
+    def may_move_device(self, area_id: str | None) -> bool:
+        """May this member put a device that is now in area_id into another room (TEZ-1040)? Whoever is limited to rooms only when the device's
+        own room is one of theirs: they see a device when they may see one of its values, and moving it would show them all the others."""
+        if self.areas is None and not ROLE_DEFS[self.role].get("needs_areas"):
+            return True
+        return area_id is not None and area_id in (self.areas or ())
+
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"role": self.role}
         if self.areas is not None:

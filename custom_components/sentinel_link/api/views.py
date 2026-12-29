@@ -573,7 +573,7 @@ def _hist(hass: HomeAssistant):
 
 class _LoginsBase(_Base):
     """Sign-in history.  Everybody who can use the API may read it; WHAT they get is decided by the same rules as the portal:
-    home owner, administrator and the vendor see every account's entries (administrators included), everyone else only their own.
+    home owner, administrator and the vendor see every account's entries (administrators included), everyone else and whoever has household limits only their own.
     A token capped below `manager` also sees only its own user's entries.  Entries cannot be created, edited or deleted here."""
 
     async def _hist_ctx(self, request: web.Request):
@@ -595,7 +595,7 @@ class LoginsView(_LoginsBase):
         c = await self._hist_ctx(request)
         if isinstance(c, web.Response):
             return c
-        _hass, _st, user, role, svc = c
+        _hass, st, user, role, svc = c
         q = request.query
         try:
             num = lambda k: float(q[k]) if k in q else None  # noqa: E731
@@ -610,7 +610,7 @@ class LoginsView(_LoginsBase):
             if key in q and q[key] not in allowed:
                 return _err(400, "invalid_query", f"{key} must be one of: {', '.join(allowed)}")
         alerts_only = q.get("alerts_only", "").lower() in ("1", "true", "yes")
-        res = svc.log.query(user.id, svc.role_of(user), role, user=q.get("user"), door=q.get("door"), outcome=q.get("outcome"),
+        res = svc.log.query(user.id, st.history_role(svc, user), role, user=q.get("user"), door=q.get("door"), outcome=q.get("outcome"),
                             method=q.get("method"), since=since, until=until, alerts_only=alerts_only, limit=limit, before=before)
         return web.json_response(res, headers=_JSON_HEADERS)
 
@@ -630,8 +630,8 @@ class LoginsSummaryView(_LoginsBase):
         c = await self._hist_ctx(request)
         if isinstance(c, web.Response):
             return c
-        _hass, _st, user, role, svc = c
-        return web.json_response(svc.log.summary(user.id, svc.role_of(user), role), headers=_JSON_HEADERS)
+        _hass, st, user, role, svc = c
+        return web.json_response(svc.log.summary(user.id, st.history_role(svc, user), role), headers=_JSON_HEADERS)
 
 
 class LoginsSettingsView(_LoginsBase):
@@ -642,18 +642,18 @@ class LoginsSettingsView(_LoginsBase):
         c = await self._hist_ctx(request)
         if isinstance(c, web.Response):
             return c
-        _hass, _st, user, role, svc = c
-        if svc.log.scope_for(svc.role_of(user), role) != "all":
+        _hass, st, user, role, svc = c
+        if svc.log.scope_for(st.history_role(svc, user), role) != "all":
             return _err(403, "forbidden", "Only the home owner, administrators and support can read these settings")
         return web.json_response({**svc.log.settings, "min_retention_days": svc.log.MIN_RETENTION_DAYS,
-                                  "can_change": svc.role_of(user) in ("homeowner", "admin")}, headers=_JSON_HEADERS)
+                                  "can_change": st.history_role(svc, user) in ("homeowner", "admin")}, headers=_JSON_HEADERS)
 
     async def put(self, request: web.Request) -> web.Response:
         c = await self._hist_ctx(request)
         if isinstance(c, web.Response):
             return c
         _hass, st, user, role, svc = c
-        hub_role = svc.role_of(user)
+        hub_role = st.history_role(svc, user)
         if hub_role not in ("homeowner", "admin") or svc.log.scope_for(hub_role, role) != "all":
             return _err(403, "forbidden", "Only the home owner and the administrator can change these settings")
         if "logins:settings" not in ((request.get("sl_token") or {}).get("scopes") or []):

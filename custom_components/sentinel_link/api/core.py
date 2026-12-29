@@ -178,6 +178,13 @@ class ApiState:
         m = gs.member_for(user)
         return m is not None and m.manages_people
 
+    def history_role(self, svc: Any, user: Any) -> str:
+        """The hub role to read the sign-in history and its settings with: household limits included (LoginService.reader_role, TEZ-1040)."""
+        if hasattr(svc, "reader_role"):
+            return svc.reader_role(user)
+        role = svc.role_of(user)                              # an older hub_mgmt
+        return role if role == "superadmin" or self.manages_people(user) else "limited"
+
     # ------------------------------------------------------------------ Link credentials
     async def authenticate(self, token: str) -> tuple[Any, dict[str, Any], str | None] | None:
         """Validate a Link bearer token -> (hub user, token record, effective role). Users and roles are read
@@ -392,7 +399,7 @@ class ApiState:
     @callback
     def _on_login(self, event: Event) -> None:
         """Sign-in history -> realtime `login` event (and `login_alert` when it triggers an alert), each subscriber getting only what
-        they may read: homeowner/admin/vendor see everybody's, everyone else only their own.  Passwords/tokens are never in an entry."""
+        they may read: homeowner/admin/vendor see everybody's, everyone else and whoever has household limits only their own.  Passwords/tokens are never in an entry."""
         if not self.enabled or not self.subscribers:
             return
         svc = (self.hass.data.get("hub_mgmt") or {}).get("logins")
@@ -404,7 +411,7 @@ class ApiState:
         for sub in list(self.subscribers.values()):
             try:
                 u = sub["user"]
-                hub_role = svc.role_of(u)
+                hub_role = self.history_role(svc, u)
                 link_role = self.role_for(u, sub.get("cap"))
                 if not svc.log.visible(e, u.id, hub_role, link_role):
                     continue
