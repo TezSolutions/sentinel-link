@@ -60,8 +60,10 @@ class ApiState:
         self.group_roles: dict[str, str] = {}
         self.default_role: str | None = None
         self.audit: deque[dict[str, Any]] = deque(maxlen=AUDIT_MAX)
-        # token -> (user_id, role_fn, send_fn, filters)
+        # who gets state events: id -> user, send, filters
         self.subscribers: dict[int, dict[str, Any]] = {}
+        # every signed-in live connection (Link WebSocket, subscribed or not, and /events), so it can be ended: id -> user_id, rec, outside, close
+        self.connections: dict[int, dict[str, Any]] = {}
         self._next_sub = 1
         self._unsub_bus: Callable[[], None] | None = None
         self.skip_reload = False  # set when an option change must not reload the entry
@@ -108,11 +110,7 @@ class ApiState:
         if getattr(self, "_unsub_users", None):
             self._unsub_users()
             self._unsub_users = None
-        for sub in list(self.subscribers.values()):
-            try:
-                sub["close"]()
-            except Exception:  # noqa: BLE001
-                pass
+        self.end_connections()
         self.subscribers.clear()
 
     @callback
@@ -180,11 +178,16 @@ class ApiState:
             self.close_tokens(self.book.revoke_user(rec["user_id"]))
             self.persist()
             return None
-        if tok.follows_site_rule(rec):
-            from .auth import _outside, site_only
-            if site_only(user, _outside(request)):
-                return None
+        from .auth import _outside
+        if self.site_rule_refuses(user, rec, _outside(request)):
+            return None
         return user, rec, self.role_for(user, rec.get("max_role"))
+
+    @staticmethod
+    def site_rule_refuses(user: Any, rec: dict[str, Any], outside: bool) -> bool:
+        """The one rule for new requests and for connections that are already open (TEZ-1060)."""
+        from .auth import site_only
+        return tok.follows_site_rule(rec) and site_only(user, outside)
 
     @callback
     def persist(self) -> None:
@@ -193,7 +196,7 @@ class ApiState:
 
     @callback
     def close_tokens(self, token_ids: list[str]) -> None:
-        """Drop live streams that were opened with any of these (now revoked) tokens."""
+        """End live connections that were opened with any of these (now revoked) tokens."""
         ids = set(token_ids)
         if not ids:
             return
@@ -202,13 +205,7 @@ class ApiState:
                 listener(list(ids))
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("token listener failed")
-        for sid, sub in list(self.subscribers.items()):
-            if sub.get("token_id") in ids:
-                try:
-                    sub["close"]()
-                except Exception:  # noqa: BLE001
-                    pass
-                self.subscribers.pop(sid, None)
+        self.end_connections(lambda c: c["rec"]["id"] in ids)
 
     async def _end_idle_phones(self) -> None:
         """A phone nobody used for 90 days is signed out (TEZ-1016). It stays in the list of phones until somebody removes it
@@ -220,7 +217,8 @@ class ApiState:
                 await gs.phone_expired(rec["id"], rec["user_id"])
 
     async def _sweep(self, _now: Any = None) -> None:
-        """Every minute: expire tokens, revoke those of removed/disabled users, close their streams, flush to disk."""
+        """Every minute: expire tokens, revoke those of removed/disabled users, end their connections and those from the internet of an account
+        that is "local only" by now (TEZ-1060), flush to disk."""
         await self._end_idle_phones()
         self.book.purge()
         gone, self.book.expired = self.book.expired, []
@@ -239,7 +237,8 @@ class ApiState:
             if u is None or not u.is_active:
                 self.close_tokens(self.book.revoke_user(uid))
         live = set(self.book.tokens) | set(self.book.access)
-        self.close_tokens([s["token_id"] for s in self.subscribers.values() if s.get("token_id") and s["token_id"] not in live])
+        self.close_tokens([c["rec"]["id"] for c in self.connections.values() if c["rec"]["id"] not in live])
+        self.end_connections(lambda c: self.site_rule_refuses(users.get(c["user_id"]), c["rec"], c["outside"]))
         for t in [t for t, p in self.pending.items() if p["exp"] < time.time()]:
             self.pending.pop(t, None)
         if self.book.dirty:
@@ -314,14 +313,32 @@ class ApiState:
         self._schedule_save()
 
     # ------------------------------------------------------------- realtime
-    def add_subscriber(self, user: Any, send: Callable[[dict[str, Any]], None], close: Callable[[], None],
-                       domains: set[str] | None = None, entity_ids: set[str] | None = None,
-                       token_id: str | None = None, cap: str | None = None) -> int:
+    def add_connection(self, user: Any, rec: dict[str, Any], request: Any, close: Callable[[], None]) -> int:
+        """Remember a signed-in live connection and where it came from.  ``close`` must end it for good."""
+        from .auth import _outside
+        cid = self._next_sub
+        self._next_sub += 1
+        self.connections[cid] = {"user_id": user.id, "rec": rec, "outside": _outside(request), "close": close}
+        return cid
+
+    def remove_connection(self, cid: int) -> None:
+        self.connections.pop(cid, None)
+
+    @callback
+    def end_connections(self, which: Callable[[dict[str, Any]], bool] = lambda _c: True) -> None:
+        for cid, c in list(self.connections.items()):
+            if which(c):
+                self.connections.pop(cid, None)
+                try:
+                    c["close"]()
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("closing a live connection failed", exc_info=True)
+
+    def add_subscriber(self, user: Any, send: Callable[[dict[str, Any]], None],
+                       domains: set[str] | None = None, entity_ids: set[str] | None = None, cap: str | None = None) -> int:
         sid = self._next_sub
         self._next_sub += 1
-        self.subscribers[sid] = {"user": user, "send": send, "close": close,
-                                 "domains": domains or set(), "entity_ids": entity_ids or set(),
-                                 "token_id": token_id, "cap": cap}
+        self.subscribers[sid] = {"user": user, "send": send, "domains": domains or set(), "entity_ids": entity_ids or set(), "cap": cap}
         return sid
 
     def remove_subscriber(self, sid: int) -> None:

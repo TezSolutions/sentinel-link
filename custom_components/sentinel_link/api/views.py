@@ -339,18 +339,17 @@ class EventsView(_Base):
                 queue.put_nowait(None)
 
         def close() -> None:
-            try:
-                queue.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+            while not queue.empty():        # nothing that is still waiting goes out any more
+                queue.get_nowait()
+            queue.put_nowait(None)
 
         resp = web.StreamResponse(headers={
             "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no", "Connection": "keep-alive"})
         await resp.prepare(request)
-        rec = request.get("sl_token") or {}
+        rec = request["sl_token"]
         cap = rec.get("max_role")
-        sid = st.add_subscriber(user, send, close, domains, ents, token_id=rec.get("id"), cap=cap)
+        sid, cid = st.add_subscriber(user, send, domains, ents, cap=cap), st.add_connection(user, rec, request, close)
         try:
             if q.get("initial", "1") != "0":
                 cfg, role, states = st.visible_states(user, cap)
@@ -370,6 +369,7 @@ class EventsView(_Base):
             pass
         finally:
             st.remove_subscriber(sid)
+            st.remove_connection(cid)
         return resp
 
     @staticmethod

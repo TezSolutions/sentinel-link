@@ -170,7 +170,7 @@ def build_spec(version: str, server_url: str = "") -> dict[str, Any]:
                 "tags": ["Realtime"], "summary": "WebSocket stream (upgrade request)", "security": [],
                 "description": "Messages: server `auth_required` -> client `{type:auth, access_token}` -> `auth_ok` -> client "
                                "`{type:subscribe, domains?, entity_ids?, initial?}` -> `subscribed`, `snapshot`, then `state` / `removed` events (administrators also get `user` events: created, removed, role_changed, ...; everyone gets `login` / `login_alert` events within their sign-in-history scope) "
-                               "events. Client may send `{type:ping}`. Closed with code 4004 when the token is revoked.",
+                               "events. Client may send `{type:ping}`. Closed with code 4004 when the token is revoked or expires, or when the account may no longer be used from where you are.",
                 "responses": {"101": {"description": "Switching protocols"}}}},
             f"{BASE}/logins": {
                 "get": {"tags": ["Sign-in history"], "summary": "Sign-in history (audit / compliance)",
