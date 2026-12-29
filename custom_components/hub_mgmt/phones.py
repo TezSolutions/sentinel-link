@@ -1,4 +1,4 @@
-"""Hub Mgmt: the portal page People > Phones (TEZ-1016). Capability `phones`: home owner and administrators.
+"""Hub Mgmt: the portal page People > Phones (TEZ-1016). Capability `phones`: home owner and administrators without household limits.
 
   hub_mgmt/phones_list     phones with their person and last use, and the people who can get one
   hub_mgmt/phone_invite    {user_id, set_role?} -> the "Add phone" code as a QR picture and as a link

@@ -119,10 +119,14 @@ def _role(hass, user) -> str:
     return hass.data[DOMAIN]["user_roles"].get(user.id, "user")
 
 
+# Rights over other people, which household limits take away (TEZ-1039). `phones` too (TEZ-1066): a setup code signs in as its person.
+_PEOPLE_CAPS = frozenset({"users", "phones"})
+
+
 def _caps_of(hass, user) -> frozenset[str]:
-    """What this person may do: the role's capabilities, without `users` for anyone the owner has limited (TEZ-1039)."""
+    """What this person may do: the role's capabilities, without the rights over other people for anyone the owner has limited."""
     caps = frozenset(CAPS.get(_role(hass, user), ()))
-    return caps if "users" not in caps or vision.manages_people(hass, user) else caps - {"users"}
+    return caps if not caps & _PEOPLE_CAPS or vision.manages_people(hass, user) else caps - _PEOPLE_CAPS
 
 
 def _has_cap(hass, user, cap: str) -> bool:

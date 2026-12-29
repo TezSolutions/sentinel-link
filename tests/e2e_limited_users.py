@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """People with household limits, through the portal and the Link API: they cannot manage users (TEZ-1039), see only their own sign-ins and
-not the alert settings, and cannot move a device that is only partly in their rooms (TEZ-1040).
+not the alert settings, cannot move a device that is only partly in their rooms (TEZ-1040), and cannot see, add or remove phones (TEZ-1066).
 usage: e2e_limited_users.py <host> <admin_user>      (HA_UI_PASS from env/~/.bashrc; HUB_URL for the hub core, see run_all.sh)
 Uses only throwaway users and rooms prefixed 'e2elu' and one throwaway Link app; all are removed in `finally`. Never touches real users. One real
 device is moved between rooms (as in e2e_areas.py, it is not switched or reconfigured) and put back; the alert settings are put back too."""
@@ -155,7 +155,7 @@ async def main():
         a = await core(http, {"type": "config/auth/create", "name": "E2ELU Admin", "group_ids": ["system-admin"]},
                        lambda o: {"type": "config/auth_provider/homeassistant/create", "user_id": o[0]["result"]["user"]["id"], "username": "e2eluadm", "password": PW})
         ok("create a second administrator", all(x.get("success") for x in a), a)
-        ids = {n[5:]: u["id"] for n, u in (await users()).items() if (n or "").startswith("e2elu")}
+        now = await users(); ids = {n[5:]: u["id"] for n, u in now.items() if (n or "").startswith("e2elu")}; boss = now[ADMIN]["id"]
         d = await ws(adm, "sentinel_link/token_create", user_id=ids["view"], name="e2elu key", max_role="viewer", expires_in_days=1)
         key = (d.get("result") or {}).get("id"); ok("a service token to protect", key, d); tokens.append(key)
         d = await ws(adm, "sentinel_link/token_create", user_id=ids["adm"], name="e2elu adm", max_role="admin", scopes=SCOPES, expires_in_days=1)
@@ -187,12 +187,19 @@ async def main():
                 ok(f"{who}: cannot make a '{role}' account", not d.get("ok") and err(d) == "unauthorized", d)
             for c, a in portal.items():
                 d = await ws(s, "hub_mgmt/" + c, **a); ok(f"{who}: {c} refused", not d.get("ok") and err(d) == "unauthorized", d)
+            ok(f"{who}: the portal is told: no phones page", "phones" not in w.get("caps", ["phones"]), w)
+            for what, c, a in (("the list of phones", "phones_list", {}), ("a setup code for the administrator", "phone_invite", {"user_id": boss}),
+                               ("a setup code for another person", "phone_invite", {"user_id": ids["mgr"], "set_role": "adult"}),
+                               ("a setup code for themselves", "phone_invite", {"user_id": ids[who]}), ("remove a phone", "phone_remove", {"phone": "0" * 32})):
+                d = await ws(s, "hub_mgmt/" + c, **a); ok(f"{who}: {what} refused", not d.get("ok") and err(d) == "unauthorized", {**d, "result": bool(d.get("result"))})
             d = await ws(s, "hub_mgmt/profile"); ok(f"{who}: own profile still works", d.get("ok"), d)
             d = await ws(s, "hub_mgmt/signin_methods"); ok(f"{who}: own sign-in methods still work", d.get("ok"), d)
             tk = await link_token(http, "e2elu" + who, PW)
             for m, p, b in (("GET", "/users", None), ("POST", "/users", {"name": "E2ELU X", "username": "e2elux", "password": PW, "role": "viewer"}),
                             ("DELETE", "/users/" + ids["view"], None), ("POST", f"/users/{ids['mgr']}/password", {"password": PW2})):
                 st, d = await rest(http, tk, m, p, b); ok(f"{who}: Link API {m} {p.split('/')[1]} refused", st == 403, (st, d))
+            for m, p, b in (("POST", "/gateway/phones/invites", {"user_id": boss}), ("GET", "/gateway/members", None)):
+                st, d = await rest(http, tk, m, p, b); ok(f"{who}: Link API {m} {p} refused", st == 403, st)
             await nothing_changed(who); await s.close()
 
         # ---- sign-in history and rooms (TEZ-1040)
@@ -262,6 +269,7 @@ async def main():
             st, d = await rest(http, at2, "GET", "/auth/tokens?all=1"); ok(f"administrator as {name}: sees own tokens only", st == 200 and {x["user_id"] for x in d["tokens"]} <= {ids["adm"]}, (st, d))
         s, st = await login("e2eluadm", PW); ok("administrator as child: portal sign-in", st == 200, st)
         d = await ws(s, "hub_mgmt/user_create", name="E2ELU X", username="e2elux", password=PW, role="viewer"); ok("administrator as child: portal create refused", err(d) == "unauthorized", d)
+        d = await ws(s, "hub_mgmt/phone_invite", user_id=boss); ok("administrator as child: no setup code for others", err(d) == "unauthorized", {**d, "result": bool(d.get("result"))})
         d = await ws(s, "sentinel_link/token_create", user_id=ids["mgr"], name="e2elu x", max_role="manager", expires_in_days=1); ok("administrator as child: no token for others", err(d) == "forbidden", d)
         d = await ws(s, "sentinel_link/token_revoke", token_id=key); ok("administrator as child: cannot revoke for others", err(d) == "forbidden", d)
         await s.close(); await nothing_changed("administrator")
@@ -273,6 +281,7 @@ async def main():
             if body:
                 await limit("free", body)
             w = (await ws(s, "hub_mgmt/whoami")).get("result") or {}; ok(f"free, {name}: has the users page", "users" in w.get("caps", []) and w.get("assignable") == ["manager", "operator", "viewer"], w)
+            d = await ws(s, "hub_mgmt/phones_list"); ok(f"free, {name}: sees the phones", d.get("ok"), d)
             d = await ws(s, "hub_mgmt/user_create", name="E2ELU New", username="e2elunew", password=PW, role="viewer"); ok(f"free, {name}: creates", d.get("ok"), d)
             n = {"user_id": (d.get("result") or {}).get("id", "")}
             for c, a in (("user_password", {**n, "password": PW2}), ("user_set_role", {**n, "role": "manager"}), ("user_rename", {**n, "name": "E2ELU Newer"}),

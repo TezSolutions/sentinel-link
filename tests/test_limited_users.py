@@ -145,6 +145,7 @@ def refused(m, hub, who):
         assert (e.value.status, e.value.code) == (403, "forbidden"), name
     assert hub.did == [] and hub.data["hub_mgmt"]["user_roles"] == roles
     assert not hub.api.may_manage(u) and not m.pkg._has_cap(hub, u, "users") and "users" not in m.pkg._caps_of(hub, u)
+    assert not m.pkg._has_cap(hub, u, "phones") and "phones" not in m.pkg._caps_of(hub, u)
     assert m.pkg._manageable_roles(hub, u) == set()
     assert not any(m.pkg._removable_user(hub, t, u) for t in hub.people.values())
 
@@ -154,7 +155,7 @@ def allowed(m, make, who):
         hub = make()
         asyncio.run(change(hub.api, hub.people[who]))
         assert hub.did or name == "set_role", name
-    assert hub.api.may_manage(hub.people[who]) and m.pkg._has_cap(hub, hub.people[who], "users")
+    assert hub.api.may_manage(hub.people[who]) and m.pkg._has_cap(hub, hub.people[who], "users") and m.pkg._has_cap(hub, hub.people[who], "phones")
 
 
 @pytest.mark.parametrize("who", ["home", "adm"])
@@ -191,9 +192,18 @@ def test_other_roles_never_had_the_right(m, who):
     refused(m, Hub(m, {who: {"role": "adult"}}), who)
 
 
-def test_limits_take_only_the_users_right(m):
+def test_limits_take_only_the_rights_over_other_people(m):
+    """`users`, and `phones` (TEZ-1066): the setup code of another person's phone signs in as that person."""
     hub = Hub(m, {"home": {"role": "child"}})
-    assert m.pkg._caps_of(hub, hub.people["home"]) == m.pkg.CAPS["homeowner"] - {"users"}
+    assert m.pkg._caps_of(hub, hub.people["home"]) == m.pkg.CAPS["homeowner"] - {"users", "phones"}
+
+
+def test_every_phones_command_needs_a_right_that_limits_take():
+    """All but phone_session, which ties the caller's own portal session to a phone and names nobody else."""
+    src = (CC / "hub_mgmt/phones.py").read_text()
+    guard = dict(re.findall(r'"type"\): "hub_mgmt/(phone\w+)".*?\n(?:.*\n)?@websocket_api\.async_response\n@(\w+)\n', src))
+    assert guard == {"phones_list": "_phones", "phone_invite": "_phones", "phone_remove": "_phones", "phone_session": "_profile"}
+    assert src.count("@websocket_api.websocket_command(") == len(guard) and '_phones = _cap("phones",' in src
 
 
 def test_a_limit_set_later_counts_at_once(m):
