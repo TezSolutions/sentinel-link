@@ -364,3 +364,42 @@ def test_oauth_session_tokens_carry_no_scopes():
 
 def test_scope_list_is_closed():
     assert T.SCOPES == ("users:write", "users:password", "logins:settings", "cloud:manage")
+
+
+# ---------------------------------------------------------------- phones (TEZ-1016)
+def phone_book(now=1000):
+    b = book_with_app()
+    assert b.save_client(T.PHONE_CLIENT_ID, "Sentinel", ["in.tezsolutions.homesentinel://oauth"]) == []
+    return b, b.issue_session("u1", T.PHONE_CLIENT_ID, now=now)
+
+
+def test_is_phone_covers_both_tokens_of_the_app_and_nothing_else():
+    b, s = phone_book()
+    assert T.is_phone(b.authenticate(s["access_token"], now=1001)) and T.is_phone(b.tokens[s["refresh_id"]])
+    other = b.issue_session("u1", "com.acme.app", now=1000)
+    assert not T.is_phone(b.authenticate(other["access_token"], now=1001)) and not T.is_phone(None)
+
+
+def test_phone_ends_after_90_days_without_use():
+    b, s = phone_book()
+    last = 1000 + T.PHONE_IDLE_TTL
+    assert b.idle_phones(now=last - 1) == [] and [r["id"] for r in b.idle_phones(now=last)] == [s["refresh_id"]]
+    assert b.refresh(s["refresh_token"], T.PHONE_CLIENT_ID, now=last) is None
+
+
+def test_phone_in_use_never_ends():
+    b, s = phone_book()
+    t, tok = 1000, s["refresh_token"]
+    for _ in range(4):
+        t += T.PHONE_IDLE_TTL - 60
+        out = b.refresh(tok, T.PHONE_CLIENT_ID, now=t)
+        assert out is not None
+        tok = out["refresh_token"]
+    assert b.idle_phones(now=t + 1) == []
+
+
+def test_other_apps_do_not_expire():
+    b = book_with_app()
+    s = b.issue_session("u1", "com.acme.app", now=1000)
+    assert b.idle_phones(now=1000 + 10 * T.PHONE_IDLE_TTL) == []
+    assert b.refresh(s["refresh_token"], "com.acme.app", now=1000 + 10 * T.PHONE_IDLE_TTL) is not None

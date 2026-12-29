@@ -81,7 +81,7 @@ class St:
     def role_for(self, user):
         return "admin" if user.admin else "user"
 
-    def add_subscriber(self, user, send, close, cap=None):
+    def add_subscriber(self, user, send, cap=None):
         self.subs[self.next] = (user, send, cap)
         self.next += 1
         return self.next - 1

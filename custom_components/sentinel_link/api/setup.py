@@ -78,11 +78,7 @@ async def async_set_enabled(hass: HomeAssistant, enabled: bool) -> None:
     st.throttle = tok_throttle()      # switching the API off/on also clears sign-in lockouts and half-finished sign-ins
     st.pending.clear()
     if not enabled:
-        for sub in list(st.subscribers.values()):
-            try:
-                sub["close"]()
-            except Exception:  # noqa: BLE001
-                pass
+        st.end_connections()
         st.subscribers.clear()
         from ..gateway import get as gw_get
         if (gs := gw_get(hass)) is not None:

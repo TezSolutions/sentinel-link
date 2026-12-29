@@ -79,7 +79,7 @@ def mods():
     sys.modules[sl].rbac = _mod(f"{sl}.rbac")
     _mod(f"{sl}.core", API_DATA="sentinel_link_api", ApiState=object)
     _mod(f"{sl}.openapi", BASE="/api/sentinel_link/v1")
-    _mod(f"{sl}.views", _JSON_HEADERS={}, _Base=object, _api=lambda hass: hass.data["st"], _bearer=None,
+    _mod(f"{sl}.views", _JSON_HEADERS={}, _Base=object, _api=lambda hass: hass.data["st"], _bearer=None, note_phone_refused=None,
          _err=lambda status, code, message, **k: web.json_response({"error": {"code": code, "message": message}}, status=status))
     out.auth = _load(f"{sl}.auth", CC / "sentinel_link/api/auth.py")
     yield out
@@ -479,8 +479,72 @@ def test_new_service_tokens_follow_the_account_and_older_ones_do_not(mods):
     assert not t.follows_site_rule(book.authenticate(secret))
     assert t.follows_site_rule(book.authenticate(book.issue_session("ivan", "app")["access_token"]))
     assert not t.follows_site_rule(book.authenticate(book.issue_relay("ivan", "viewer")))
-    src = (CC / "sentinel_link/api/core.py").read_text()
-    assert re.search(r"if tok\.follows_site_rule\(rec\):.*?if site_only\(user, _outside\(request\)\):\s+return None", src, re.S)
+
+
+@pytest.fixture
+def core(mods, monkeypatch):
+    """The real api/core.py on the same stand-ins."""
+    sl = "custom_components.sentinel_link.api"
+    for n, attrs in {"homeassistant.const": {"EVENT_STATE_CHANGED": "state_changed"}, "homeassistant.helpers.device_registry": {}, "homeassistant.helpers.entity_registry": {},
+                     "homeassistant.helpers.event": {"async_track_time_interval": None}, f"{sl}.commands": {}, f"{sl}.netaddr": {},
+                     f"{sl}.cloud": {"CloudChannel": lambda st: types.SimpleNamespace(check_admin=lambda: asyncio.sleep(0), stop=lambda: None)}}.items():
+        m = types.ModuleType(n)
+        m.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, n, m)
+        monkeypatch.setattr(sys.modules[n.rpartition(".")[0]], n.rpartition(".")[2], m, raising=False)
+    for n in ("Event", "State"):
+        monkeypatch.setattr(sys.modules["homeassistant.core"], n, object, raising=False)
+    monkeypatch.setattr(sys.modules[f"{sl}.rbac"], "default_exposure", dict, raising=False)
+    monkeypatch.setitem(sys.modules, f"{sl}.core_under_test", None)
+    return _load(f"{sl}.core_under_test", CC / "sentinel_link/api/core.py")
+
+
+def test_link_open_connections_end_when_the_account_becomes_local_only(mods, core, monkeypatch):
+    """TEZ-1060: the minute check ends what came from the internet; the site, the tailnet and service tokens from before the rule stay."""
+    ivan = types.SimpleNamespace(id="ivan", name="Ivan", is_active=True, system_generated=False, local_only=False)
+    nora = types.SimpleNamespace(id="nora", name="Nora", is_active=True, system_generated=False, local_only=False)
+
+    async def users():
+        return [ivan, nora]
+
+    async def user(uid):
+        return {"ivan": ivan, "nora": nora}.get(uid)
+    st = core.ApiState(types.SimpleNamespace(data={}, auth=types.SimpleNamespace(async_get_users=users, async_get_user=user)), "e", True, "n", "1")
+    monkeypatch.setattr(st, "persist", lambda: None)
+    monkeypatch.setattr(st, "role_for", lambda *_: "viewer")
+    st.book.clients["app"] = {"client_id": "app", "name": "App", "redirect_uris": ["app://cb"]}
+    session = st.book.issue_session("ivan", "app")["access_token"]
+    ivans, noras = st.book.authenticate(session), st.book.authenticate(st.book.issue_session("nora", "app")["access_token"])
+    (new, new_secret), (old, old_secret) = (st.book.create_long_lived("ivan", n, max_role="viewer") for n in ("new", "old"))
+    del old["site_rule"]
+    ended = []
+
+    def visit(addr):
+        return types.SimpleNamespace(remote="127.0.0.1", headers={"X-Sentinel-Client-IP": addr})
+
+    def join(name, who, rec, addr):
+        return st.add_connection(who, rec, visit(addr), lambda: ended.append(name))
+    for name, who, rec, addr in (("app", ivan, ivans, INTERNET), ("new token", ivan, new, INTERNET), ("old token", ivan, old, INTERNET), ("app, site", ivan, ivans, LAN),
+                                  ("app, tailnet", ivan, ivans, TAILNET), ("new token, site", ivan, new, LAN), ("nora", nora, noras, INTERNET)):
+        join(name, who, rec, addr)
+    st.remove_connection(join("left", ivan, ivans, INTERNET))
+    asyncio.run(st._sweep())
+    assert ended == [] and len(st.connections) == 7
+    ivan.local_only = True
+    asyncio.run(st._sweep()); asyncio.run(st._sweep())
+    assert ended == ["app", "new token"]            # once each
+    for secret, outside_ok in ((session, False), (new_secret, False), (old_secret, True)):       # and new requests follow the same rule
+        assert bool(asyncio.run(st.authenticate(secret, visit(INTERNET)))) is outside_ok and asyncio.run(st.authenticate(secret, visit(LAN)))
+    st.close_tokens(st.book.revoke(old["id"]))      # revoking still ends a connection at once, wherever it is
+    assert ended[2:] == ["old token"]
+    nora.is_active = False
+    asyncio.run(st._sweep())
+    assert ended[3:] == ["nora"]
+    st.book.access[ivans["id"]]["expires"] = 0      # and so does the end of the token, on the site too
+    asyncio.run(st._sweep())
+    assert ended[4:] == ["app, site", "app, tailnet"] and [c["rec"] for c in st.connections.values()] == [new]
+    st.async_stop()
+    assert ended[6:] == ["new token, site"] and not st.connections
 
 
 def test_every_place_that_takes_a_link_token_passes_the_request():

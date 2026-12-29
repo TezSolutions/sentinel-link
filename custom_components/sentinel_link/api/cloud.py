@@ -607,7 +607,7 @@ class CloudChannel:
         cap = self._may_feed()                       # re-read AFTER the await: the level may have dropped meanwhile
         if user is None or not user.is_active or self._sub is not None or cap is None:
             return
-        self._sub = self.st.add_subscriber(user, self._on_event, lambda: None, cap=cap)
+        self._sub = self.st.add_subscriber(user, self._on_event, cap=cap)
 
     def _unsubscribe(self) -> None:
         if self._sub is not None:

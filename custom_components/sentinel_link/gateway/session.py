@@ -33,6 +33,7 @@ except ImportError:  # pragma: no cover
     from homeassistant.helpers.target import TargetSelectorData as TargetSelection  # type: ignore[assignment]
     from homeassistant.helpers.target import async_extract_referenced_entity_ids
 
+from ..api.tokens import is_phone
 from . import policy as P
 from . import rules as R
 
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 RESUB_DELAY = 0.5      # coalesce a burst of registry updates into one resubscribe
 RECHECK_EVERY = 60.0   # the session re-reads the user, their member entry and their Link session this often
+PHONE_COMMANDS = frozenset({"mobile_app/push_notification_channel", "mobile_app/push_notification_confirm", "unsubscribe_events", "ping"})
 DENIED, HANDLED, PASS = "denied", "handled", "pass"
 
 
@@ -229,6 +231,8 @@ class GatewaySession:
         self.user_name: str | None = None
         self.session_id: str | None = None    # Link refresh session or long-lived token: the device binding
         self.token: dict[str, Any] | None = None
+        self.phone = False                    # opened with the Sentinel app's token
+        self.outside = True                   # from the internet; read at sign-in
         self.children: dict[int, _Child] = {}
         self._unsubs: list[Callable[[], None]] = []
         self._resub_handle: asyncio.TimerHandle | None = None
@@ -334,7 +338,9 @@ class GatewaySession:
                             result="no_role", session=self.sid)
             return False
         user, rec, _ = res
-        self.member, self.token = member, rec
+        self.member, self.token, self.phone = member, rec, is_phone(rec)
+        from ..api.auth import _outside
+        self.outside = _outside(self.request)
         self.user_id, self.user_name = user.id, user.name
         self.session_id = rec.get("refresh_id") or rec["id"]
         self.scope = Scope(self.hass, member)
@@ -352,12 +358,14 @@ class GatewaySession:
 
     async def _recheck_loop(self) -> None:
         """Long sessions: the user, their role and their Link session are re-read every minute. A removed or
-        disabled user, a revoked session or a changed role ends the socket (the client reconnects)."""
+        disabled user, a revoked session or a changed role ends the socket (the client reconnects). So does "local only"
+        for a socket from the internet (TEZ-1060); its reconnect is refused."""
         while True:
             await asyncio.sleep(RECHECK_EVERY)
             user = await self.hass.auth.async_get_user(self.user_id or "")
             alive = self.session_id in self.gs.api.book.tokens or self.session_id in self.gs.api.book.access
-            if user is None or not user.is_active or not alive or self.gs.member_for(user) != self.member:
+            if (user is None or not user.is_active or not alive or self.gs.member_for(user) != self.member
+                    or self.gs.api.site_rule_refuses(user, self.token or {}, self.outside)):
                 self.close("session ended or role changed")
                 return
 
@@ -425,6 +433,10 @@ class GatewaySession:
         mid, t = m["id"], m["type"]
         if mid <= conn.last_id:
             conn.async_handle(m)  # HA's own id-reuse error
+            return
+        if self.phone and t not in PHONE_COMMANDS:       # the app uses this socket for direct alerts only (TEZ-1016)
+            self._deny(mid, t, P.UNAUTHORIZED, f"The phone app may not use {t}.")
+            conn.last_id = mid
             return
         cls, err = self.gs.allowlist.decide(member, t)
         if err is not None:

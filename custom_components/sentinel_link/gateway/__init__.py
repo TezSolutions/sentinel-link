@@ -59,6 +59,9 @@ class GatewayState:
         self.audit = audit_mod.AuditLog(hass.config.path(AUDIT_FILE))
         self._pending_audit: list[dict[str, Any]] = []
         self._audit_scheduled = False
+        self.app_sessions: list[str] = []                  # portal sessions opened in an app that did not say which phone it is
+        self.ended: list[str] = []                         # portal sessions of removed phones, ended again after a hard stop
+        self._refused_at: dict[str, float] = {}            # phone session -> when a refusal last went into the history
         self.sessions: set[Any] = set()                    # live gateway WebSocket sessions
         self.relay_credential: str | None = None
         self.push_queue: asyncio.Queue[tuple[str, bytes, bool, float]] = asyncio.Queue(PUSH_QUEUE_MAX)
@@ -79,6 +82,9 @@ class GatewayState:
         self.settings["relay_hosts"] = push.current_relay_hosts(self.settings["relay_hosts"])
         self.devices = dict(data.get("devices") or {})
         self.hooks = {d["hook"]: wid for wid, d in self.devices.items() if d.get("hook")}
+        self.app_sessions = [x for x in data.get("app_sessions") or [] if isinstance(x, str)]
+        self.ended = [x for x in data.get("ended") or [] if isinstance(x, str)]
+        self._drop_hub_sessions(self.ended)       # the core saves its own list a moment later than we do
         self.relay_credential = await self.hass.async_add_executor_job(self._read_credential)
         self._apply_gates()
         if not self.allowlist.active:
@@ -105,7 +111,8 @@ class GatewayState:
         await self.store.async_save(self._data())
 
     def _data(self) -> dict[str, Any]:
-        return {"members": self.members, "settings": self.settings, "devices": self.devices}
+        return {"members": self.members, "settings": self.settings, "devices": self.devices,
+                "app_sessions": self.app_sessions, "ended": self.ended}
 
     @callback
     def save(self) -> None:
@@ -160,6 +167,105 @@ class GatewayState:
         for s in list(self.sessions):
             if s.session_id in ids:
                 s.close("token revoked")
+
+    # ------------------------------------------------------------------ phones (TEZ-1016)
+    def find_mark(self, mark: str) -> str | None:
+        """The phone (webhook id) an app's portal page belongs to."""
+        from .phones import portal_mark
+        return next((wid for wid in self.devices if portal_mark(wid) == mark), None)
+
+    @callback
+    def _drop_hub_sessions(self, ids: list[str]) -> int:
+        """End portal sessions. Each is a refresh token of the hub core; the core closes the portal's connection with it."""
+        n = 0
+        for tid in ids:
+            rt = self.hass.auth.async_get_refresh_token(tid)
+            if rt is not None:
+                self.hass.auth.async_remove_refresh_token(rt)
+                n += 1
+        return n
+
+    async def bind_portal_session(self, token_id: str, mark: str | None) -> bool:
+        """A portal session was opened inside the app: tie it to the phone. False when the hub does not know that phone.
+        Without a mark (an older app) the session ends when any phone is removed: too often rather than never."""
+        if mark is None:
+            ids = self.app_sessions
+        else:
+            wid = self.find_mark(mark)
+            if wid is None:
+                return False
+            ids = self.devices[wid].setdefault("portal", [])
+        ids[:] = [x for x in ids if self.hass.auth.async_get_refresh_token(x) is not None and x != token_id] + [token_id]
+        await self.save_now()
+        return True
+
+    async def end_portal_sessions(self, dev: dict[str, Any]) -> int:
+        ids = [*(dev.pop("portal", None) or []), *self.app_sessions]
+        self.app_sessions = []
+        self.ended = (self.ended + ids)[-100:]
+        await self.save_now()
+        return self._drop_hub_sessions(ids)
+
+    async def remove_phone(self, webhook_id: str, actor: Any) -> dict[str, Any] | None:
+        """Take a phone away: its tokens, its alerts, its hub registration and the portal session in its app, all at once.
+        None when the hub does not know it."""
+        d = self.devices.pop(webhook_id, None)
+        if d is None:
+            return None
+        self.hooks.pop(d.get("hook"), None)
+        # The phone's own session ends too, unless another connected phone still uses it. All is written now, not with the
+        # usual delay: a hub restart in that time would bring the phone back without its registration.
+        session = d.get("session") or ""
+        if not any(x.get("session") == session for x in self.devices.values()):
+            self.api.close_tokens(self.api.book.revoke_phone(session))
+        portal = await self.end_portal_sessions(d)        # saves the removal as well
+        await self.api.save_now()
+        # Plan section 9: removing a phone removes it from the hub too (its mobile_app registration, the webhook, the
+        # device and its sensors), not only the gateway binding. Pushes stop with the hook above.
+        from .views import _remove_registration
+        removed = await _remove_registration(self.hass, webhook_id)
+        member = self.member_for(actor)
+        self.log(actor_id=actor.id, actor=actor.name, role=member.role if member else None, kind="admin", command="gateway/device/remove",
+                 result="ok", detail={"webhook": webhook_id[:8], "registration": removed, "n": portal})
+        await self.history("phone_removed", d.get("user_id"), d.get("name"), by=actor)
+        return {"registration_removed": removed, "portal_sessions": portal}
+
+    async def phone_expired(self, session_id: str, user_id: str) -> None:
+        dev = next((d for d in self.devices.values() if d.get("session") == session_id), None)
+        if dev is not None and dev.get("portal"):
+            ids, dev["portal"] = dev["portal"], []
+            await self.save_now()
+            self._drop_hub_sessions(ids)
+        await self.history("phone_expired", user_id, dev.get("name") if dev else None)
+
+    @callback
+    def phone_refused(self, user: Any, rec: dict[str, Any], what: str) -> None:
+        """A phone's token was used outside the phone's own paths. Every try goes into the gateway log, one an hour per
+        phone into the history that people read."""
+        self.metrics["denied"] += 1
+        self.log(actor_id=user.id, actor=user.name, role=None, kind="deny", command=f"http:{what}", result="denied:phone_token")
+        sid, now = rec.get("refresh_id") or rec["id"], time.monotonic()
+        if now - self._refused_at.get(sid, -3600.0) < 3600:
+            return
+        self._refused_at = {k: v for k, v in self._refused_at.items() if now - v < 3600}
+        self._refused_at[sid] = now
+        dev = next((d for d in self.devices.values() if d.get("session") == sid), None)
+        self.hass.async_create_task(self.history("phone_refused", user.id, dev.get("name") if dev else None))
+
+    async def history(self, outcome: str, user_id: str | None, phone: str | None, *, by: Any = None, ip: str | None = None) -> None:
+        """One line in the portal's sign-in history. Never raises: the history must not stop a removal."""
+        svc = (self.hass.data.get("hub_mgmt") or {}).get("logins")
+        if svc is None:
+            return
+        try:
+            who = None
+            if by is not None and by.id != user_id:
+                vendor = by.id in (self.hass.data.get("hub_mgmt") or {}).get("superadmins", ())
+                who = "Tez Solutions support" if vendor else by.name
+            user = await self.hass.auth.async_get_user(user_id) if user_id else None
+            await svc.record(user=user, door="link_app", outcome=outcome, ip=ip, kind="access", item=(phone or "").strip()[:60] or "Phone", by=who)
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("phone history: could not record %s", outcome, exc_info=True)
 
     # ------------------------------------------------------------------ audit
     @callback

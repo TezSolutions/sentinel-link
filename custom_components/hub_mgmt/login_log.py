@@ -27,7 +27,7 @@ OUTCOMES = ("success", "wrong_password", "wrong_2fa", "blocked", "downloaded",
             "wrong_provider_token", "not_linked", "keys_unavailable", "code_sent", "wrong_code", "code_limit", "bridge_down",
             "link", "link_pending", "unlink",
             # kind "access" (TEZ-1017): what can get in without a person signing in. "item" names the token or the phone.
-            "token_added", "token_removed", "token_expired", "phone_added", "phone_removed", "phone_refused", "phone_expired")
+            "token_added", "token_removed", "token_expired", "phone_added", "phone_removed", "phone_refused", "phone_expired", "setup_code_outside")
 FAILED = ("wrong_password", "wrong_2fa", "needs_2fa", "blocked", "wrong_provider_token", "not_linked", "wrong_code", "code_limit")
 KINDS = ("signin", "support_bundle", "identity", "access")
 METHODS = ("password", "passkey", "google", "apple", "whatsapp", "token")
@@ -62,7 +62,7 @@ def device_label(ua: str | None) -> str:
         return "unknown"
     os_ = next((n for p, n in ((r"iPhone|iPad|iOS", "iOS"), (r"Android", "Android"), (r"Windows", "Windows"), (r"Mac OS X|Macintosh", "macOS"),
                                 (r"CrOS", "ChromeOS"), (r"Linux", "Linux")) if re.search(p, ua)), "")
-    br = next((n for p, n in ((r"Edg/", "Edge"), (r"OPR/|Opera", "Opera"), (r"Firefox/", "Firefox"), (r"Chrome/|CriOS/", "Chrome"),
+    br = next((n for p, n in ((r"HomeSentinel/", "Sentinel app"), (r"Edg/", "Edge"), (r"OPR/|Opera", "Opera"), (r"Firefox/", "Firefox"), (r"Chrome/|CriOS/", "Chrome"),
                               (r"Safari/", "Safari"), (r"HomeAssistant|Home Assistant", "Sentinel app"), (r"okhttp|aiohttp|python|curl|requests", "API client"))
                if re.search(p, ua)), "")
     return (f"{br} on {os_}" if br and os_ else br or os_ or "other")[:60]
