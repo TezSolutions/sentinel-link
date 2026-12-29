@@ -332,7 +332,7 @@ class Book:
         return {"id": "t1", "name": name, "max_role": k["max_role"], "expires": 1.0, "scopes": []}, "the-secret-token"
 
 
-def link(mods, monkeypatch, view, form, *, remote, user="nora", headers=None, throttle=None):
+def link(mods, monkeypatch, view, form, *, remote, user="nora", headers=None, throttle=None, local=()):
     book, records = Book(), []
 
     async def record(**k):
@@ -340,7 +340,7 @@ def link(mods, monkeypatch, view, form, *, remote, user="nora", headers=None, th
             records.append((k["door"], k["outcome"], k["ip"]))
 
     async def check(_h, username, password):
-        return (types.SimpleNamespace(id=username, name=username), None) if password == "right" else (None, "bad")
+        return (await get_user(username), None) if password == "right" else (None, "bad")
 
     async def mfa(_h, u):
         return {"totp": "Authenticator app"} if u.id == "tina" else {}
@@ -350,7 +350,7 @@ def link(mods, monkeypatch, view, form, *, remote, user="nora", headers=None, th
             return d["code"] == "123456"
 
     async def get_user(uid):
-        return types.SimpleNamespace(id=uid, name=uid)
+        return types.SimpleNamespace(id=uid, name=uid, is_active=True, local_only=uid in local)
 
     monkeypatch.setattr(mods.auth, "check_password", check)
     monkeypatch.setattr(mods.auth, "mfa_modules", mfa)
@@ -410,6 +410,67 @@ def test_link_internet_with_two_step(mods, monkeypatch):
     assert st == 401 and minted == [] and rec[0][1] == "wrong_2fa"
     st, loc, minted, _r = link(mods, monkeypatch, mods.auth.AuthorizeView, {**OAUTH, "ticket": "tk", "code": "123456"}, **way)
     assert st == 302 and minted == ["code"]
+
+
+# ---- "local only" accounts (the installer): the hub's own sign-in keeps them out from the internet, and so must Link's doors (TEZ-971)
+@pytest.mark.parametrize("who", ["nora", "tina"])
+@pytest.mark.parametrize("way", [via_nginx(INTERNET), {"remote": INTERNET}, {"remote": INTERNET, "headers": {"X-Sentinel-Client-IP": LAN}}])
+def test_link_site_only_account_from_the_internet(mods, monkeypatch, who, way):
+    st, text, minted, rec = link(mods, monkeypatch, mods.auth.AuthorizeView, creds(who, **OAUTH), local=(who,), **way)
+    assert st == 403 and minted == [] and mods.auth.SITE_ONLY_TEXT in text and 'name="code"' not in text and rec == [("link_app", "blocked", INTERNET)]
+    st, text, _m, rec = link(mods, monkeypatch, mods.auth.AuthorizeView, {**creds(who, **OAUTH), "password": "wrong"}, local=(who,), **way)
+    assert st == 401 and mods.auth.SITE_ONLY_TEXT not in text and rec[0][1] == "wrong_password"      # says nothing to somebody who guesses
+
+
+@pytest.mark.parametrize("addr", [LAN, TAILNET])
+def test_link_site_only_account_on_the_site_is_unchanged(mods, monkeypatch, addr):
+    app, both = mods.auth.AuthorizeView, ("nora", "tina")
+    assert link(mods, monkeypatch, app, creds("nora", **OAUTH), local=both, **via_nginx(addr))[0] == 302
+    assert 'name="code"' in link(mods, monkeypatch, app, creds("tina", **OAUTH), local=both, **via_nginx(addr))[1]
+    assert link(mods, monkeypatch, app, {**OAUTH, "ticket": "tk", "code": "123456"}, local=both, **via_nginx(addr))[0] == 302
+
+
+def test_link_site_only_password_on_the_site_and_code_from_the_internet(mods, monkeypatch):
+    st, text, minted, rec = link(mods, monkeypatch, mods.auth.AuthorizeView, {**OAUTH, "ticket": "tk", "code": "123456"}, local=("tina",), **via_nginx(INTERNET))
+    assert st == 403 and minted == [] and mods.auth.SITE_ONLY_TEXT in text and rec == [("link_app", "blocked", INTERNET)]
+
+
+def test_link_site_only_session_is_refused_from_the_internet_and_kept(mods):
+    """Refresh and one-time code: refused outside, not used up, and good again on the site."""
+    book, person = mods.tok.TokenBook(), types.SimpleNamespace(id="ivan", name="Ivan", is_active=True, local_only=True)
+    book.clients["app"] = {"client_id": "app", "name": "App", "redirect_uris": ["app://cb"]}
+
+    async def get_user(uid):
+        return person if uid == "ivan" else None
+    st = types.SimpleNamespace(book=book, throttle=mods.tok.Throttle(), log=lambda *a, **k: None, persist=lambda: None, role_for=lambda u: "manager")
+    hass = types.SimpleNamespace(data={"st": st}, auth=types.SimpleNamespace(async_get_user=get_user))
+
+    def post(addr, **form):
+        async def body():
+            return {"client_id": "app", **form}
+        req = types.SimpleNamespace(app={"hass": hass}, remote="127.0.0.1", headers={"X-Sentinel-Client-IP": addr}, content_length=None, content_type="", post=body)
+        r = asyncio.run(mods.auth.TokenView().post(req))
+        return r.status, json.loads(r.text)
+    first = book.issue_session("ivan", "app")["refresh_token"]
+    before = json.dumps(book.to_dict(), sort_keys=True)
+    for _ in range(12):
+        assert post(INTERNET, grant_type="refresh_token", refresh_token=first)[1]["error"] == "site_only"
+    assert json.dumps(book.to_dict(), sort_keys=True) == before
+    st_, d = post(LAN, grant_type="refresh_token", refresh_token=first)
+    assert st_ == 200 and d["access_token"]
+    assert post(INTERNET, grant_type="refresh_token", refresh_token=first[:-3] + "xxx")[1]["error"] == "invalid_grant"      # a guess learns nothing
+    verifier = "v" * 50
+    code = book.new_code("app", "app://cb", CHALLENGE, "ivan")
+    got = post(INTERNET, grant_type="authorization_code", code=code, redirect_uri="app://cb", code_verifier=verifier)
+    assert got[1]["error"] == "site_only" and "access_token" not in got[1]
+    person.local_only = False
+    assert post(INTERNET, grant_type="refresh_token", refresh_token=d["refresh_token"])[0] == 200
+
+
+def test_every_place_that_takes_a_link_token_passes_the_request():
+    src = {f: (CC / "sentinel_link" / f).read_text() for f in ("api/auth.py", "api/views.py", "api/idtoken.py", "gateway/views.py", "gateway/session.py")}
+    calls = [c for t in src.values() for c in re.findall(r"(?:st|gs\.api)\.authenticate\((.*?)\)(?= if|\n)", t)]
+    assert len(calls) == 5 and all(re.search(r"(^|, |\.)request$", c) for c in calls), calls
 
 
 def test_token_refresh_and_api_calls_have_no_new_check():
@@ -491,7 +552,7 @@ class GoogleHub:
             self.records.append(k["outcome"])
 
         async def get_user(uid):
-            return types.SimpleNamespace(id=uid, name=uid, is_active=True, system_generated=False, credentials=[])
+            return types.SimpleNamespace(id=uid, name=uid, is_active=True, system_generated=False, credentials=[], local_only=uid in self.local)
 
         async def refresh(user, **k):
             return types.SimpleNamespace(id="rt", token=f"refresh-{user.id}")
@@ -503,7 +564,7 @@ class GoogleHub:
             return True
         monkeypatch.setattr(idt, "mfa_modules", mfa)
         monkeypatch.setattr(idt, "household_role", lambda h, u: "owner")
-        self.idt, self.idn, self.records, self.linked = idt, sys.modules["custom_components.sentinel_link.api.identity"], [], {"tina", "nora"}
+        self.idt, self.idn, self.records, self.linked, self.local = idt, sys.modules["custom_components.sentinel_link.api.identity"], [], {"tina", "nora"}, set()
         self.st = types.SimpleNamespace(book=Book(), throttle=mods.tok.Throttle(), pending={}, log=lambda *a, **k: None, persist=lambda: None, role_for=lambda u: "manager")
         store = types.SimpleNamespace(find=lambda p, sub: sub if sub in self.linked else None, bind_pending=lambda *a: None, allowed=lambda uid, role: True,
                                       note_portal_session=lambda *a: None)
@@ -568,6 +629,20 @@ def test_google_with_two_step_asks_for_the_code(google, addr):
     assert (st, j["error"]) == (403, "mfa_required") and "refresh_token" not in j
     st, d = google.portal_code(j["ticket"], "123456", addr)
     assert st == 200 and d["refresh_token"] == "refresh-tina"
+
+
+@pytest.mark.parametrize("door", ["app", "portal"])
+@pytest.mark.parametrize("who", ["nora", "tina"])
+def test_google_site_only_account(google, door, who):
+    google.local.add(who)
+    st, j = getattr(google, door)(who, INTERNET)
+    assert (st, j["error"]) == (403, "site_only") and "ticket" not in j and "refresh_token" not in j and google.records[-1] == "blocked" and google.st.book.minted == []
+    for addr in (LAN, TAILNET):
+        assert getattr(google, door)(who, addr)[0] == (200 if who == "nora" else 403)       # 403: asked for the code
+    if who == "tina":                               # Google on the site, the code from the internet
+        t = getattr(google, door)(who, LAN)[1]["ticket"]
+        st, j = getattr(google, door + "_code")(t, "123456", INTERNET)
+        assert (st, j["error"]) == (403, "site_only") and google.st.pending.get(t) is None and google.st.book.minted == []
 
 
 def test_google_ticket_works_only_where_it_was_made(google):

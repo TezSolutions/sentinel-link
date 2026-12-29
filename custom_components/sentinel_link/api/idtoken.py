@@ -36,8 +36,8 @@ from .. import const
 from . import identity as idn
 from . import tez_idtoken as tit
 from . import tokens as tok
-from .auth import (AUTH, NEEDS_2FA, REFUSED_TEXT, _address_key, _failed_password, _form, _ip, _json_err, _locked, _outside, _password_keys,
-                   _record, check_code, check_password, from_internet, mfa_modules)
+from .auth import (AUTH, NEEDS_2FA, REFUSED_TEXT, SITE_ONLY, SITE_ONLY_TEXT, _address_key, _failed_password, _form, _ip, _json_err, _locked, _outside, _password_keys,
+                   _record, check_code, check_password, from_internet, mfa_modules, site_only)
 from .views import _JSON_HEADERS, _Base, _api, _bearer, _err
 
 _LOGGER = logging.getLogger(__name__)
@@ -198,6 +198,10 @@ async def _finish_ticket(hass: HomeAssistant, st, ids: IdentityState, tk: str, c
         st.pending.pop(tk, None)
         await record("blocked", user, provider)
         return None, "", _json_err(403, "not_allowed", "This account can't sign in this way. Ask the home owner.")
+    if site_only(user, outside):                    # the ticket may have been made on the site
+        st.pending.pop(tk, None)
+        await record("blocked", user, provider)
+        return None, "", _json_err(403, SITE_ONLY, SITE_ONLY_TEXT)
     keys = tok.code_keys(ip, uid, outside)
     if _locked(st, *keys):
         await record("blocked", user, provider)
@@ -322,6 +326,9 @@ class IdTokenView(HomeAssistantView):
         if not ids.store.allowed(uid, household_role(hass, user)):
             await _record(hass, request, "link_app", "blocked", user=user, method=provider)
             return _json_err(403, "not_allowed", "Google and Apple sign-in are turned off for this person. Ask the home owner.")
+        if site_only(user, _outside(request)):
+            await _record(hass, request, "link_app", "blocked", user=user, method=provider)
+            return _json_err(403, SITE_ONLY, SITE_ONLY_TEXT)
         mods = await mfa_modules(hass, user)
         if mods:
             # 403 on purpose: an app that does not know the ticket shows the text and offers the password page, which asks for the code
@@ -402,7 +409,7 @@ class IdentitiesView(_Base):
         if st is None:
             return _err(404, "api_disabled", "Sentinel Link API is disabled on this node")
         token = _bearer(request)
-        auth = await st.authenticate(token) if token else None
+        auth = await st.authenticate(token, request) if token else None
         if auth is None:
             resp = _err(401, "unauthorized", "Missing, invalid, expired or revoked Sentinel Link token")
             resp.headers["WWW-Authenticate"] = 'Bearer realm="Sentinel Link"'
@@ -649,6 +656,9 @@ class PortalIdTokenView(HomeAssistantView):
         if not ids.store.allowed(uid, household_role(hass, user)):
             await _record(hass, hist, "portal", "blocked", user=user, method=provider)
             return _json_err(403, "not_allowed", "Google sign-in is turned off for this person. Ask the home owner.")
+        if site_only(user, outside):        # the session is made here, not in the hub's sign-in flow, so the hub's own check does not see it
+            await _record(hass, hist, "portal", "blocked", user=user, method=provider)
+            return _json_err(403, SITE_ONLY, SITE_ONLY_TEXT)
         mods = await mfa_modules(hass, user)
         if mods:            # the portal keeps the ticket, as it keeps the sign-in flow after a password, and asks for the code
             tk = _new_ticket(st, mods, uid, provider, who.sub, "portal", secret=binding, portal_client=client_id)
