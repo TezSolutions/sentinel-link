@@ -103,7 +103,7 @@ async def main():
             ok("list hides the vendor account", not any(u.get("role") == "superadmin" for u in j.get("users", [])), names)
             ok("list says which roles may be assigned", isinstance(j.get("assignable"), list) and "admin" not in j["assignable"] and "superadmin" not in j["assignable"], j.get("assignable"))
             ok("list carries no secrets", not re.search(r"(?i)password|hash|token", json.dumps(j.get("users", []))), None)
-            ok("list matches the portal's list", sorted(names) == sorted(u["username"] for u in (await pws(adm, type="hub_mgmt/users_list"))["result"]["users"]), names)
+            ok("list matches the portal's list", sorted(map(str, names)) == sorted(str(u["username"]) for u in (await pws(adm, type="hub_mgmt/users_list"))["result"]["users"]), names)
 
             # ---------------------------------------------------------------- scopes
             s, j = await A0.call("POST", "/users", {"name": "E2EUL x", "username": "e2eulx", "role": "viewer"}); ok("create without users:write -> 403 missing_scope", s == 403 and code(j) == "missing_scope", (s, j))

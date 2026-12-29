@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Google and Apple stand in for the password only (TEZ-1017): from the internet everybody needs the second step after them, too.
+
+Run by tests/lab_second_step_idp.sh in a throwaway container: a new hub core on 127.0.0.1:8123, the shipped portal.py on its socket, and a fake
+Google and Apple in this process.  "gina" has two-step sign-in, "nora" has not.  Prints no password, code or token."""
+import asyncio, base64, hashlib, json, secrets, ssl, sys, time
+import aiohttp, jwt, pyotp
+from aiohttp import web
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+HUB, SOCK = "http://127.0.0.1:8123", "/run/tez-portal/portal.sock"
+AUTH, CID = HUB + "/api/sentinel_link/v1/auth", HUB + "/"
+AUD = {"google": "lab-web.apps.googleusercontent.com", "apple": "in.tezsolutions.homesentinel"}
+ISS = {"google": "https://accounts.google.com", "apple": "https://appleid.apple.com"}
+KEY = {"google": rsa.generate_private_key(public_exponent=65537, key_size=2048), "apple": ec.generate_private_key(ec.SECP256R1())}
+APP, REDIR = "lab.homesentinel", "in.tezsolutions.homesentinel:/oauth"
+NET, NET2, LAN = "203.0.113.10", "203.0.113.99", "192.168.1.20"
+PW = {n: secrets.token_urlsafe(18) for n in ("owner", "gina", "nora")}
+SUB = {(p, n): f"{p}-{n}-{secrets.token_hex(4)}" for p in AUD for n in ("gina", "nora")}
+R = []
+
+
+def ok(n, c, x=""):
+    R.append(bool(c)); print(("PASS " if c else "FAIL ") + n + (f"  [{str(x)[:220]}]" if x and not c else ""), flush=True)
+
+
+def certs(folder):
+    """A lab CA and the certificate of the fake Google and Apple."""
+    import datetime, ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization as ser
+    now, ca, key = datetime.datetime.now(datetime.timezone.utc), ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    name = lambda n: x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, n)])  # noqa: E731
+
+    def cert(subject, pub, is_ca, *ext):
+        b = (x509.CertificateBuilder().subject_name(name(subject)).issuer_name(name("lab-ca")).public_key(pub).serial_number(x509.random_serial_number())
+             .not_valid_before(now - datetime.timedelta(hours=1)).not_valid_after(now + datetime.timedelta(days=2))
+             .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
+             .add_extension(x509.SubjectKeyIdentifier.from_public_key(pub), critical=False)
+             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca.public_key()), critical=False))
+        if is_ca:
+            b = b.add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+        for e in ext:
+            b = b.add_extension(e, critical=False)
+        return b.sign(ca, hashes.SHA256()).public_bytes(ser.Encoding.PEM)
+    open(f"{folder}/ca.pem", "wb").write(cert("lab-ca", ca.public_key(), True))
+    open(f"{folder}/idp.pem", "wb").write(cert("lab-idp", key.public_key(), False, x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])))
+    open(f"{folder}/idp.key", "wb").write(key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
+
+
+async def idp():
+    async def keys(req):
+        p = req.match_info["p"]
+        alg = jwt.algorithms.RSAAlgorithm if p == "google" else jwt.algorithms.ECAlgorithm
+        d = json.loads(alg.to_jwk(KEY[p].public_key())); d.update(kid="k-" + p, alg="RS256" if p == "google" else "ES256", use="sig")
+        return web.json_response({"keys": [d]}, headers={"Cache-Control": "public, max-age=3600"})
+    app = web.Application(); app.router.add_get("/{p}", keys); run = web.AppRunner(app); await run.setup()
+    c = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH); c.load_cert_chain("/t/idp.pem", "/t/idp.key")
+    await web.TCPSite(run, "127.0.0.1", 9443, ssl_context=c).start()
+
+
+async def broker():
+    """Just enough MQTT for Sentinel Link's set-up: accepts the connection and answers subscriptions and pings."""
+    async def client(r, w):
+        v5 = False
+        try:
+            while True:
+                kind, n, shift = (await r.readexactly(1))[0], 0, 0
+                while True:
+                    b = (await r.readexactly(1))[0]; n |= (b & 127) << shift; shift += 7
+                    if not b & 128:
+                        break
+                body = await r.readexactly(n)
+                if kind >> 4 == 1:
+                    v5 = body[6] == 5; w.write(b"\x20\x03\x00\x00\x00" if v5 else b"\x20\x02\x00\x00")
+                elif kind >> 4 == 8:
+                    w.write(b"\x90\x04" + body[:2] + b"\x00\x00" if v5 else b"\x90\x03" + body[:2] + b"\x00")
+                elif kind >> 4 == 12:
+                    w.write(b"\xd0\x00")
+                elif kind >> 4 == 14:
+                    break
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        w.close()
+    await asyncio.start_server(client, "127.0.0.1", 1883)
+
+
+def mint(p, who, nonce, email=None):
+    now = int(time.time())
+    c = {"iss": ISS[p], "aud": AUD[p], "sub": SUB[p, who], "iat": now, "exp": now + 600, "nonce": hashlib.sha256(nonce.encode()).hexdigest() if p == "apple" else nonce}
+    if email:
+        c.update(email=email, email_verified=True)
+    return jwt.encode(c, KEY[p], algorithm="RS256" if p == "google" else "ES256", headers={"kid": "k-" + p})
+
+
+async def main():
+    await idp(); await broker()
+    async with aiohttp.ClientSession() as s:
+        async def j(method, url, **k):
+            async with s.request(method, url, **k) as r:
+                try:
+                    return r.status, await r.json(content_type=None)
+                except ValueError:
+                    return r.status, None
+        for _ in range(80):
+            try:
+                if (await j("GET", HUB + "/api/onboarding"))[0] == 200:
+                    break
+            except aiohttp.ClientError:
+                pass
+            await asyncio.sleep(.5)
+        st, d = await j("POST", HUB + "/api/onboarding/users", json={"client_id": CID, "name": "Owner", "username": "owner", "password": PW["owner"], "language": "en"})
+        st, t = await j("POST", HUB + "/auth/token", data={"grant_type": "authorization_code", "code": d["auth_code"], "client_id": CID}); ok("new hub has its owner", st == 200, st)
+        H = {"Authorization": "Bearer " + t["access_token"]}
+        for step, b in (("core_config", {}), ("integration", {"client_id": CID, "redirect_uri": HUB + "/?auth_callback=1"})):
+            await j("POST", f"{HUB}/api/onboarding/{step}", json=b, headers=H)
+        st, f = await j("POST", HUB + "/api/config/config_entries/flow", json={"handler": "sentinel_link", "show_advanced_options": False}, headers=H)
+        br = lambda p: {f"{p}_host": "127.0.0.1", f"{p}_port": 1883, f"{p}_username": "", f"{p}_password": "", f"{p}_tls": False}  # noqa: E731
+        for _ in range(4):
+            if not isinstance(f, dict) or f.get("type") != "form":
+                break
+            st, f = await j("POST", f"{HUB}/api/config/config_entries/flow/{f['flow_id']}", headers=H,
+                            json={"local_broker": br("local"), "cloud_broker": {**br("cloud"), "node_id": "lab"}}.get(f["step_id"], {}))
+        ok("Sentinel Link is set up", isinstance(f, dict) and f.get("type") == "create_entry", (st, f)); await asyncio.sleep(4)
+
+        def person(ip):       # a browser: own cookies, and the address nginx would report
+            return aiohttp.ClientSession(connector=aiohttp.UnixConnector(SOCK), cookie_jar=aiohttp.CookieJar(unsafe=True),
+                                         headers={"X-Real-IP": ip, "X-Requested-With": "portal", "Host": "lab.portal.tezsolutions.in"})
+
+        async def p(b, path, **body):
+            async with b.post("http://portal" + path, json=body) as r:
+                if "tez_session" in r.cookies:         # it is a Secure cookie, and this socket is not TLS: carry it by hand
+                    b.headers["Cookie"] = "tez_session=" + r.cookies["tez_session"].value
+                return r.status, await r.json(content_type=None)
+
+        async def google(b, who, email=None):
+            st, n = await p(b, "/portal/login/google/start")
+            return (st, n) if st != 200 else await p(b, "/portal/login/google", token=n["token"], id_token=mint("google", who, n["nonce"], email))
+
+        async def me(b):
+            async with b.get("http://portal/portal/me") as r:
+                return r.status
+
+        def is_in(b):
+            return "Cookie" in b.headers
+        async with person(LAN) as own, person(LAN) as gl:
+            st, d = await p(own, "/portal/login", username="owner", password=PW["owner"]); ok("owner signs in on the site", st == 200, (st, d))
+            st, d = await j("GET", AUTH + "/methods"); ok("hub offers Google and Apple", d.get("google") and d.get("apple"), d)
+            ids = {}
+            for n in ("gina", "nora"):
+                st, d = await p(own, "/portal/ws", type="hub_mgmt/user_create", name=n.title(), username=n, password=PW[n], role="homeowner"); ids[n] = (d.get("result") or {}).get("id")
+                st, d = await p(own, "/portal/ws", type="hub_mgmt/signin_link_email", user_id=ids[n], email=f"{n}@lab.test", current_password=PW["owner"]); ok(f"owner links Google for {n}", d.get("ok"), d)
+                if n == "gina":
+                    async with person(NET) as b:
+                        st, d = await google(b, "gina", "gina@lab.test"); ok("Google is off for a person until the owner allows it", st == 401 and not is_in(b), (st, d))
+                st, d = await p(own, "/portal/ws", type="hub_mgmt/signin_allow", user_id=ids[n], allowed=True, current_password=PW["owner"]); ok(f"owner allows it for {n}", d.get("ok"), d)
+            await p(gl, "/portal/login", username="gina", password=PW["gina"]); st, d = await p(gl, "/portal/ws", type="hub_mgmt/mfa_start", current_password=PW["gina"])
+            totp = pyotp.TOTP(d["result"]["secret"]); st, d = await p(gl, "/portal/ws", type="hub_mgmt/mfa_confirm", code=totp.now()); ok("gina turns on two-step", d.get("ok"), d)
+        wrong = lambda: f"{(int(totp.now()) + 111111) % 1000000:06d}"  # noqa: E731
+
+        print("-- portal")
+        async with person(NET) as b:
+            st, d = await google(b, "nora", "nora@lab.test"); ok("internet, no two-step: Google alone is refused", st == 403 and d.get("code") == "needs_2fa" and not is_in(b), (st, d))
+        async with person(LAN) as b:
+            st, d = await google(b, "nora", "nora@lab.test"); ok("on the site, no two-step: Google signs in as before", st == 200 and d.get("ok") and is_in(b), (st, d))
+            b.headers["X-Real-IP"] = NET; ok("that session is worth nothing from the internet", await me(b) == 401)
+        async with person(NET) as b, person(NET2) as thief:
+            st, d = await google(b, "gina", "gina@lab.test"); ok("internet, two-step: Google asks for the code, no session yet", st == 200 and d.get("mfa") is True and not is_in(b) and set(d) == {"mfa", "token"}, (st, d)); tk = d.get("token")
+            st, d = await p(b, "/portal/login/mfa", token=tk, code=wrong()); ok("wrong code refused", st == 401 and not is_in(b), (st, d))
+            st, d = await p(thief, "/portal/login/mfa", token=tk, code=wrong()); ok("wrong code from another address refused", st == 401 and not is_in(thief), (st, d))
+            st, d = await p(b, "/portal/login/mfa", token=tk, code=totp.now()); ok("right code signs in", st == 200 and d.get("ok") and is_in(b) and await me(b) == 200, (st, d))
+            st, d = await p(b, "/portal/login/mfa", token=tk, code=totp.now()); ok("the same sign-in works once", st == 401, (st, d))
+            st, d = await p(b, "/portal/ws", type="hub_mgmt/user_create", name="X", username="xx1", password=PW["nora"], role="viewer"); ok("risky actions ask for the code again", st == 403 and d.get("code") == "step_up", (st, d))
+
+        print("-- phone app and connected services")
+        st, _ = await j("PUT", AUTH + "/clients", json={"client_id": APP, "name": "Lab", "redirect_uris": [REDIR]}, headers=H)
+        async with person(LAN) as own:
+            await p(own, "/portal/login", username="owner", password=PW["owner"]); st, d = await p(own, "/portal/ws", type="sentinel_link/client_save", client_id=APP, name="Lab", redirect_uris=[REDIR])
+            if not d.get("ok"):
+                st, d = await p(own, "/portal/ws", type="sentinel_link/client_save", client={"client_id": APP, "name": "Lab", "redirect_uris": [REDIR]})
+            ok("app registered", d.get("ok"), d)
+
+        async def app(prov, who, ip):
+            v = secrets.token_urlsafe(48); ch = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+            base, h = {"client_id": APP, "redirect_uri": REDIR, "code_challenge": ch}, {"X-Sentinel-Client-IP": ip}
+            st, n = await j("POST", AUTH + "/idtoken/nonce", json=base, headers=h)
+            if st != 200:
+                return st, n, base, h, v
+            st, d = await j("POST", AUTH + "/idtoken", json={**base, "provider": prov, "nonce_id": n["nonce_id"], "id_token": mint(prov, who, n["nonce"], f"{who}@lab.test"), "state": "s"}, headers=h)
+            return st, d, base, h, v
+        # Apple can only be linked by the person: bind it through the person's own session on the site
+        for n in ("gina", "nora"):
+            async with person(LAN) as b:
+                st, d = await p(b, "/portal/login", username=n, password=PW[n])
+                if d.get("mfa"):
+                    st, d = await p(b, "/portal/login/mfa", token=d["token"], code=totp.now())
+                st, d = await p(b, "/portal/ws", type="hub_mgmt/signin_self_nonce"); r = d.get("result") or {}
+                st, d = await p(b, "/portal/ws", type="hub_mgmt/signin_link_self", provider="apple", nonce_id=r.get("nonce_id"), id_token=mint("apple", n, r.get("nonce", "")), current_password=PW[n])
+                ok(f"{n} links Apple", d.get("ok"), d)
+        for i, prov in enumerate(("google", "apple")):
+            st, d, *_ = await app(prov, "nora", f"203.0.113.{30 + i}"); ok(f"internet, no two-step: {prov} alone is refused", st == 403 and "needs_2fa" in str(d) and "code" not in d, (st, d))
+            st, d, *_ = await app(prov, "nora", LAN); ok(f"on the site, no two-step: {prov} signs in as before", st == 200 and d.get("code"), (st, d))
+            for where, ip in (("internet", f"203.0.113.{40 + i}"), ("site", LAN)):
+                st, d, base, h, v = await app(prov, "gina", ip); tk = (d or {}).get("ticket")
+                ok(f"{where}, two-step: {prov} asks for the code", st == 403 and "mfa_required" in str(d) and tk and "code" not in d, (st, list(d or {})))
+                st, d = await j("POST", AUTH + "/idtoken/code", json={**base, "ticket": tk, "code": wrong()}, headers=h); ok(f"{where}: {prov}, wrong code refused", st in (400, 401, 403) and "code" not in (d or {}), (st, d))
+                st, d = await j("POST", AUTH + "/idtoken/code", json={**base, "ticket": tk, "code": totp.now(), "code_challenge": "A" * 43}, headers=h); ok(f"{where}: {prov}, ticket taken to another app sign-in refused", st != 200, st)
+                st, d, base, h, v = await app(prov, "gina", ip); tk = d.get("ticket")
+                st, d = await j("POST", AUTH + "/idtoken/code", json={**base, "ticket": tk, "code": totp.now()}, headers=h); ok(f"{where}: {prov}, right code gives a one-time code", st == 200 and d.get("code"), (st, d))
+                st, d = await j("POST", AUTH + "/token", data={"grant_type": "authorization_code", "code": (d or {}).get("code", ""), "client_id": APP, "redirect_uri": REDIR, "code_verifier": v}, headers=h); ok(f"{where}: {prov}, and that a session", st == 200 and d.get("access_token"), st)
+        async with person(LAN) as own:
+            await p(own, "/portal/login", username="owner", password=PW["owner"]); st, d = await p(own, "/portal/ws", type="hub_mgmt/login_list", limit=200); L = d["result"]
+            seen = {(e["username"], e["method"], e["outcome"]) for e in L["logins"]}
+            ok("history: Google and Apple refusals of nora", {("nora", "google", "needs_2fa"), ("nora", "apple", "needs_2fa")} <= seen, sorted(map(str, seen))); ok("history verifies", L["integrity"]["ok"])
+
+if sys.argv[1:2] == ["--certs"]:
+    sys.exit(certs(sys.argv[2]))
+asyncio.run(main())
+print(f"{sum(R)}/{len(R)} passed")
+sys.exit(0 if R and all(R) else 1)
