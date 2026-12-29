@@ -32,7 +32,7 @@ python3 /i/provision/tez-admin-dash sync /s; python3 /r/tests/e2e_open_streams.p
 docker run -d --name "$N-nginx" --network "container:$N" --memory 128m -v "$D:/n:ro" -v "$D/conf.d:/etc/nginx/conf.d:ro" "$NGX" >/dev/null
 docker exec "$N" bash -c '
 hub() { python3 -m homeassistant -c /s/HA/config >> /t/ha.log 2>&1 & H=$!; }
-rc=0; hub; timeout 200 python3 /r/tests/e2e_open_streams.py || rc=$?
+rc=0; hub; timeout 240 python3 /r/tests/e2e_open_streams.py || rc=$?
 [ $rc = 3 ] || { kill $H; wait $H || true; hub; timeout 60 python3 /r/tests/e2e_open_streams.py --restarted || rc=1; }
 [ $rc = 0 ] || { echo "--- hub log"; grep -vE "custom integration" /t/ha.log | tail -30; }
 exit $rc' || { rc=$?; docker logs "$N-nginx" 2>&1 | grep -E "emerg|error" | tail -5; exit $rc; }

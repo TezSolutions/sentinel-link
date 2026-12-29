@@ -1,4 +1,6 @@
 """See __init__.py."""
+import time
+
 from homeassistant.components.camera import Camera, CameraEntityFeature
 
 
@@ -17,5 +19,13 @@ class LabCamera(Camera):
         return "http://127.0.0.1:9000/clip.ts"
 
 
+def slow_disk():
+    """A write of configuration.yaml that takes 0.2 s, so that a viewer can come back while the old link still works."""
+    from custom_components.hub_mgmt import open_streams
+    real = open_streams._swap_links
+    open_streams._swap_links = lambda path: (time.sleep(.2), real(path))[1]
+
+
 async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
+    slow_disk()
     async_add_entities([LabCamera()])

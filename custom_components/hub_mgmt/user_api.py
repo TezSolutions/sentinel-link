@@ -165,10 +165,9 @@ class UserApi:
 
     async def set_active(self, caller, user_id: str, active: bool) -> None:
         user = await self._manageable(user_id, caller)
-        if active:
-            await self.hass.auth.async_activate_user(user)
-        else:
-            await self.hass.auth.async_deactivate_user(user)   # also drops every refresh token = signed out now
+        # Not async_(de)activate_user: only this one tells the rest of the hub (`user_updated`), which ends open streams (TEZ-1078).  Disabling
+        # also drops every refresh token = signed out now.
+        await self.hass.auth.async_update_user(user, is_active=active)
         self._fire("enabled" if active else "disabled", caller, user)
 
     async def rename(self, caller, user_id: str, name: str) -> None:

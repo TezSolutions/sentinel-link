@@ -114,9 +114,11 @@ def make_hub(tmp_path, people):
     return hass, change, fired
 
 
-async def with_streams(os_mod, hass, body):
-    """A real aiohttp server in front of `body(open_one, state)`; every request stays open until the server or the client ends it."""
+async def with_streams(os_mod, hass, body, may=lambda path: True):
+    """A real aiohttp server in front of `body(open_one, state)`; every request that `may` in stays open until the server or the client ends it."""
     async def handler(req):
+        if not may(req.path):
+            return web.Response(status=403)
         r = web.StreamResponse()
         await r.prepare(req)
         while True:
@@ -130,6 +132,9 @@ async def with_streams(os_mod, hass, body):
 
         async def read(key, path, head):
             async with c.get(path, headers=head) as r:
+                if r.status != 200:
+                    ended[key] = r.status
+                    return
                 ended[key] = False
                 try:
                     while await r.content.readany():
@@ -174,6 +179,40 @@ def test_only_streams_from_the_internet_are_cut(os_mod, tmp_path):
         await asyncio.sleep(.2)
         assert {k: v for k, v in ended.items() if v != (k[0] == "net")} == {}
     asyncio.run(with_streams(os_mod, hass, body))
+
+
+@pytest.mark.parametrize("delay", [0, .01, .1])
+def test_a_service_page_that_comes_back_at_once_is_cut_too(os_mod, tmp_path, delay):
+    """The old link works until the configuration is written.  Who comes back in that time must not stay."""
+    ivan = person("ivan", True)
+    hass, change, _ = make_hub(tmp_path, {"ivan": ivan})
+    store = hass.data["ingress"]["config"]
+
+    async def slow(fn, *a):
+        await asyncio.sleep(delay)
+        return fn(*a)
+    hass.async_add_executor_job = slow
+
+    async def body(open_one, ended):
+        await os_mod.watch_lost_access(hass)
+        tries = []
+
+        async def viewer():
+            while not tries or ended[tries[-1]] in (False, True):       # until it is refused
+                tries.append(len(tries))
+                await open_one(tries[-1], f"/api/ingress/t-{OLD}/", NET)
+                while ended[tries[-1]] is False:
+                    await asyncio.sleep(.001)
+        v = asyncio.create_task(viewer())
+        await asyncio.sleep(.1)
+        assert ended == {0: False}
+        ivan.is_admin = False
+        await change("ivan")
+        await asyncio.wait([v], timeout=2)
+        v.cancel()
+        assert ended[tries[-1]] == 403, ended
+        assert len(tries) > 2 or delay < .1, "it never came back while the configuration was written, so this checked nothing"
+    asyncio.run(with_streams(os_mod, hass, body, may=lambda path: path.split("/")[3] in store.live))
 
 
 @pytest.mark.parametrize("how", ["local_only", "disabled", "removed", "no longer admin"])

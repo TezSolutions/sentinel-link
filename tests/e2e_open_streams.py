@@ -120,7 +120,7 @@ async def main():
         st, d = await lab.json("/api/onboarding/users", LAN, method="POST", json={"client_id": CID, "name": "Owner", "username": "owner", "password": pw, "language": "en"})
         st, d = await lab.json("/auth/token", LAN, method="POST", data={"grant_type": "authorization_code", "code": d["auth_code"], "client_id": CID}); owner = d["access_token"]
         tok, uid = {}, {}
-        for n, grp in (("ben", "system-users"), ("ada", "system-admin"), ("carl", "system-admin"), ("dora", "system-admin"), ("eve", "system-admin")):
+        for n, grp in (("ben", "system-users"), ("fay", "system-users"), ("ada", "system-admin"), ("carl", "system-admin"), ("dora", "system-admin"), ("eve", "system-admin")):
             uid[n] = (await lab.ws(owner, type="config/auth/create", name=n, group_ids=[grp], local_only=False))["user"]["id"]
             await lab.ws(owner, type="config/auth_provider/homeassistant/create", user_id=uid[n], username=n, password=pw); tok[n] = await lab.sign_in(n, pw)
 
@@ -160,6 +160,19 @@ async def main():
                 pass
             ended[key] = time.monotonic()
 
+        async def comes_back(link):            # a viewer who opens the service page again as soon as it is cut:  how often it was open, until it is refused
+            n = 0
+            while True:
+                try:
+                    async with s.get(HUB + "/api/ingress/frigate/slow", headers={"X-Forwarded-For": NET, "Cookie": "ingress_token=" + link.split("/")[3]}, timeout=aiohttp.ClientTimeout(total=None), allow_redirects=False) as r:
+                        if r.status != 200 or not (await r.content.readany()).startswith(b"x"):     # for a dead link the hub may send a page of its own
+                            return n
+                        n += 1
+                        while await r.content.readany():
+                            pass
+                except (aiohttp.ClientError, ConnectionError):
+                    pass
+
         async def video():
             url = (await lab.ws(owner, type="camera/stream", entity_id=CAM, format="hls")).get("url", "/api/hls/none/master_playlist.m3u8")
             for _ in range(60):
@@ -168,18 +181,19 @@ async def main():
                 await asyncio.sleep(.5)
             return url
 
-        async def loses(who, what, admin_gone, **change):
+        async def loses(who, what, admin_gone, portal=False, **change):
             print(f"-- {who}: {what}")
-            ended.clear(); link, t, hls = (await lab.links(owner))[0], await lab.cam_token(owner), await video(); adm = tok["ada" if who == "ben" else who]
+            ended.clear(); link, t, hls = (await lab.links(owner))[0], await lab.cam_token(owner), await video(); adm = tok["ada" if who in ("ben", "fay") else who]
             for where, ip, scr in (("internet", NET, False), ("internet, screen", NET, True), ("site", LAN, False), ("tailnet", TAIL, False)):
                 for kind, path, tk in (("event stream", "/api/stream", tok["eve"] if where in ("site", "tailnet") else adm), ("moving picture", f"/api/camera_proxy_stream/{CAM}?token={t}", None), ("service page", link, None)):
                     if not (scr and kind != "moving picture"):
                         tasks.append(asyncio.create_task(hold((where, kind), path, ip, tk, scr)))
+            back = asyncio.create_task(comes_back(link))
             await asyncio.sleep(1.5); n = len(ended)
             ok("ten streams and the live video are open", n == 10 and not any(ended.values()) and [await lab.get(hls, ip, screen=sc) for ip, sc in ((NET, True), (LAN, False))] == [200, 200], ended)
             await lab.ws(owner, type="config/auth/update", user_id=uid[who], name=who + " two"); await asyncio.sleep(1)
             ok("another change of the account ends nothing", not any(ended.values()) and await lab.get(hls, NET, screen=True) == 200, ended)
-            res = await lab.ws(owner, type="config/auth/delete", user_id=uid[who]) if change == {} else await lab.ws(owner, type="config/auth/update", user_id=uid[who], **change)
+            res = await lab.ws(owner, **(dict(type="hub_mgmt/user_set_active", active=False) if portal else dict(type="config/auth/update", **change) if change else dict(type="config/auth/delete")), user_id=uid[who])
             t0 = time.monotonic(); await asyncio.sleep(3); t1 = time.monotonic()
             for (where, kind), end in sorted(ended.items()):
                 far = where.startswith("internet")
@@ -191,15 +205,27 @@ async def main():
             now = await lab.links(owner); old = [await lab.get(link, ip) for ip in (NET, LAN)]
             if admin_gone:
                 ok("the old service page link is dead, and the Admin dashboard has a new one that opens on the site", link not in now and 302 not in old and await lab.get(now[0], LAN) == 302, old)
+                ok("internet: a service page that is opened again while the configuration is written is ended too", back.done() and back.result() > 1, back.result() if back.done() else "still open")
                 ok("the hub's configuration has the new links and is otherwise unchanged", [x.split("t-")[1][:-1] for x in now] == re.findall(r"static_token: (\w+)", conf()) and re.sub("static_token: .*", "", conf()) == re.sub("static_token: .*", "", CONF0))
             else:
                 ok("the service page links stay", now[0] == link and old[1] == 302, old)
+            tasks.append(back)
             for x in tasks:
                 x.cancel()
             await asyncio.gather(*tasks, return_exceptions=True); tasks.clear()
         conf = lambda: (CFG / "configuration.yaml").read_text()  # noqa: E731
         CONF0 = conf()
         await loses("ben", "becomes \"local only\"", False, local_only=True)
+        await loses("fay", "is disabled on our Users page", False, portal=True)
+        can = []
+        for on in (None, True):
+            if on:
+                await lab.ws(owner, type="hub_mgmt/user_set_active", user_id=uid["fay"], active=True)
+            try:
+                can.append(bool(await lab.sign_in("fay", pw)))
+            except (KeyError, TypeError):
+                can.append(False)
+        ok("a person disabled on our Users page can't sign in, and can again once enabled there", can == [False, True], can)
         await loses("ada", "an administrator becomes \"local only\"", False, local_only=True)
         await loses("carl", "an administrator is disabled", True, is_active=False)
         await loses("dora", "an administrator is removed", True)

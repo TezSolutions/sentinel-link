@@ -141,12 +141,17 @@ async def watch_lost_access(hass) -> None:
         lost = [b and not n for b, n in zip(before, now)]
         if not any(lost):
             return              # another change, such as a new name: nobody's picture stops for that
-        n = 0
-        for what, step in (("sessions", lambda h: drop_service_sessions(h, uid)), ("tokens", renew_media_tokens), ("streams", cut_streams)):
-            try:                # the streams last, so nobody comes back with an old token
-                n = step(hass)
+
+        def end(what, step) -> int:
+            try:
+                return step(hass) or 0
             except Exception:  # noqa: BLE001 - one part must not stop the next
                 _LOGGER.exception("An account lost access, but the %s from before could not be ended; a restart of the hub ends them", what)
+                return 0
+
+        end("sessions", lambda h: drop_service_sessions(h, uid))
+        end("tokens", renew_media_tokens)
+        n = end("streams", cut_streams)         # after the tokens, so nobody comes back with an old one
         if lost[1]:
             try:
                 async with one_at_a_time:
@@ -154,6 +159,7 @@ async def watch_lost_access(hass) -> None:
                 _LOGGER.info("An administrator lost access: %d service page(s) have a new link", links)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("An administrator lost access, but the links of the service pages could not be renewed")
+            n += end("streams", cut_streams)    # again: the old link still worked while the configuration was written, so a page could come back
         _LOGGER.info("An account lost access: ended %s open stream(s) from the internet", n)
 
     for event in ("user_added", "user_updated", "user_removed"):
