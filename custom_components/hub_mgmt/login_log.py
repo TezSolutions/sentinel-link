@@ -26,6 +26,7 @@ OUTCOMES = ("success", "wrong_password", "wrong_2fa", "blocked", "downloaded",
             # TEZ-790: Google / Apple / WhatsApp sign-in, and sign-in method changes (kind "identity")
             "wrong_provider_token", "not_linked", "keys_unavailable", "code_sent", "wrong_code", "code_limit", "bridge_down",
             "link", "link_pending", "unlink",
+            "passkey_added", "passkey_removed",      # TEZ-1018, kind "identity"; "item" is the name of the passkey
             # kind "access" (TEZ-1017): what can get in without a person signing in. "item" names the token or the phone.
             "token_added", "token_removed", "token_expired", "phone_added", "phone_removed", "phone_refused", "phone_expired")
 FAILED = ("wrong_password", "wrong_2fa", "needs_2fa", "blocked", "wrong_provider_token", "not_linked", "wrong_code", "code_limit")
@@ -199,6 +200,8 @@ class LoginLog:
             out.append("new_ip")
         if ("support" in entry["flags"] or "bundle" in entry["flags"]) and a.get("support"):
             out.append("support")
+        if entry.get("outcome") in ("passkey_added", "passkey_removed"):       # cannot be turned off: it may be somebody else who did it
+            out.append("passkey")
         return out
 
     # ------------------------------------------------------------------ reading (the privacy rules live here)
@@ -285,6 +288,10 @@ def alert_text(e: dict[str, Any], kind: str, node: str = "") -> tuple[str, str]:
     how = how + via
     if kind == "failed":
         return "Repeated failed sign-ins", f"Several failed sign-in attempts{site} for {who}{where} via {how}."
+    if kind == "passkey":
+        did, by = ("added", " to") if e.get("outcome") == "passkey_added" else ("removed", " from"), e.get("by")
+        return f"Passkey {did[0]}", (f"The passkey \"{e.get('item')}\" was {did[0]}{did[1]} the account of {who}{site}{f' by {by}' if by else ''}. "
+                                     "If this was not expected, change the password and tell your site admin.")
     if kind == "new_ip":
         return "Sign-in from a new location", f"{who} signed in{site} from a new address{where} via {how} ({e.get('device') or 'unknown device'})."
     if e.get("kind") == "support_bundle":

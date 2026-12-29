@@ -182,8 +182,9 @@ def _new_ticket(st, mods: dict[str, str], uid: str, provider: str, sub: str, via
 
 
 async def _finish_ticket(hass: HomeAssistant, st, ids: IdentityState, tk: str, code: Any, via: str, ip: str, outside: bool, record,
-                         **bound: str) -> tuple[Any, str, web.Response | None]:
-    """Ticket + code -> (user, provider, None), or (None, "", refusal).  Everything that was true when the ticket was made is checked again."""
+                         check=None, **bound: str) -> tuple[Any, str, web.Response | None]:
+    """Ticket + code -> (user, provider, None), or (None, "", refusal).  Everything that was true when the ticket was made is checked again.
+    ``check(user)`` stands in for the code: a passkey (passkey.py)."""
     restart = _json_err(400, "invalid_ticket", "The sign-in expired or was already used. Start again.")
     akey = tok.address_key(ip, outside)
     if _locked(st, akey):
@@ -206,7 +207,7 @@ async def _finish_ticket(hass: HomeAssistant, st, ids: IdentityState, tk: str, c
     if _locked(st, *keys):
         await record("blocked", user, provider)
         return None, "", _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
-    if not await check_code(hass, user, t["module"], code):
+    if not (await check(user) if check else await check_code(hass, user, t["module"], code)):
         for k in keys:
             st.throttle.fail(k)
         t["tries"] += 1
@@ -214,7 +215,8 @@ async def _finish_ticket(hass: HomeAssistant, st, ids: IdentityState, tk: str, c
             st.pending.pop(tk, None)
         await record("wrong_2fa", user, provider)
         st.persist()
-        return None, "", _json_err(401, "wrong_code", "That code is not right.")
+        return None, "", _json_err(401, "wrong_passkey" if check else "wrong_code", "That passkey did not work. Try again, or use the code." if check
+                                   else "That code is not right.")
     if st.pending.pop(tk, None) is None:            # the same ticket was used while the code was being checked
         return None, "", restart
     return user, provider, None
@@ -672,14 +674,17 @@ class PortalIdTokenView(HomeAssistantView):
         return await _portal_signed_in(hass, st, ids, hist, user, provider, client_id, ip)
 
 
-async def _portal_signed_in(hass: HomeAssistant, st, ids: IdentityState, hist: Any, user: Any, provider: str, client_id: str, ip: str) -> web.Response:
+async def _portal_signed_in(hass: HomeAssistant, st, ids: IdentityState, hist: Any, user: Any, provider: str | None, client_id: str, ip: str,
+                            method: str | None = None, credential: Any = None) -> web.Response:
+    """``provider`` None: the first step was the password, and ``credential`` is what it was checked against."""
     from datetime import timedelta
-    rt = await hass.auth.async_create_refresh_token(user, client_id=client_id, access_token_expiration=timedelta(minutes=30))
+    rt = await hass.auth.async_create_refresh_token(user, client_id=client_id, access_token_expiration=timedelta(minutes=30), credential=credential)
     access = hass.auth.async_create_access_token(rt, ip if ip != "portal" else None)
-    ids.store.note_portal_session(user.id, provider, rt.id)
-    ids.persist()
-    await _record(hass, hist, "portal", "success", user=user, method=provider)
-    st.log(user, st.role_for(user), "auth:portal", "portal", "ok", {"method": provider})
+    if provider:
+        ids.store.note_portal_session(user.id, provider, rt.id)
+        ids.persist()
+    await _record(hass, hist, "portal", "success", user=user, method=method or provider)
+    st.log(user, st.role_for(user), "auth:portal", "portal", "ok", {"method": method or provider})
     st.persist()
     return web.json_response({"refresh_token": rt.token, "access_token": access, "expires_in": 1800,
                               "username": _username(user) or ""}, headers=_JSON_HEADERS)

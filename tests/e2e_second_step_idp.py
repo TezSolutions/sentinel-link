@@ -3,7 +3,7 @@
 
 Run by tests/lab_second_step_idp.sh in a throwaway container: a new hub core on 127.0.0.1:8123, the shipped portal.py on its socket, and a fake
 Google and Apple in this process.  "gina" has two-step sign-in, "nora" has not.  Prints no password, code or token."""
-import asyncio, base64, hashlib, json, re, secrets, ssl, sys, time
+import asyncio, base64, functools, hashlib, json, re, secrets, ssl, sys, time
 import aiohttp, jwt, pyotp
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -95,45 +95,56 @@ def mint(p, who, nonce, email=None):
     return jwt.encode(c, KEY[p], algorithm="RS256" if p == "google" else "ES256", headers={"kid": "k-" + p})
 
 
+async def fetch(s, method, url, **k):
+    async with s.request(method, url, **k) as r:
+        try:
+            return r.status, await r.json(content_type=None)
+        except ValueError:
+            return r.status, None
+
+
+async def new_hub(s):
+    """Waits for the hub, makes its owner and sets up Sentinel Link.  Returns the owner's hub token."""
+    j = functools.partial(fetch, s)
+    for _ in range(80):
+        try:
+            if (await j("GET", HUB + "/api/onboarding"))[0] == 200:
+                break
+        except aiohttp.ClientError:
+            pass
+        await asyncio.sleep(.5)
+    st, d = await j("POST", HUB + "/api/onboarding/users", json={"client_id": CID, "name": "Owner", "username": "owner", "password": PW["owner"], "language": "en"})
+    st, t = await j("POST", HUB + "/auth/token", data={"grant_type": "authorization_code", "code": d["auth_code"], "client_id": CID}); ok("new hub has its owner", st == 200, st)
+    H = {"Authorization": "Bearer " + t["access_token"]}
+    for step, b in (("core_config", {}), ("integration", {"client_id": CID, "redirect_uri": HUB + "/?auth_callback=1"})):
+        await j("POST", f"{HUB}/api/onboarding/{step}", json=b, headers=H)
+    st, f = await j("POST", HUB + "/api/config/config_entries/flow", json={"handler": "sentinel_link", "show_advanced_options": False}, headers=H)
+    br = lambda p: {f"{p}_host": "127.0.0.1", f"{p}_port": 1883, f"{p}_username": "", f"{p}_password": "", f"{p}_tls": False}  # noqa: E731
+    for _ in range(4):
+        if not isinstance(f, dict) or f.get("type") != "form":
+            break
+        st, f = await j("POST", f"{HUB}/api/config/config_entries/flow/{f['flow_id']}", headers=H,
+                        json={"local_broker": br("local"), "cloud_broker": {**br("cloud"), "node_id": "lab"}}.get(f["step_id"], {}))
+    ok("Sentinel Link is set up", isinstance(f, dict) and f.get("type") == "create_entry", (st, f)); await asyncio.sleep(4)
+    return t["access_token"]
+
+
+def person(ip, host="lab.portal.tezsolutions.in"):       # a browser: own cookies, and the address nginx would report
+    return aiohttp.ClientSession(connector=aiohttp.UnixConnector(SOCK), cookie_jar=aiohttp.CookieJar(unsafe=True),
+                                 headers={"X-Real-IP": ip, "X-Requested-With": "portal", "Host": host})
+
+
+async def p(b, path, **body):
+    async with b.post("http://portal" + path, json=body) as r:
+        if "tez_session" in r.cookies:         # it is a Secure cookie, and this socket is not TLS: carry it by hand
+            b.headers["Cookie"] = "tez_session=" + r.cookies["tez_session"].value
+        return r.status, await r.json(content_type=None)
+
+
 async def main():
     await idp(); await broker()
     async with aiohttp.ClientSession() as s:
-        async def j(method, url, **k):
-            async with s.request(method, url, **k) as r:
-                try:
-                    return r.status, await r.json(content_type=None)
-                except ValueError:
-                    return r.status, None
-        for _ in range(80):
-            try:
-                if (await j("GET", HUB + "/api/onboarding"))[0] == 200:
-                    break
-            except aiohttp.ClientError:
-                pass
-            await asyncio.sleep(.5)
-        st, d = await j("POST", HUB + "/api/onboarding/users", json={"client_id": CID, "name": "Owner", "username": "owner", "password": PW["owner"], "language": "en"})
-        st, t = await j("POST", HUB + "/auth/token", data={"grant_type": "authorization_code", "code": d["auth_code"], "client_id": CID}); ok("new hub has its owner", st == 200, st)
-        H = {"Authorization": "Bearer " + t["access_token"]}
-        for step, b in (("core_config", {}), ("integration", {"client_id": CID, "redirect_uri": HUB + "/?auth_callback=1"})):
-            await j("POST", f"{HUB}/api/onboarding/{step}", json=b, headers=H)
-        st, f = await j("POST", HUB + "/api/config/config_entries/flow", json={"handler": "sentinel_link", "show_advanced_options": False}, headers=H)
-        br = lambda p: {f"{p}_host": "127.0.0.1", f"{p}_port": 1883, f"{p}_username": "", f"{p}_password": "", f"{p}_tls": False}  # noqa: E731
-        for _ in range(4):
-            if not isinstance(f, dict) or f.get("type") != "form":
-                break
-            st, f = await j("POST", f"{HUB}/api/config/config_entries/flow/{f['flow_id']}", headers=H,
-                            json={"local_broker": br("local"), "cloud_broker": {**br("cloud"), "node_id": "lab"}}.get(f["step_id"], {}))
-        ok("Sentinel Link is set up", isinstance(f, dict) and f.get("type") == "create_entry", (st, f)); await asyncio.sleep(4)
-
-        def person(ip):       # a browser: own cookies, and the address nginx would report
-            return aiohttp.ClientSession(connector=aiohttp.UnixConnector(SOCK), cookie_jar=aiohttp.CookieJar(unsafe=True),
-                                         headers={"X-Real-IP": ip, "X-Requested-With": "portal", "Host": "lab.portal.tezsolutions.in"})
-
-        async def p(b, path, **body):
-            async with b.post("http://portal" + path, json=body) as r:
-                if "tez_session" in r.cookies:         # it is a Secure cookie, and this socket is not TLS: carry it by hand
-                    b.headers["Cookie"] = "tez_session=" + r.cookies["tez_session"].value
-                return r.status, await r.json(content_type=None)
+        j = functools.partial(fetch, s); t = {"access_token": await new_hub(s)}; H = {"Authorization": "Bearer " + t["access_token"]}
 
         async def google(b, who, email=None):
             st, n = await p(b, "/portal/login/google/start")
@@ -285,8 +296,14 @@ async def main():
             seen = {(e["username"], e["method"], e["outcome"]) for e in L["logins"]}
             ok("history: Google and Apple refusals of nora", {("nora", "google", "needs_2fa"), ("nora", "apple", "needs_2fa")} <= seen, sorted(map(str, seen))); ok("history verifies", L["integrity"]["ok"])
 
-if sys.argv[1:2] == ["--certs"]:
-    sys.exit(certs(sys.argv[2]))
-asyncio.run(main())
-print(f"{sum(R)}/{len(R)} passed")
-sys.exit(0 if R and all(R) else 1)
+
+def result():
+    print(f"{sum(R)}/{len(R)} passed")
+    sys.exit(0 if R and all(R) else 1)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--certs"]:
+        sys.exit(certs(sys.argv[2]))
+    asyncio.run(main())
+    result()

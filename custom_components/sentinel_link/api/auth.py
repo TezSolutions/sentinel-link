@@ -17,7 +17,7 @@ from homeassistant.auth.models import Credentials
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
-from . import rbac
+from . import passkey_page, rbac
 from . import tokens as tok
 from .core import API_DATA, ApiState
 from .openapi import BASE
@@ -125,7 +125,8 @@ async def _form(request: web.Request) -> dict[str, str]:
         return {}
 
 
-def _page(title: str, body: str, status: int = 200) -> web.Response:
+def _page(title: str, body: str, status: int = 200, nonce: str | None = None) -> web.Response:
+    """``nonce``: the one script of this page that may run (the passkey button). Every other page has none."""
     doc = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)}</title><style>
 *{{box-sizing:border-box}}body{{margin:0;font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;background:#0b1118;color:#e6edf3;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}}
@@ -136,7 +137,8 @@ input:focus{{outline:2px solid #2f81f7;border-color:#2f81f7}}button{{margin-top:
 button.g{{background:#243242;margin-top:8px}}.e{{background:#3a1d22;border:1px solid #7a2c35;color:#ffb4bc;border-radius:9px;padding:9px 11px;font-size:13px;margin-bottom:10px}}
 .t{{background:#0a0f16;border:1px solid #243242;border-radius:9px;padding:10px;word-break:break-all;font:12.5px ui-monospace,monospace;user-select:all}}
 .w{{color:#e3b341;font-size:13px}}</style></head><body><div class="c">{body}</div></body></html>"""
-    return web.Response(text=doc, status=status, content_type="text/html", headers=_PAGE_HEADERS)
+    return web.Response(text=doc, status=status, content_type="text/html", headers=_PAGE_HEADERS if nonce is None else {
+        **_PAGE_HEADERS, "Content-Security-Policy": f"{_PAGE_HEADERS['Content-Security-Policy']}; script-src 'nonce-{nonce}'"})
 
 
 def _login_form(app: str, hidden: dict[str, str], err: str | None = None, sub: str = "Sign in to continue") -> str:
@@ -149,13 +151,20 @@ def _login_form(app: str, hidden: dict[str, str], err: str | None = None, sub: s
             f'<button type="submit">Sign in</button></form><p class="s" style="margin-top:14px">{html.escape(app)} wants to connect to this hub.</p>')
 
 
-def _mfa_form(hidden: dict[str, str], err: str | None = None) -> str:
-    fields = "".join(f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">' for k, v in hidden.items())
+async def _mfa_page(hass: HomeAssistant, request: web.Request, user: Any, p: dict[str, str], ticket: str, err: str | None = None,
+                    status: int = 200) -> web.Response:
+    """The code, and a passkey where the person has one for this address (TEZ-1018).  For the phone app the code stays first (TEZ-790)."""
+    fields = "".join(f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">' for k, v in {**p, "ticket": ticket}.items())
+    options, nonce, key, first = await passkey_page.page_options(hass, request, user, ticket), None, "", p["client_id"] != passkey_page.PHONE_APP
+    if options:
+        key, nonce = passkey_page.page_parts(options, fields, first=first)
     e = f'<div class="e">{html.escape(err)}</div>' if err else ""
-    return (f'<h1>Two-step verification</h1><p class="s">Enter the code from your authenticator app.</p>{e}'
-            f'<form method="post">{fields}<label for="c">Code</label>'
-            '<input id="c" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus>'
+    code = (f'<form method="post">{fields}<label for="c">Code</label>'
+            f'<input id="c" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required{"" if key and first else " autofocus"}>'
             '<button type="submit">Verify</button></form>')
+    return _page("Two-step verification", '<h1>Two-step verification</h1><p class="s">'
+                 + ("Use your passkey, or enter" if key and first else "Enter") + f' the code from your authenticator app.</p>{e}'
+                 + (key + code if first else code + key), status, nonce)
 
 
 async def check_password(hass: HomeAssistant, username: str, password: str) -> tuple[Any, str | None]:
@@ -378,16 +387,21 @@ class AuthorizeView(HomeAssistantView):
             if site_only(user, _outside(request)):          # the password may have been entered on the site
                 st.pending.pop(ticket, None)
                 return await self._site_only(hass, st, request, user, name, p)
-            if not await check_code(hass, user, t["module"], f.get("code")):
+            by_key = None
+            if f.get("passkey"):                # instead of the code, with the same limits
+                by_key, ok = "passkey", await passkey_page.page_check(hass, request, user, ticket, f["passkey"])
+            else:
+                ok = await check_code(hass, user, t["module"], f.get("code"))
+            if not ok:
                 for k in keys:
                     st.throttle.fail(k)
                 st.log(user, None, "auth:mfa", p["client_id"], "failed")
-                await _record(hass, request, "link_app", "wrong_2fa", user=user)
+                await _record(hass, request, "link_app", "wrong_2fa", user=user, method=by_key)
                 st.persist()
-                hidden = {**p, "ticket": ticket}
-                return _page("Two-step verification", _mfa_form(hidden, "That code is not right."), 401)
-            st.pending.pop(ticket, None)
-            await _record(hass, request, "link_app", "success", user=user)
+                return await _mfa_page(hass, request, user, p, ticket, passkey_page.FAILED_TEXT if by_key else "That code is not right.", 401)
+            if st.pending.pop(ticket, None) is None:        # used while this answer was being checked
+                return _page("Sign in", _login_form(name, p, "That sign-in expired. Start again."), 400)
+            await _record(hass, request, "link_app", "success", user=user, method=by_key)
             return self._finish(st, user, p)
 
         # ---- step 1: username + password
@@ -415,7 +429,7 @@ class AuthorizeView(HomeAssistantView):
             tk = secrets.token_urlsafe(24)
             st.pending[tk] = {"user_id": user.id, "client_id": p["client_id"], "challenge": p["code_challenge"],
                               "module": module_id, "exp": time.time() + _TICKET_TTL}
-            return _page("Two-step verification", _mfa_form({**p, "ticket": tk}))
+            return await _mfa_page(hass, request, user, p, tk)
         if _outside(request):
             st.log(user, None, "auth:login", p["client_id"], "failed", {"reason": NEEDS_2FA})
             await _record(hass, request, "link_app", NEEDS_2FA, user=user)

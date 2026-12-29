@@ -43,7 +43,8 @@ async def async_setup_api(hass: HomeAssistant, entry: ConfigEntry, cfg: dict[str
     if not hass.data.get(_REGISTERED):
         from ..gateway.views import GATEWAY_VIEWS
         from .idtoken import IDTOKEN_VIEWS
-        for view in (*ALL_VIEWS, *AUTH_VIEWS, *IDTOKEN_VIEWS, *GATEWAY_VIEWS):
+        from .passkey import PASSKEY_VIEWS
+        for view in (*ALL_VIEWS, *AUTH_VIEWS, *IDTOKEN_VIEWS, *PASSKEY_VIEWS, *GATEWAY_VIEWS):
             hass.http.register_view(view)
         for command in ALL_COMMANDS:
             websocket_api.async_register_command(hass, command)

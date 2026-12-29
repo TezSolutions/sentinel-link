@@ -45,6 +45,10 @@ def _totp(hass):
     return hass.auth.get_auth_mfa_module("totp")
 
 
+def _passkeys(hass):
+    return hass.data[DOMAIN].get("passkeys")
+
+
 async def _mfa_on(hass, user) -> bool:
     mod = _totp(hass)
     return bool(mod and await mod.async_is_user_setup(user.id))
@@ -57,6 +61,19 @@ def _drop_other_sessions(hass, user, keep_id: str | None) -> int:
             hass.auth.async_remove_refresh_token(rt)
             n += 1
     return n
+
+
+def _drop_app_sessions(hass, user) -> int:
+    """The person's phone app sessions (Sentinel Link).  Service tokens are not a person signing in and stay."""
+    st = hass.data.get("sentinel_link_api")
+    if st is None:
+        return 0
+    ids = [t for t, r in st.book.tokens.items() if r["user_id"] == user.id and r["kind"] == "refresh"]
+    for t in ids:
+        st.close_tokens(st.book.revoke(t))
+    if ids:
+        st.persist()
+    return len(ids)
 
 
 async def _check_current_password(hass, connection, msg, user) -> bool:
@@ -195,6 +212,7 @@ async def ws_mfa_confirm(hass, connection, msg):
         connection.send_error(msg["id"], "wrong_code", "That code is not right. Check the time on your phone and try again")
         return
     THROTTLE.ok(key)
+    await _passkeys(hass).clear(u.id)       # none from a time before this authenticator app
     await mod.async_setup_user(u.id, {"secret": p["secret"]})
     _pending(hass).pop(u.id, None)
     n = _drop_other_sessions(hass, u, getattr(connection, "refresh_token_id", None))
@@ -221,33 +239,46 @@ async def ws_mfa_disable(hass, connection, msg):
     connection.send_result(msg["id"], {"ok": True, "signed_out": n})
 
 
-@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/step_up", vol.Required("code"): str})
+@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/step_up", vol.Exclusive("code", "step"): str, vol.Exclusive("passkey", "step"): dict,
+                                  vol.Optional("address", default=""): str})
 @websocket_api.async_response
 @_profile
 async def ws_step_up(hass, connection, msg):
-    """The authenticator code again, before the portal does something risky for a session on the internet (TEZ-1017). Only the portal
-    itself sends this; it keeps the result with the session. Shares its limit with the other code checks of the same person."""
-    u = connection.user
+    """The second step again, authenticator code or passkey (TEZ-1018), before the portal does something risky for a session on the internet
+    (TEZ-1017) and before a passkey is added or removed.  Only the portal itself sends this; it keeps the result with the session, and the hub
+    does so for the passkey changes.  Shares its limit with the other code checks of the same person."""
+    u, svc = connection.user, _passkeys(hass)
     mod = _totp(hass)
+    session = getattr(connection, "refresh_token_id", None)
     if mod is None or not await _mfa_on(hass, u):
         connection.send_error(msg["id"], "not_on", "Two-step sign-in is not on")
         return
-    try:
-        code = uu.clean_code(msg["code"])
-    except uu.Bad as err:
-        return _bad(connection, msg, err)
+    code = None
+    if "passkey" not in msg:
+        try:
+            code = uu.clean_code(msg.get("code", ""))
+        except uu.Bad as err:
+            return _bad(connection, msg, err)
     key = "mfa:" + u.id
     w = THROTTLE.wait(key)
     if w:
-        connection.send_error(msg["id"], "throttled", f"Too many wrong codes. Try again in {w // 60 + 1} min.")
+        connection.send_error(msg["id"], "throttled", f"Too many wrong tries. Try again in {w // 60 + 1} min.")
         return
-    if not await mod.async_validate(u.id, {"code": code}):
+    if code is not None:
+        ok = await mod.async_validate(u.id, {"code": code})
+    else:
+        ok = await svc.check(msg["passkey"], "step", u, svc.address_of(msg["address"]), session or "")
+    if not ok:
         THROTTLE.fail(key)
-        _audit(hass, u, "step_up_failed", u.id, "denied")
-        connection.send_error(msg["id"], "wrong_code", "That code is not right.")
+        _audit(hass, u, "step_up_failed", u.id, "denied", {"method": "code" if code is not None else "passkey"})
+        if code is None:
+            connection.send_error(msg["id"], "wrong_passkey", "That passkey did not work. Try again, or use the code.")
+        else:
+            connection.send_error(msg["id"], "wrong_code", "That code is not right.")
         return
     THROTTLE.ok(key)
-    _audit(hass, u, "step_up", u.id, "ok")
+    svc.mark_step(session)
+    _audit(hass, u, "step_up", u.id, "ok", {"method": "code" if code is not None else "passkey"})
     connection.send_result(msg["id"], {"ok": True})
 
 
@@ -324,7 +355,7 @@ async def ws_user_detail(hass, connection, msg):
     connection.send_result(msg["id"], {
         "id": user.id, "name": user.name, "username": _ha_username(user), "role": _role(hass, user), "active": user.is_active,
         "manageable": manageable, "self": user.id == connection.user.id,
-        "mfa_available": _totp(hass) is not None, "mfa_enabled": await _mfa_on(hass, user),
+        "mfa_available": _totp(hass) is not None, "mfa_enabled": await _mfa_on(hass, user), "passkeys": _passkeys(hass).count(user.id),
         "last_seen": uu.newest(t.last_used_at for t in toks),
         "sessions": _sessions_of(hass, user, cur) if manageable or user.id == connection.user.id else [],
     })
@@ -367,10 +398,13 @@ async def ws_user_mfa_reset(hass, connection, msg):
     if mod is None or not await _mfa_on(hass, user):
         connection.send_error(msg["id"], "not_on", "That user has no two-step sign-in")
         return
+    # the lost phone: its passkey, its authenticator app, its portal sessions and its app session
+    keys = await _passkeys(hass).clear(user.id, by=connection.user)
     await mod.async_depose_user(user.id)
     n = _drop_other_sessions(hass, user, None)
-    _audit(hass, connection.user, "user_mfa_reset", user.id, "ok", {"name": user.name, "sessions_signed_out": n})
-    connection.send_result(msg["id"], {"ok": True})
+    apps = _drop_app_sessions(hass, user)
+    _audit(hass, connection.user, "user_mfa_reset", user.id, "ok", {"name": user.name, "passkeys": keys, "sessions_signed_out": n, "app_sessions": apps})
+    connection.send_result(msg["id"], {"ok": True, "passkeys": keys, "signed_out": n + apps})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/user_signout", vol.Required("user_id"): str})

@@ -77,6 +77,7 @@ def mods():
     out.tok = _load(f"{sl}.tokens", CC / "sentinel_link/api/tokens.py")
     sys.modules[sl].tokens = out.tok
     sys.modules[sl].rbac = _mod(f"{sl}.rbac")
+    sys.modules[sl].passkey_page = out.pk = _load(f"{sl}.passkey_page", CC / "sentinel_link/api/passkey_page.py")
     _mod(f"{sl}.core", API_DATA="sentinel_link_api", ApiState=object)
     _mod(f"{sl}.openapi", BASE="/api/sentinel_link/v1")
     _mod(f"{sl}.views", _JSON_HEADERS={}, _Base=object, _api=lambda hass: hass.data["st"], _bearer=None,
