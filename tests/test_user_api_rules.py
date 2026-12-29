@@ -24,6 +24,11 @@ def test_every_write_goes_through_manageable_check():
     assert "_removable_user" in UA and UA.count("_manageable(") >= 4
 
 
+def test_disabling_tells_the_rest_of_the_hub():
+    """Only async_update_user sends `user_updated`, which ends open streams (TEZ-1078)."""
+    assert "async_deactivate_user" not in UA and "async_activate_user(" not in UA and "async_update_user(user, is_active=active)" in UA
+
+
 def test_vendor_account_is_not_found_for_others():
     assert 'and _role(self.hass, caller) != "superadmin"' in UA
 
