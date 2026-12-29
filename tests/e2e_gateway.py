@@ -243,6 +243,11 @@ def tokens() -> dict[str, str]:
     return _load("link_tokens.json")
 
 
+def full(lt: dict[str, str], role: str) -> str:
+    """This person's token for the whole gateway: the phone app's own opens only alerts there (TEZ-1016)."""
+    return lt.get(role + "_app") or lt[role]
+
+
 async def rest(s: aiohttp.ClientSession, method: str, path: str, token: str | None, body: Any = None) -> tuple[int, Any]:
     h = {"Authorization": f"Bearer {token}"} if token else {}
     async with s.request(method, f"{GW}{path}" if path.startswith("/") else path, json=body, headers=h) as r:
@@ -252,21 +257,22 @@ async def rest(s: aiohttp.ClientSession, method: str, path: str, token: str | No
             return r.status, None
 
 
-async def app_session(s: aiohttp.ClientSession, username: str, password: str) -> str | None:
-    """Password sign-in of the phone app -> access token, or None when this person may not sign in."""
+async def app_session(s: aiohttp.ClientSession, username: str, password: str, client: tuple[str, str] | None = None) -> str | None:
+    """Password sign-in of an app (default: the phone app) -> access token, or None when this person may not sign in."""
+    cid, redir = client or (HS_CLIENT, HS_REDIR)
     import hashlib
     from urllib.parse import parse_qs, urlparse
     v = secrets.token_urlsafe(48)
     ch = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
-    f = {"client_id": HS_CLIENT, "redirect_uri": HS_REDIR, "state": "s1", "code_challenge": ch, "code_challenge_method": "S256", "response_type": "code",
+    f = {"client_id": cid, "redirect_uri": redir, "state": "s1", "code_challenge": ch, "code_challenge_method": "S256", "response_type": "code",
          "username": username, "password": password}
     await asyncio.sleep(0.6)
     async with s.post(f"{BASE}/api/sentinel_link/v1/auth/authorize", data=f, allow_redirects=False) as r:
         ac = parse_qs(urlparse(r.headers.get("Location", "")).query).get("code", [None])[0]
     if ac is None:
         return None
-    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/token", data={"grant_type": "authorization_code", "code": ac, "client_id": HS_CLIENT,
-                                                                       "redirect_uri": HS_REDIR, "code_verifier": v}) as r:
+    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/token", data={"grant_type": "authorization_code", "code": ac, "client_id": cid,
+                                                                       "redirect_uri": redir, "code_verifier": v}) as r:
         return (await r.json(content_type=None)).get("access_token")
 
 
@@ -339,11 +345,15 @@ async def cmd_setup() -> None:
         # Link tokens: owner first (it sets members), then everyone else
         lt = _load("link_tokens.json", {})
 
-        async def mk(role: str, name: str, **extra: Any) -> str | None:
-            """A session as the phone app gets it: a long-lived token always has a role cap now (TEZ-1017), and a capped one never opens the
+        (r,) = await native_cmds(s, await owner_ha(s), [{"type": "sentinel_link/client_save", "client_id": ADMIN_APP[0], "name": "GW admin app", "redirect_uris": [ADMIN_APP[1]]}])
+        print("second app registered:", r.get("success"))
+
+        async def mk(role: str, name: str, phone: bool = False, **extra: Any) -> str | None:
+            """A session of another app than the phone's, whose own token opens only the phone's paths (TEZ-1016); phone=True: of the phone app.
+            Not a long-lived token: a long-lived token always has a role cap now (TEZ-1017), and a capped one never opens the
             gateway. A capped token was asked for, or the person may not sign in (no role at all): a long-lived one."""
             if not extra:
-                if tk := await app_session(s, "gwowner" if role == "owner" else f"gw{role}", (_load("owner.json") if role == "owner" else users[role])["password"]):
+                if tk := await app_session(s, "gwowner" if role == "owner" else f"gw{role}", (_load("owner.json") if role == "owner" else users[role])["password"], None if phone else ADMIN_APP):
                     return tk
                 extra = {"max_role": "viewer"}
             (t,) = await native_cmds(s, await owner_ha(s), [{"type": "sentinel_link/token_create",
@@ -356,9 +366,11 @@ async def cmd_setup() -> None:
             print(f"member {role}: HTTP {st}")
         for role in HOUSEHOLD:
             if role not in lt:
-                lt[role] = await mk(role, f"gw {role}")
+                lt[role] = await mk(role, f"gw {role}", phone=role == "adult")
+        if "adult_app" not in lt:      # the adult outside the phone app: refused for the role, not for the kind of token
+            lt["adult_app"] = await mk("adult", "gw adult other app")
         if "adult_b" not in lt:
-            lt["adult_b"] = await mk("adult", "gw adult second session")
+            lt["adult_b"] = await mk("adult", "gw adult second session", phone=True)
         if "adult_r" not in lt:
             lt["adult_r"] = await mk("adult", "gw adult revoke test")
         if "adult_capped" not in lt:
@@ -502,8 +514,8 @@ async def cmd_rbac() -> None:
     res: dict[str, Any] = {"matrix": {}, "visible": {}, "neg": {}}
     async with aiohttp.ClientSession() as s:
         for role in ROLES:
-            res["matrix"][role] = await run_cases(s, lt[role], role, CASES, role)
-            gw = await GwWs.open(s, lt[role])
+            res["matrix"][role] = await run_cases(s, full(lt, role), role, CASES, role)
+            gw = await GwWs.open(s, full(lt, role))
             r = await gw.call({"type": "get_states"})
             ids = [x["entity_id"] for x in r.get("result") or []]
             v = {"count": len(ids), **{p: sum(1 for e in ids if e.startswith(p)) for p in VIS}}
@@ -514,7 +526,7 @@ async def cmd_rbac() -> None:
             await gw.close()
         await r6_fixture(s)
         for who in ("owner", "support", "adult", "child", "guest", "agent", "nscope"):
-            res["neg"][who] = await run_cases(s, lt[who], who, NEG, who)
+            res["neg"][who] = await run_cases(s, full(lt, who), who, NEG, who)
     cells = 0
     print(f"{'case':24}" + "".join(f"{r:>10}" for r in ROLES))
     for name, _m, _e in CASES:
@@ -547,6 +559,10 @@ async def cmd_rbac() -> None:
             check(f"neg {name} [{who}] want {c['want']}", c["pass"], c["got"])
     # auth refusals
     async with aiohttp.ClientSession() as s:
+        gw = await GwWs.open(s, lt["adult"])
+        r = await gw.call(svc("light", "toggle", entity_id="light.kitchen_lights"))
+        check("the phone app's token controls nothing on this socket (TEZ-1016)", code(r) == UN, code(r))
+        await gw.close()
         for label, tok in (("capped Link token", lt["adult_capped"]), ("user with no gateway role", lt["nomember"]),
                            ("garbage token", "sll_000000000000.notarealtokenvalue000000"), ("HA access token", await owner_ha(s))):
             try:
@@ -687,8 +703,10 @@ async def cmd_rules() -> None:
         except asyncio.TimeoutError:
             check("a member change closes that user's sockets (reconnect with the new scope)", False)
         await rest(s, "PUT", f"/members/{users['guest']['user_id']}", lt["owner"], MEMBERS["guest"])
-        st_, _ = await rest(s, "PUT", f"/members/{users['guest']['user_id']}", lt["adult"], {"role": "owner"})
+        st_, _ = await rest(s, "PUT", f"/members/{users['guest']['user_id']}", lt["adult_app"], {"role": "owner"})
         check("only the owner can assign roles", st_ == 403, st_)
+        st_, b_ = await rest(s, "PUT", f"/members/{users['guest']['user_id']}", lt["adult"], {"role": "owner"})
+        check("the phone app's token does not open the members at all (TEZ-1016)", st_ == 403 and "phone_token" in str(b_), (st_, b_))
         # map tiles: off by default, on when the owner turns maps on
         gw = await GwWs.open(s, lt["owner"])
         await rest(s, "PATCH", "/settings", lt["owner"], {"maps_enabled": True})
@@ -1067,7 +1085,7 @@ async def cmd_migrate() -> None:
         check("fixture script saved", st == 200, st)
         await asyncio.sleep(2)
 
-        st, _ = await rest(s, "GET", "/phones/migrate", lt["adult"])
+        st, _ = await rest(s, "GET", "/phones/migrate", lt["adult_app"])
         check("adult cannot use the migrate helper", st == 403, st)
         st, _ = await rest(s, "GET", "/phones/migrate", lt["support"])
         check("support cannot use the migrate helper", st == 403, st)
@@ -1181,7 +1199,7 @@ async def cmd_audit() -> None:
         check("owner reads the audit log", st == 200, st)
         rows = (body or {}).get("rows") or []
         st2, _ = await rest(s, "GET", "/audit", lt["support"])
-        st3, _ = await rest(s, "GET", "/audit", lt["adult"])
+        st3, _ = await rest(s, "GET", "/audit", lt["adult_app"])
         check("support reads it, adult cannot", st2 == 200 and st3 == 403, (st2, st3))
         kinds = {r.get("kind") for r in rows}
         def has(**kw: Any) -> bool:
@@ -1213,7 +1231,7 @@ async def cmd_bench(n: int, runs: int) -> None:
                 if path == "native":
                     gw = await GwWs.open(s, await owner_ha(s), NATIVE_WS)
                 else:
-                    gw = await GwWs.open(s, lt["owner" if path == "gw_owner" else "adult"])
+                    gw = await GwWs.open(s, full(lt, "owner" if path == "gw_owner" else "adult"))
                 lat = []
                 for _ in range(n):
                     t0 = time.perf_counter_ns()
@@ -1232,6 +1250,7 @@ async def cmd_bench(n: int, runs: int) -> None:
 
 # ------------------------------------------------------------------ Home Sentinel sign-in (TEZ-671 step 6c)
 HS_CLIENT = "in.tezsolutions.homesentinel"
+ADMIN_APP = ("https://p1gw.example/app", "https://p1gw.example/app/cb")      # any other registered app
 HS_REDIR = "in.tezsolutions.homesentinel://oauth"
 
 
