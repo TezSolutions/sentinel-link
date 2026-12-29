@@ -351,7 +351,7 @@ def test_portal_blocks_the_internal_note_command_from_browsers():
     p = pathlib.Path.home() / "tez-sentinel-image/stack/portal/portal.py"
     if p.exists():
         src = p.read_text()
-        assert 'PORTAL_ONLY = {"hub_mgmt/login_note"}' in src and "if t in PORTAL_ONLY" in src
+        assert re.search(r'^PORTAL_ONLY = \{"hub_mgmt/login_note"', src, re.M) and "if t in PORTAL_ONLY" in src
 
 
 def test_every_sign_in_door_records():

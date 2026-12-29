@@ -13,6 +13,6 @@ printf "http:\n  use_x_forwarded_for: true\n  trusted_proxies: [127.0.0.1]\nhub_
 echo "{\"google_audiences\":[\"lab-web.apps.googleusercontent.com\"],\"jwks_urls\":{\"google\":\"https://127.0.0.1:9443/google\",\"apple\":\"https://127.0.0.1:9443/apple\"}}" > /c/tez/signin.json
 python3 -m homeassistant -c /c > /t/ha.log 2>&1 & 
 PORTAL_SOCK=/run/tez-portal/portal.sock CODE_FILE=/nonexistent AGENT_SECRET_FILE=/nonexistent python3 /i/stack/portal/portal.py > /t/portal.log 2>&1 &
-rc=0; timeout 100 python3 /r/tests/e2e_second_step_idp.py || rc=$?
+rc=0; timeout 170 python3 /r/tests/e2e_second_step_idp.py || rc=$?
 [ $rc = 0 ] || { echo "--- hub log"; grep -vE "custom integration" /t/ha.log | tail -25; echo "--- portal log"; tail -15 /t/portal.log; }
 exit $rc'

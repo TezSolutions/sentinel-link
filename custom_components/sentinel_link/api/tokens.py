@@ -63,6 +63,12 @@ def effective_role(role: str | None, cap: str | None) -> str | None:
     return role if ROLE_RANK[role] <= ROLE_RANK[cap] else cap
 
 
+def follows_site_rule(rec: dict[str, Any]) -> bool:
+    """A token that a "local only" account can use on the site only: every app session, and the service tokens made since TEZ-1054.
+    Older service tokens and the cloud channel's own relay token do not follow it."""
+    return bool(rec.get("refresh_id") or rec.get("site_rule"))
+
+
 def _hash(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
@@ -300,7 +306,8 @@ class TokenBook:
         tid, h, tok = new_token_string(KIND_LONG)
         rec = {"id": tid, "kind": KIND_LONG, "hash": h, "user_id": user_id, "name": name.strip(),
                "created": now, "last_used": None, "expires": now + expires_in_days * 86400,
-               "max_role": max_role, "created_by": created_by or user_id, "client_id": None, "scopes": scopes}
+               "max_role": max_role, "created_by": created_by or user_id, "client_id": None, "scopes": scopes,
+               "site_rule": True}           # follows its account: "local only" keeps it out from the internet too (TEZ-1054); older tokens lack this
         self.tokens[tid] = rec
         self.dirty = True
         return rec, tok

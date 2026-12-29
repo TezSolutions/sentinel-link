@@ -190,7 +190,7 @@ class ApiState:
         """Validate a Link bearer token -> (hub user, token record, effective role). Users and roles are read
         LIVE from the hub, so removing/disabling a user or changing a role takes effect on the next call.
         The app session of a site-only account is worth nothing from the internet, as with the hub's own sessions, and works again
-        on the site (TEZ-971). A service token is not a person's sign-in: it keeps working."""
+        on the site (TEZ-971). So is a service token of such an account, unless it was made before that rule: those keep working."""
         rec = self.book.authenticate(token)
         if rec is None:
             return None
@@ -199,7 +199,7 @@ class ApiState:
             self.close_tokens(self.book.revoke_user(rec["user_id"]))
             self.persist()
             return None
-        if rec.get("refresh_id"):
+        if tok.follows_site_rule(rec):
             from .auth import _outside, site_only
             if site_only(user, _outside(request)):
                 return None

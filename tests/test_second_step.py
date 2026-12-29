@@ -467,6 +467,22 @@ def test_link_site_only_session_is_refused_from_the_internet_and_kept(mods):
     assert post(INTERNET, grant_type="refresh_token", refresh_token=d["refresh_token"])[0] == 200
 
 
+def test_new_service_tokens_follow_the_account_and_older_ones_do_not(mods):
+    book, t = mods.tok.TokenBook(), mods.tok
+    book.clients["app"] = {"client_id": "app", "name": "App", "redirect_uris": ["app://cb"]}
+    rec, secret = book.create_long_lived("ivan", "panel", max_role="viewer")
+    assert t.follows_site_rule(book.authenticate(secret))
+    kept = t.TokenBook()
+    kept.load(json.loads(json.dumps(book.to_dict())))           # and after a restart
+    assert t.follows_site_rule(kept.authenticate(secret))
+    del rec["site_rule"]                                        # as every token made before the rule
+    assert not t.follows_site_rule(book.authenticate(secret))
+    assert t.follows_site_rule(book.authenticate(book.issue_session("ivan", "app")["access_token"]))
+    assert not t.follows_site_rule(book.authenticate(book.issue_relay("ivan", "viewer")))
+    src = (CC / "sentinel_link/api/core.py").read_text()
+    assert re.search(r"if tok\.follows_site_rule\(rec\):.*?if site_only\(user, _outside\(request\)\):\s+return None", src, re.S)
+
+
 def test_every_place_that_takes_a_link_token_passes_the_request():
     src = {f: (CC / "sentinel_link" / f).read_text() for f in ("api/auth.py", "api/views.py", "api/idtoken.py", "gateway/views.py", "gateway/session.py")}
     calls = [c for t in src.values() for c in re.findall(r"(?:st|gs\.api)\.authenticate\((.*?)\)(?= if|\n)", t)]
@@ -710,6 +726,54 @@ def test_portal_login(mods, ip, user, want, hooked):
         assert j == {"error": mods.addr.REFUSED_TEXT, "code": "needs_2fa"}
     if want == 200:
         assert j["mfa"] is True
+
+
+@needs_stack
+def test_portal_local_only_account(mods, monkeypatch):
+    """The analyst's two cases (TEZ-1054): password on the site and code outside, and a session made on the site; and the flag turned on later."""
+    p = _load("portal_under_test", STACK / "portal/portal.py")
+    assert p.SITE_ONLY_TEXT == mods.auth.SITE_ONLY_TEXT
+    assert '"local_only": bool(connection.user.local_only)' in (CC / "hub_mgmt/__init__.py").read_text()
+    who, gone, down = {"name": "Ivan", "role": "installer", "caps": [], "local_only": True}, [], []
+
+    async def call(self, http, payload, timeout=120):
+        if down:
+            raise ConnectionError
+        return {"success": True, "result": dict(who)}
+
+    async def revoke(self, http):
+        gone.append(self.username)
+    monkeypatch.setattr(p.Session, "call", call); monkeypatch.setattr(p.Session, "revoke", revoke)
+
+    def req(addr, cookie="", path="/portal/me"):
+        return types.SimpleNamespace(app={"http": None}, headers={"X-Real-IP": addr}, remote="127.0.0.1", cookies={"tez_session": cookie}, path=path, raw_path=path)
+
+    async def go():
+        start = lambda ip: p.start_session(req(ip), {"refresh_token": "r", "access_token": "a"}, "ivan", ip, "password", True)  # noqa: E731
+        inside = lambda ip: p.get_session(req(ip, tok))[0] is not None  # noqa: E731
+        r = await start(INTERNET)
+        assert r.status == 403 and json.loads(r.text) == {"error": p.SITE_ONLY_TEXT, "code": "site_only", "restart": True}
+        assert not r.cookies and not p.SESSIONS and gone == ["ivan"]
+        r = await start(LAN)
+        assert r.status == 200
+        tok = r.cookies["tez_session"].value
+        assert inside(LAN) and inside(TAILNET) and not inside(INTERNET) and not inside("?") and inside(LAN)     # refused outside, kept for the site
+
+        async def handler(rq):
+            return web.json_response({}, status=200 if p.get_session(rq)[0] else 401)
+        visit = lambda ip: p.closed_list(req(ip, tok), handler)  # noqa: E731
+        who["local_only"] = False
+        assert (await visit(INTERNET)).status == 401            # asked less than 30 s ago
+        p.SESSIONS[tok].role_at = 0
+        assert (await visit(INTERNET)).status == 200
+        who["local_only"] = True                                # turned on for somebody who is signed in
+        p.SESSIONS[tok].role_at = 0
+        assert (await visit(INTERNET)).status == 401 and (await visit(LAN)).status == 200
+        down.append(1); p.SESSIONS[tok].role_at = 0
+        assert (await visit(INTERNET)).status == 401            # hub away: what it said last counts
+        down.clear(); del who["local_only"]; p.SESSIONS[tok].role_at = 0        # an answer without the field changes nothing
+        assert (await visit(INTERNET)).status == 401
+    asyncio.run(go())
 
 
 @needs_stack
