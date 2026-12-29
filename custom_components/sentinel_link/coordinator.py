@@ -8,7 +8,6 @@ After each successful update the cloud client receives the fresh metrics.
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
 import time
@@ -17,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 
 import psutil
 
-from homeassistant.components import mqtt
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -25,7 +23,6 @@ from .const import (
     CONF_COMMAND,
     CONF_DISK_MOUNTS,
     CONF_ENABLED,
-    CONF_GEOIP_LOOKUP,
     CONF_OFF_ARG,
     CONF_ON_ARG,
     CONF_PARSE_RULE,
@@ -36,13 +33,8 @@ from .const import (
     CONF_SYSTEM_METRICS,
     DATA_CLOUD_CLIENT,
     DEFAULT_DISK_MOUNTS,
-    DEFAULT_GEOIP_LOOKUP,
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
-    GEOIP_API_KEY,
-    GEOIP_API_URL,
-    TOPIC_LOCAL_GEOIP_STATE,
-    TOPIC_LOCAL_PUBLIC_IP_STATE,
 )
 from .script_runner import parse_status, run_script
 
@@ -72,12 +64,6 @@ class SentinelCoordinator(DataUpdateCoordinator):
             name=f"{DOMAIN}_{entry_id}",
             update_interval=timedelta(seconds=poll_interval),
         )
-
-        # GeoIP cache — fetched once on first boot, and only with the owner's consent (CONF_GEOIP_LOOKUP)
-        self._geoip_cache: dict[str, Any] | None = None
-        # With consent off, retained geoip/public-IP messages from an earlier run are withdrawn once
-        self._geoip_withdrawn = False
-        self._geoip_local_cleared = False
 
     # ------------------------------------------------------------------
     # Helpers
@@ -278,75 +264,6 @@ class SentinelCoordinator(DataUpdateCoordinator):
         return {"cpu": cpu, "ram": ram, "hdd": hdd, "temp": temp, "uptime": uptime_str}
 
     # ------------------------------------------------------------------
-    # GeoIP / Geolocation
-    # ------------------------------------------------------------------
-
-    @property
-    def geoip_enabled(self) -> bool:
-        """True only when the owner has turned the public IP / location lookup on."""
-        return bool(self._options.get(CONF_GEOIP_LOOKUP, DEFAULT_GEOIP_LOOKUP))
-
-    async def _async_withdraw_geoip(self) -> bool:
-        """Clear retained geoip and public-IP messages left by an earlier run (consent off).
-
-        Returns True once the cloud copy is cleared (or there is no cloud client), so the
-        caller stops retrying. The local broker is cleared on the first attempt only.
-        """
-        if not self._geoip_local_cleared:
-            self._geoip_local_cleared = True
-            for tpl in (TOPIC_LOCAL_GEOIP_STATE, TOPIC_LOCAL_PUBLIC_IP_STATE):
-                try:
-                    await mqtt.async_publish(
-                        self.hass, tpl.format(node_id=self._node_id), "", qos=0, retain=True
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.debug("Sentinel Link: local geoip withdraw failed: %s", exc)
-        cloud = self._cloud_client
-        if cloud is None:
-            return True
-        try:
-            return bool(cloud.clear_geoip())
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.debug("Sentinel Link: cloud geoip withdraw failed: %s", exc)
-            return False
-
-    def _fetch_geoip_if_needed(self) -> dict[str, Any] | None:
-        """Fetch geolocation from ip2location.io once on first boot (or reload).
-
-        Called from the executor thread (blocking HTTP). Returns the cached
-        geoip dict when available, or ``None`` if the fetch hasn't completed.
-        Subsequent calls return the cached data without re-fetching.
-        """
-        # Already cached — skip
-        if self._geoip_cache is not None:
-            return self._geoip_cache
-
-        # First (and only) fetch
-        import urllib.request as _urllib_request
-
-        try:
-            url = f"{GEOIP_API_URL}?key={GEOIP_API_KEY}"
-            req = _urllib_request.Request(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; HA-Sentinel-Link/1.4)"},
-            )
-            with _urllib_request.urlopen(req, timeout=10) as resp:
-                data: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
-            self._geoip_cache = data
-            _LOGGER.info(
-                "Sentinel Link: geoip fetched — %s (%s, %s)",
-                data.get("ip", "?"),
-                data.get("country_name", "?"),
-                data.get("city_name", "?"),
-            )
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("Sentinel Link: geoip fetch failed: %s", exc)
-            # Will retry next update tick — once only
-            self._geoip_cache = {}  # mark as attempted so we don't hammer
-
-        return self._geoip_cache
-
-    # ------------------------------------------------------------------
     # DataUpdateCoordinator overrides
     # ------------------------------------------------------------------
 
@@ -374,64 +291,6 @@ class SentinelCoordinator(DataUpdateCoordinator):
             "scripts": scripts,
             **metrics,
         }
-
-        # -- GeoIP (once on boot, cached thereafter) --
-        # Public IP + location go to ip2location.io and then to both brokers, so the lookup runs only with the
-        # owner's consent (TEZ-640 G1 decision 5). Off: no outbound call, and earlier retained values are withdrawn.
-        geoip: dict[str, Any] | None = None
-        if self.geoip_enabled:
-            geoip = await self.hass.async_add_executor_job(
-                self._fetch_geoip_if_needed
-            )
-        elif not self._geoip_withdrawn:
-            self._geoip_withdrawn = await self._async_withdraw_geoip()
-        if geoip:
-            combined["geoip"] = geoip
-
-            # Publish to cloud MQTT
-            cloud = self._cloud_client
-            if cloud is not None:
-                try:
-                    cloud.publish_geoip(geoip)
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.debug(
-                        "Sentinel Link: cloud geoip forward failed: %s", exc
-                    )
-
-            # Publish to local MQTT (for external consumers)
-            try:
-                topic = TOPIC_LOCAL_GEOIP_STATE.format(node_id=self._node_id)
-                await mqtt.async_publish(
-                    self.hass,
-                    topic,
-                    json.dumps(geoip),
-                    qos=0,
-                    retain=True,
-                )
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.debug(
-                    "Sentinel Link: local MQTT geoip publish failed: %s", exc
-                )
-
-            # Publish public IP to local MQTT (for external consumers)
-            public_ip = geoip.get("ip")
-            if public_ip:
-                try:
-                    ip_topic = TOPIC_LOCAL_PUBLIC_IP_STATE.format(
-                        node_id=self._node_id
-                    )
-                    await mqtt.async_publish(
-                        self.hass,
-                        ip_topic,
-                        public_ip,
-                        qos=0,
-                        retain=True,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.debug(
-                        "Sentinel Link: local MQTT public IP publish failed: %s",
-                        exc,
-                    )
 
         # Forward system metrics to cloud client
         cloud = self._cloud_client

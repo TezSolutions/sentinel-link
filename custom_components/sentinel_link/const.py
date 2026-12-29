@@ -27,9 +27,6 @@ CONF_NODE_ID = "node_id"
 # Features flags
 CONF_AVAILABILITY_BEACON = "availability_beacon"
 CONF_SYSTEM_METRICS = "system_metrics"
-# Public IP + location lookup (ip2location.io), published locally and to the cloud broker.
-# OFF by default: on only with the owner's consent (TEZ-640 G1 decision 5).
-CONF_GEOIP_LOOKUP = "geoip_lookup"
 CONF_NOTIFICATION_FORWARD = "notification_forward"
 CONF_SCRIPT_CONTROL = "script_control"
 CONF_METRICS_INTERVAL = "metrics_interval"
@@ -59,7 +56,7 @@ CONF_SCRIPTS = "scripts"
 DEFAULT_LOCAL_HOST = "localhost"
 DEFAULT_LOCAL_PORT = 1883
 DEFAULT_LOCAL_USERNAME = "nodered"
-DEFAULT_LOCAL_PASSWORD = "NodeRED#123"
+DEFAULT_LOCAL_PASSWORD = ""  # no credential in code: the installer types it
 DEFAULT_LOCAL_TLS = False
 
 DEFAULT_CLOUD_HOST = "mqtt.flespi.io"
@@ -81,7 +78,6 @@ CLOUD_STATUS_NOT_CONFIGURED = "off: no cloud username provisioned"
 
 DEFAULT_AVAILABILITY_BEACON = True
 DEFAULT_SYSTEM_METRICS = True
-DEFAULT_GEOIP_LOOKUP = False  # owner consent only (TEZ-640 G1 decision 5)
 DEFAULT_NOTIFICATION_FORWARD = True
 DEFAULT_SCRIPT_CONTROL = True
 DEFAULT_METRICS_INTERVAL = 30  # seconds
@@ -115,8 +111,6 @@ BUNDLED_VIGI_ALARM = "bundled:vigi_alarm"
 TOPIC_LOCAL_STATE = "sentinel_link/{node_id}/script/{script_id}/state"
 TOPIC_LOCAL_SET = "sentinel_link/{node_id}/script/{script_id}/set"
 TOPIC_LOCAL_DISCOVERY = "homeassistant/{component}/{node_id}_{script_id}/config"
-TOPIC_LOCAL_GEOIP_DISCOVERY = "homeassistant/sensor/{node_id}_geoip/config"
-TOPIC_LOCAL_PUBLIC_IP_STATE = "sentinel_link/{node_id}/public_ip/state"
 
 # ---------------------------------------------------------------------------
 # CLOUD MQTT topic templates  (uses private paho connection to Flespi)
@@ -146,13 +140,19 @@ SERVICE_RUN_SCRIPT = "run_script"
 SERVICE_RELOAD = "reload"
 
 # ---------------------------------------------------------------------------
-# GeoIP / Geolocation (ip2location.io)
+# Clean-up of the site location lookup, removed in 1.10.4 (TEZ-1069).
+# Older versions left these behind; old_location.py removes them.
 # ---------------------------------------------------------------------------
-GEOIP_API_KEY = "ACF749418433F2522ED57E7A0DFDB9DE"
-GEOIP_API_URL = "https://api.ip2location.io/"
-TOPIC_CLOUD_GEOIP = "sentinel-link/{node_id}/geoip"
-TOPIC_LOCAL_GEOIP_STATE = "sentinel_link/{node_id}/geoip/state"
-TOPIC_LOCAL_GEOIP_DISCOVERY = "homeassistant/sensor/{node_id}_geoip/config"
+OLD_LOCATION_OPTION = "geoip_lookup"
+OLD_LOCATION_SENSORS = ("geoip", "public_ip")  # end of the entities' unique ids
+OLD_LOCATION_LOCAL_TOPICS = (
+    "sentinel_link/{node_id}/geoip/state",
+    "sentinel_link/{node_id}/public_ip/state",
+    "homeassistant/sensor/{node_id}_geoip/config",
+    "homeassistant/sensor/{node_id}_public_ip/config",
+)
+OLD_LOCATION_CLOUD_TOPIC = "sentinel-link/{node_id}/geoip"
+
 # ---------------------------------------------------------------------------
 # Reboot schedule
 # ---------------------------------------------------------------------------
