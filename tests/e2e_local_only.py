@@ -13,7 +13,7 @@ P, PW = os.environ["HA_UI_PASS"], "Tmp-" + uuid.uuid4().hex[:14] + "-Aa1"
 B, HUB = f"https://{HOST}", os.environ.get("HUB_URL", f"http://{HOST}:8123").rstrip("/")
 NET, SITE, PH = {"X-Forwarded-For": "8.8.4.4"}, {"X-Forwarded-For": "192.168.0.50"}, {"X-Requested-With": "portal"}
 V1, U = B + "/api/sentinel_link/v1", "e2elo"
-APP, REDIR, VERIFIER = "in.tezsolutions.homesentinel", "in.tezsolutions.homesentinel://oauth", "v" * 60
+APP, REDIR, VERIFIER = "https://e2elo.example/app", "https://e2elo.example/app/cb", "v" * 60      # any registered app but the phone app: a phone's token does not open the Link API (TEZ-1016)
 OAUTH = {"response_type": "code", "client_id": APP, "redirect_uri": REDIR, "state": "s", "code_challenge_method": "S256",
          "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).rstrip(b"=").decode()}
 SAY, R = "only on the site network", []
@@ -100,6 +100,7 @@ async def main():
             for u in (await ws(adm, type="hub_mgmt/users_list"))[1]["result"]["users"]:
                 if u.get("username") == U:
                     await ws(adm, type="hub_mgmt/user_remove", user_id=u["id"])
+            _, d = await ws(adm, type="sentinel_link/client_save", client_id=APP, name="E2E local only", redirect_uris=[REDIR]); ok("register the app", d.get("ok"), d)
             _, d = await ws(adm, type="hub_mgmt/user_create", name="E2E local only", username=U, password=PW, role="homeowner"); ok("create the person", d.get("ok"), d.get("error"))
             uid = (d.get("result") or {}).get("id") or (d.get("result") or {}).get("user_id")
             st, d = await portal(here, SITE); ok("site: signs in", st == 200, (st, d))
@@ -139,6 +140,7 @@ async def main():
         finally:
             if uid:
                 _, d = await ws(adm, type="hub_mgmt/user_remove", user_id=uid); ok("remove the person", d.get("ok"), d.get("error"))
+            _, d = await ws(adm, type="sentinel_link/client_remove", client_id=APP); ok("remove the app", d.get("ok"), d)
             await post(adm, "/portal/logout", SITE)
 
 

@@ -20,7 +20,7 @@ PUBLIC = PORTAL or LOCAL
 VIA = {} if PORTAL else {"X-Forwarded-For": "8.8.4.4"}
 PH = {"X-Requested-With": "portal"}
 AUTH = "/api/sentinel_link/v1/auth"
-APP, REDIR, VERIFIER = "in.tezsolutions.homesentinel", "in.tezsolutions.homesentinel://oauth", "v" * 60
+APP, REDIR, VERIFIER = "https://e2e2s.example/app", "https://e2e2s.example/app/cb", "v" * 60      # any registered app but the phone app: a phone's token does not open the Link API (TEZ-1016)
 OAUTH = {"response_type": "code", "client_id": APP, "redirect_uri": REDIR, "state": "s", "code_challenge_method": "S256",
          "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).rstrip(b"=").decode()}
 NEEDS = "Two-step sign-in is needed from outside the site"
@@ -110,6 +110,7 @@ async def main():
             for u in (await pws(adm, type="hub_mgmt/users_list"))["result"]["users"]:
                 if (u.get("username") or "").startswith("e2e2s"):
                     await pws(adm, type="hub_mgmt/user_remove", user_id=u["id"])
+            d = await pws(adm, type="sentinel_link/client_save", client_id=APP, name="E2E second step", redirect_uris=[REDIR]); ok("register the app", d.get("ok"), d)
             for nm in ("e2e2sa", "e2e2sb"):
                 d = await pws(adm, type="hub_mgmt/user_create", name=nm.upper(), username=nm, password=PW, role="homeowner")
                 ok(f"create {nm}", d.get("ok"), d.get("error"))
@@ -178,6 +179,7 @@ async def main():
             for nm, uid in users.items():
                 d = await pws(adm, type="hub_mgmt/user_remove", user_id=uid) if uid else {}
                 ok(f"remove {nm}", d.get("ok"), d.get("error"))
+            d = await pws(adm, type="sentinel_link/client_remove", client_id=APP); ok("remove the app", d.get("ok"), d)
             if longtok:
                 ok("a removed person's token is dead", await api(s, LOCAL, longtok) == 401)
             await req(adm, "POST", LOCAL + "/portal/logout", json={}, headers=PH)
