@@ -3,7 +3,8 @@
 
 Run by tests/lab_second_step_idp.sh in a throwaway container: a new hub core on 127.0.0.1:8123, the shipped portal.py on its socket, and a fake
 Google and Apple in this process.  "gina" has two-step sign-in, "nora" has not.  Prints no password, code or token."""
-import asyncio, base64, hashlib, json, re, secrets, ssl, sys, time
+import asyncio, base64, hashlib, itertools, json, re, secrets, ssl, sys, time
+from urllib.parse import unquote, urlsplit
 import aiohttp, jwt, pyotp
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -87,6 +88,19 @@ async def broker():
     await asyncio.start_server(client, "127.0.0.1", 1883)
 
 
+async def camera():
+    """Stands in for the stream server: video without an end for whoever the portal lets through."""
+    async def client(r, w):
+        try:
+            await r.readuntil(b"\r\n\r\n")
+            while True:
+                w.write(b"video" * 100); await w.drain(); await asyncio.sleep(.2)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        w.close()
+    await asyncio.start_server(client, "127.0.0.1", 8554)
+
+
 def mint(p, who, nonce, email=None):
     now = int(time.time())
     c = {"iss": ISS[p], "aud": AUD[p], "sub": SUB[p, who], "iat": now, "exp": now + 600, "nonce": hashlib.sha256(nonce.encode()).hexdigest() if p == "apple" else nonce}
@@ -96,7 +110,7 @@ def mint(p, who, nonce, email=None):
 
 
 async def main():
-    await idp(); await broker()
+    await idp(); await broker(); await camera()
     async with aiohttp.ClientSession() as s:
         async def j(method, url, **k):
             async with s.request(method, url, **k) as r:
@@ -279,6 +293,61 @@ async def main():
         svc = (d or {}).get("token", ""); ok("a new service token of that account works on the site", st == 201 and (await me_(svc, LAN))[0] == 200, st)
         ok("and not from the internet", (await me_(svc, NET))[0] == 401)
         await site_only(False); ok("local only off: the session works from the internet again", (await me_(acc, NET))[0] == 200); ok("and so does the service token", (await me_(svc, NET))[0] == 200)
+
+        print("-- connections that are already open when \"local only\" is turned on (TEZ-1060)")
+        live = {}           # (what, where) -> None while it is open, then when it ended
+
+        async def link(key, token, ip, path):
+            async with s.ws_connect(HUB + path, headers={"X-Sentinel-Client-IP": ip}) as ws:
+                await ws.receive_json(); await ws.send_json({"type": "auth", "access_token": token})
+                if (await ws.receive_json())["type"] == "auth_ok":
+                    live[key] = None
+                for n in itertools.count(1):
+                    await ws.send_json({"id": n, "type": "ping"})
+                    if (await ws.receive(timeout=5)).type != aiohttp.WSMsgType.TEXT:
+                        return
+                    await asyncio.sleep(1)
+
+        async def events(key, token, ip):
+            async with s.get(HUB + "/api/sentinel_link/v1/events", headers={"Authorization": "Bearer " + token, "X-Sentinel-Client-IP": ip}) as r:
+                if r.status == 200:
+                    live[key] = None
+                async for _ in r.content.iter_any():
+                    pass
+
+        async def video(key, b):            # as nginx does it: a ticket, the viewer's own source, and from then on no request at all
+            st, d = await p(b, "/portal/vision/live/ticket", camera="camera.front_door", quality="main")
+            async with b.get("http://portal/portal/vision/_live_auth", headers={"X-Original-URI": d["ws"]}) as r:
+                src = unquote(r.headers["X-Vision-Src"])
+            r, w = await asyncio.open_connection(urlsplit(src).hostname, urlsplit(src).port); w.write(f"DESCRIBE {src} RTSP/1.0\r\n\r\n".encode())
+            while await r.read(65536):
+                live[key] = None
+            w.close()
+
+        async def hold(key, conn):
+            try:
+                await conn
+            except aiohttp.ClientConnectionResetError:      # the other side ended it
+                pass
+            except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError, KeyError, TypeError) as e:
+                print(f"     {key}: {type(e).__name__}")
+            live[key] = time.monotonic()
+        async with person(NET) as far, person(LAN) as near:
+            held = []
+            for where, ip, b in (("internet", NET, far), ("site", LAN, near)):
+                st, d = await p(b, "/portal/login", username="gina", password=PW["gina"]); st, d = await p(b, "/portal/login/mfa", token=d["token"], code=totp.now())
+                for what, conn in (("live connection, app session", lambda k: link(k, acc, ip, "/api/sentinel_link/v1/ws")), ("live connection, new service token", lambda k: link(k, svc, ip, "/api/sentinel_link/v1/ws")),
+                                   ("phone connection", lambda k: link(k, acc, ip, gw)), ("event stream", lambda k: events(k, acc, ip)), ("portal live video", lambda k: video(k, b))):
+                    held.append(asyncio.create_task(hold((what, where), conn((what, where)))))
+                await asyncio.sleep(3)      # they run with this ip and b
+            ok("five connections from the internet and five on the site are open", len(live) == 10 and not any(live.values()), live)
+            await site_only(True); t0 = time.monotonic(); await asyncio.sleep(66)
+            for (what, where), end in list(live.items()):
+                took = None if end is None else round(end - t0)
+                ok(f"{where}: {what} " + ("stays open" if where == "site" else f"ends within about a minute ({took} s)"), took is None if where == "site" else took is not None and 0 <= took <= 63, took)
+            for h_ in held:
+                h_.cancel()
+            await asyncio.gather(*held, return_exceptions=True)
 
         async with person(LAN) as own:
             await p(own, "/portal/login", username="owner", password=PW["owner"]); st, d = await p(own, "/portal/ws", type="hub_mgmt/login_list", limit=200); L = d["result"]
