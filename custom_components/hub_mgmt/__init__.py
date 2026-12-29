@@ -755,6 +755,7 @@ def ws_whoami(hass, connection, msg):
             "trainer": training._is_trainer(hass, connection.user),
             "caps": sorted(CAPS.get(_role(hass, connection.user), ())),
             "features": list(FEATURES),
+            "local_only": bool(connection.user.local_only),     # the portal keeps such an account out from the internet (TEZ-1054)
         },
     )
 

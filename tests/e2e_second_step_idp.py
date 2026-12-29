@@ -3,7 +3,7 @@
 
 Run by tests/lab_second_step_idp.sh in a throwaway container: a new hub core on 127.0.0.1:8123, the shipped portal.py on its socket, and a fake
 Google and Apple in this process.  "gina" has two-step sign-in, "nora" has not.  Prints no password, code or token."""
-import asyncio, base64, hashlib, json, secrets, ssl, sys, time
+import asyncio, base64, hashlib, json, re, secrets, ssl, sys, time
 import aiohttp, jwt, pyotp
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -21,7 +21,8 @@ R = []
 
 
 def ok(n, c, x=""):
-    R.append(bool(c)); print(("PASS " if c else "FAIL ") + n + (f"  [{str(x)[:220]}]" if x and not c else ""), flush=True)
+    x = re.sub(r"('(?:[a-z_]*token|ticket|code|secret|nonce)': ')[^']{12,}'", r"\1***'", str(x))
+    R.append(bool(c)); print(("PASS " if c else "FAIL ") + n + (f"  [{x[:220]}]" if x and not c else ""), flush=True)
 
 
 def certs(folder):
@@ -232,7 +233,11 @@ async def main():
                 if m["type"] == "auth_required":
                     await ws.send_json({"type": "auth", "access_token": token}); m = await ws.receive_json()
                 return m["type"]
-        await site_only(True); say = "only on the site network"
+        async with person(NET) as early:
+            st, d = await p(early, "/portal/login", username="gina", password=PW["gina"]); st, d = await p(early, "/portal/login/mfa", token=d["token"], code=totp.now())
+            ok("gina, internet: signed in with password and code", st == 200 and await me(early) == 200, (st, d)); await site_only(True); await asyncio.sleep(31)
+            ok("local only turned on: that session ends within half a minute", await me(early) == 401)
+        say = "only on the site network"
         for i, n in enumerate(("nora", "gina")):
             st, text, code, _v = await page(n, f"203.0.113.{60 + i}"); ok(f"{n}, internet: the right password is refused", st == 403 and say in text and not code, st)
             for prov in ("google", "apple"):
@@ -246,6 +251,19 @@ async def main():
                 ok(f"{n}, internet: portal, password is refused", st in (401, 403) and not is_in(b), (st, d))
         async with person(LAN) as b:
             st, d = await p(b, "/portal/login", username="nora", password=PW["nora"]); ok("nora, site: portal signs in as before", st == 200 and is_in(b), (st, d))
+        async with person(LAN) as b:            # password on the site, code from the internet (TEZ-1054)
+            st, d = await p(b, "/portal/login", username="gina", password=PW["gina"]); tk = d.get("token"); b.headers["X-Real-IP"] = NET
+            st, d = await p(b, "/portal/login/mfa", token=tk, code=totp.now()); ok("gina: portal, password on the site and code from the internet is refused", bool(tk) and st == 403 and say in str(d) and not is_in(b), (st, d.get("code")))
+        async with person(LAN) as b:
+            st, d = await google(b, "gina", "gina@lab.test"); tk = d.get("token"); b.headers["X-Real-IP"] = NET
+            st, d = await p(b, "/portal/login/mfa", token=tk, code=totp.now()); ok("gina: portal, Google on the site and code from the internet is refused", bool(tk) and st in (401, 403) and not is_in(b), (st, d.get("code")))
+        async with person(LAN) as b:
+            st, d = await p(b, "/portal/login", username="gina", password=PW["gina"]); st, d = await p(b, "/portal/login/mfa", token=d["token"], code=totp.now()); ok("gina, site: portal session", st == 200 and await me(b) == 200, st)
+            b.headers["X-Real-IP"] = NET; ok("gina: that session is worth nothing from the internet", await me(b) == 401)
+            b.headers["X-Real-IP"] = LAN; ok("gina: and still works on the site", await me(b) == 200)
+        for prov in ("google", "apple"):
+            st, d, base, h, v = await app(prov, "gina", LAN); st, d = await j("POST", AUTH + "/idtoken/code", json={**base, "ticket": d.get("ticket"), "code": totp.now()}, headers={"X-Sentinel-Client-IP": NET})
+            ok(f"gina: app, {prov} on the site and code from the internet is refused", st == 403 and d.get("error") == "site_only", (st, d.get("error")))
         st, _x, code, v = await page("nora", LAN); ok("nora, site: the password page works as before", st == 302 and code, st)
         st, d = await tokens(NET, grant_type="authorization_code", code=code, code_verifier=v); ok("its one-time code is refused from the internet", st == 403 and "access_token" not in d, (st, d))
         st, _x, code, v = await page("nora", LAN); st, d = await tokens(LAN, grant_type="authorization_code", code=code, code_verifier=v); ok("site: session", st == 200, st)
@@ -258,8 +276,9 @@ async def main():
         st, d = await tokens(NET, grant_type="refresh_token", refresh_token=ref); ok("internet: no renewal", st == 403 and d.get("error") == "site_only", (st, d))
         st, d = await tokens(LAN, grant_type="refresh_token", refresh_token=ref); ok("site: the same session renews", st == 200 and d.get("access_token"), (st, d)); acc = d["access_token"]
         st, d = await j("POST", AUTH + "/tokens", json={"name": "panel", "expires_in_days": 30, "max_role": "viewer"}, headers={"Authorization": "Bearer " + acc, "X-Sentinel-Client-IP": LAN})
-        ok("a service token of that account keeps working from the internet", st == 201 and (await me_(d["token"], NET))[0] == 200, (st, d if st != 201 else ""))
-        await site_only(False); ok("local only off: the session works from the internet again", (await me_(acc, NET))[0] == 200)
+        svc = (d or {}).get("token", ""); ok("a new service token of that account works on the site", st == 201 and (await me_(svc, LAN))[0] == 200, st)
+        ok("and not from the internet", (await me_(svc, NET))[0] == 401)
+        await site_only(False); ok("local only off: the session works from the internet again", (await me_(acc, NET))[0] == 200); ok("and so does the service token", (await me_(svc, NET))[0] == 200)
 
         async with person(LAN) as own:
             await p(own, "/portal/login", username="owner", password=PW["owner"]); st, d = await p(own, "/portal/ws", type="hub_mgmt/login_list", limit=200); L = d["result"]
