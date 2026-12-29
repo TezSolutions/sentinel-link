@@ -99,14 +99,16 @@ def pair_qr(node_id: str, host: str, port: int, fp: str, *, fp2: str | None = No
     return q + f"&api={_enc(api)}"
 
 
-def invite_target_error(member: Any, user: Any) -> str | None:
-    """Why this hub user cannot get a phone invite, or None."""
+def invite_target_error(member: Any, user: Any, by: Any = None) -> str | None:
+    """Why this hub user cannot get a phone invite (from `by`), or None. The code signs in as its person, so only an administrator makes one for an administrator."""
     if user is None or not getattr(user, "is_active", False):
         return "no active hub user with that id"
     if getattr(user, "system_generated", False):
         return "system users cannot have a phone"
     if member is None or member.role not in INVITE_ROLES:
         return "only owner, adult, child and guest members can have a phone"
+    if by is not None and getattr(user, "is_admin", False) and not getattr(by, "is_admin", False):
+        return "only an administrator can add a phone for an administrator"
     return None
 
 
@@ -128,7 +130,7 @@ class InviteError(Exception):
 async def make_invite(hass: Any, gs: Any, target: Any, by: Any) -> dict[str, Any]:
     """The "Add phone" code for one person: used by the gateway API and by the portal's Phones page."""
     from ..api import discovery
-    why = invite_target_error(gs.member_for(target) if target else None, target)
+    why = invite_target_error(gs.member_for(target) if target else None, target, by)
     if why:
         raise InviteError(400, "not_allowed", why)
     ad = advertised(hass)

@@ -282,6 +282,8 @@ async def main():
                 await limit("free", body)
             w = (await ws(s, "hub_mgmt/whoami")).get("result") or {}; ok(f"free, {name}: has the users page", "users" in w.get("caps", []) and w.get("assignable") == ["manager", "operator", "viewer"], w)
             d = await ws(s, "hub_mgmt/phones_list"); ok(f"free, {name}: sees the phones", d.get("ok"), d)
+            ok(f"free, {name}: the administrator is not offered for a phone", boss not in [p["id"] for p in (d.get("result") or {}).get("people", [])])
+            d = await ws(s, "hub_mgmt/phone_invite", user_id=boss); ok(f"free, {name}: no setup code for the administrator", err(d) == "not_allowed", {**d, "result": bool(d.get("result"))})
             d = await ws(s, "hub_mgmt/user_create", name="E2ELU New", username="e2elunew", password=PW, role="viewer"); ok(f"free, {name}: creates", d.get("ok"), d)
             n = {"user_id": (d.get("result") or {}).get("id", "")}
             for c, a in (("user_password", {**n, "password": PW2}), ("user_set_role", {**n, "role": "manager"}), ("user_rename", {**n, "name": "E2ELU Newer"}),

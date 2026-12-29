@@ -82,7 +82,7 @@ async def ws_phones_list(hass, connection, msg):
             if u.id in gs.members or not _may_set_role(hass, connection.user, u):
                 continue
             people.append({"id": u.id, "name": u.name, "home_role": None, "new_role": home_role_for(_role(hass, u))})
-        elif invite_target_error(m, u) is None:
+        elif invite_target_error(m, u, connection.user) is None:
             people.append({"id": u.id, "name": u.name, "home_role": m.role, "new_role": None})
     people.sort(key=lambda p: (p["name"] or "").casefold())
     away = await hass.async_add_executor_job(read_remote_host, hass.config.path(REMOTE_HOST_FILE))
