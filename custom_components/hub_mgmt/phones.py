@@ -49,8 +49,7 @@ def _gone(connection, msg) -> None:
 
 def _may_set_role(hass, caller, target) -> bool:
     """A home role is given to yourself, or to somebody whose account you may manage."""
-    from . import _manageable_roles
-    return target.id == caller.id or _role(hass, target) in _manageable_roles(hass, caller)
+    return target.id == caller.id or hass.data["hub_mgmt"]["user_api"].manages_account(caller, target)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/phones_list"})
@@ -60,7 +59,7 @@ async def ws_phones_list(hass, connection, msg):
     gs = _gs(hass)
     if gs is None:
         return _gone(connection, msg)
-    from custom_components.sentinel_link.gateway.phones import REMOTE_HOST_FILE, invite_target_error, portal_mark, read_remote_host
+    from custom_components.sentinel_link.gateway.phones import REMOTE_HOST_FILE, invite_error, portal_mark, read_remote_host
     users = {u.id: u for u in await hass.auth.async_get_users()}
     vendor = set(hass.data["hub_mgmt"].get("superadmins", ()))
 
@@ -82,7 +81,7 @@ async def ws_phones_list(hass, connection, msg):
             if u.id in gs.members or not _may_set_role(hass, connection.user, u):
                 continue
             people.append({"id": u.id, "name": u.name, "home_role": None, "new_role": home_role_for(_role(hass, u))})
-        elif invite_target_error(m, u, connection.user) is None:
+        elif invite_error(hass, gs, u, connection.user) is None:
             people.append({"id": u.id, "name": u.name, "home_role": m.role, "new_role": None})
     people.sort(key=lambda p: (p["name"] or "").casefold())
     away = await hass.async_add_executor_job(read_remote_host, hass.config.path(REMOTE_HOST_FILE))

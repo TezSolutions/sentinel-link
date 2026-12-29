@@ -36,6 +36,9 @@ PUSH_QUEUE_MAX = 500
 PUSH_WORKERS = 4
 PUSH_TIMEOUT = 10.0
 
+#: The hub core's events when an account changes or is removed, and hub_mgmt's (disabling somebody in the portal fires only that one).
+PERSON_EVENTS = ("user_updated", "user_removed", "hub_mgmt_user_changed")
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "maps_enabled": False,       # G1 decision 3: map tiles off until the owner turns maps on
     "icons_proxy": False,        # G1 decision 3: icons ship in the Sentinel UI bundle; HA's brands proxy stays off
@@ -68,6 +71,7 @@ class GatewayState:
         self._workers: list[asyncio.Task[None]] = []
         self._relay_failing = False
         self._stop_targets: Any = None                     # person alert targets (migrate.py)
+        self._unsub_people: list[Any] = []
         self.metrics: dict[str, Any] = {"push_in": 0, "push_sent": 0, "push_failed": 0, "push_dropped": 0,
                                         "push_last_status": None, "push_last_ms": None, "denied": 0, "passed": 0}
 
@@ -97,11 +101,15 @@ class GatewayState:
             self._workers.append(self.hass.async_create_background_task(self._push_worker(), f"sentinel gw push {i}"))
         from .migrate import start_targets
         self._stop_targets = start_targets(self.hass, self)   # notify.sentinel_<person> (TEZ-671, plan 12.2)
+        self._unsub_people = [self.hass.bus.async_listen(ev, self._person_changed) for ev in PERSON_EVENTS]
 
     async def async_stop(self) -> None:
         if self._stop_targets is not None:
             self._stop_targets()
             self._stop_targets = None
+        for unsub in self._unsub_people:
+            unsub()
+        self._unsub_people.clear()
         for s in list(self.sessions):
             s.close("gateway stopping")
         for w in self._workers:
@@ -129,6 +137,10 @@ class GatewayState:
     def member_for(self, user: Any) -> policy.Member | None:
         return policy.resolve_member(self.members, user.id, bool(getattr(user, "is_owner", False)),
                                      bool(getattr(user, "is_admin", False)))
+
+    def is_support(self, user_id: str) -> bool:
+        """The Tez Solutions support account: named in the node's own configuration only."""
+        return user_id in (self.hass.data.get("hub_mgmt") or {}).get("superadmins", ())
 
     @callback
     def set_member(self, user_id: str, d: dict[str, Any] | None) -> None:
@@ -230,6 +242,55 @@ class GatewayState:
         await self.history("phone_removed", d.get("user_id"), d.get("name"), by=actor)
         return {"registration_removed": removed, "portal_sessions": portal}
 
+    # ------------------------------------------------------------------ people who are disabled or removed (TEZ-1075)
+    async def _person_changed(self, event: Any) -> None:
+        """Somebody was disabled or removed: their direct alert channel closes now, not at the next check a minute later. A removed
+        person's phones go too."""
+        uid = event.data.get("user_id")
+        user = await self.hass.auth.async_get_user(uid) if uid else None
+        if not uid or (user is not None and user.is_active):
+            return
+        for s in list(self.sessions):
+            if s.user_id == uid:
+                s.close("account disabled or removed")
+        if user is None:
+            await self.drop_phones_of(uid)
+
+    async def drop_phones_of(self, user_id: str) -> int:
+        """Forget the phones of a person who is not on the hub any more, and end every portal session in their apps, also somebody else's.
+        The hub core removes the registrations itself."""
+        gone = [wid for wid, d in self.devices.items() if d.get("user_id") == user_id]
+        portal: list[str] = []
+        for wid in gone:            # no wait in here: a second event for the same person must find nothing left
+            d = self.devices.pop(wid)
+            self.hooks.pop(d.get("hook"), None)
+            portal += d.get("portal") or []
+            self.api.close_tokens(self.api.book.revoke_phone(d.get("session") or ""))
+            self.log(actor_id=None, actor=None, role=None, kind="admin", command="gateway/device/remove", result="ok",
+                     detail={"webhook": wid[:8], "reason": "person removed"})
+        if gone:
+            await self.end_portal_sessions({"portal": portal})        # saves the removal as well
+            await self.api.save_now()
+        return len(gone)
+
+    async def drop_removed_people(self) -> int:
+        """At start: phones of people who were removed while this did not run, or before it existed."""
+        n = 0
+        for uid in {d.get("user_id") for d in self.devices.values()}:
+            if await self.hass.auth.async_get_user(uid) is None:
+                n += await self.drop_phones_of(uid)
+        return n
+
+    async def push_allowed(self, webhook_id: str, dev: dict[str, Any]) -> bool:
+        """No alert leaves for the phone of a person who is disabled or gone. Counted and logged as dropped."""
+        user = await self.hass.auth.async_get_user(dev.get("user_id"))
+        if user is not None and user.is_active:
+            return True
+        self.metrics["push_dropped"] += 1
+        self.log(actor_id=dev.get("user_id"), actor=None, role=None, kind="push", command="notify/relay", result="person_inactive",
+                 detail={"webhook": webhook_id[:8]})
+        return False
+
     async def phone_expired(self, session_id: str, user_id: str) -> None:
         dev = next((d for d in self.devices.values() if d.get("session") == session_id), None)
         if dev is not None and dev.get("portal"):
@@ -260,8 +321,7 @@ class GatewayState:
         try:
             who = None
             if by is not None and by.id != user_id:
-                vendor = by.id in (self.hass.data.get("hub_mgmt") or {}).get("superadmins", ())
-                who = "Tez Solutions support" if vendor else by.name
+                who = "Tez Solutions support" if self.is_support(by.id) else by.name
             user = await self.hass.auth.async_get_user(user_id) if user_id else None
             await svc.record(user=user, door="link_app", outcome=outcome, ip=ip, kind="access", item=(phone or "").strip()[:60] or "Phone", by=who)
         except Exception:  # noqa: BLE001
@@ -321,7 +381,7 @@ class GatewayState:
         while True:
             webhook_id, body, sealed, t_in = await self.push_queue.get()
             dev = self.devices.get(webhook_id)
-            if dev is None:
+            if dev is None or not await self.push_allowed(webhook_id, dev):      # disabled while the alert waited
                 continue
             t0 = time.monotonic()
             status: int | None = None
@@ -374,6 +434,7 @@ async def async_setup_gateway(hass: HomeAssistant, api: "ApiState") -> GatewaySt
     hass.data[GW_DATA] = gs
     gs.start()
     api.token_listeners.append(gs.close_for_tokens)
+    await gs.drop_removed_people()
     _register_services(hass)
     return gs
 
