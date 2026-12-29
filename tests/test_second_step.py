@@ -113,6 +113,38 @@ def test_the_rule_is_written_once(mods):
     assert mods.auth.from_internet is mods.addr.from_internet and mods.svc.from_internet is mods.addr.from_internet
 
 
+# ------------------------------------------------------------------ a sign-in never creates a person
+def test_a_sign_in_never_creates_a_person(mods):
+    """Somebody removed while their password is being checked came back as an administrator (live check: e2e_removed_person.py)."""
+    class Refused(Exception):
+        pass
+
+    made = []
+
+    async def core(credentials):
+        made.append(credentials.name)
+        return "person"
+
+    cred = lambda name, new, kind="homeassistant": types.SimpleNamespace(name=name, is_new=new, auth_provider_type=kind)  # noqa: E731
+    hass = types.SimpleNamespace(auth=types.SimpleNamespace(async_get_or_create_user=core))
+    ha_auth = sys.modules["homeassistant.auth"]
+    for error in (Refused, None):                    # None: a hub version without that error
+        hass.auth.async_get_or_create_user = core
+        ha_auth.__dict__.pop("DuplicateCredentialsError", None)
+        if error:
+            ha_auth.DuplicateCredentialsError = error
+        sys.modules["homeassistant"].auth = ha_auth
+        mods.svc.only_known_people(hass)
+        once = hass.auth.async_get_or_create_user
+        mods.svc.only_known_people(hass)
+        assert hass.auth.async_get_or_create_user is once
+        with pytest.raises(error or ValueError):
+            asyncio.run(once(cred("removed", True)))
+        assert asyncio.run(once(cred("known", False))) == "person"
+        assert asyncio.run(once(cred("other way in", True, "trusted_networks"))) == "person"
+    assert made == ["known", "other way in"] * 2
+
+
 # ------------------------------------------------------------------ the hub's login flow, with the real wrapper
 class Hub:
     """The parts of the hub core the wrapper touches.  Password "right"; "tina" has an authenticator app (code 123456), "nora" has none."""

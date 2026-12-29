@@ -206,7 +206,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.data[DOMAIN] = state
     from .user_api import UserApi
     state["user_api"] = UserApi(hass)   # called in-process by the Link API (/users); same rules as the portal
-    from .login_service import LoginService, end_start_gap_sessions, install_flow_hook
+    from .login_service import LoginService, end_start_gap_sessions, install_flow_hook, only_known_people
+    only_known_people(hass)
     logins = LoginService(hass)
     logins.node = hass.config.location_name or ""
     await logins.async_load()
