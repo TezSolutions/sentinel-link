@@ -36,6 +36,8 @@ except Exception:  # noqa: BLE001 - Link on a hub without (a working) Hub Mgmt: 
         except ValueError:
             return True
 
+SITE_ONLY = "site_only"
+SITE_ONLY_TEXT = "This account works only on the site network."
 _LOGGER = logging.getLogger(__name__)
 AUTH = f"{BASE}/auth"
 _PAGE_HEADERS = {
@@ -87,6 +89,12 @@ def _ip(request: web.Request) -> str:
 def _outside(request: web.Request) -> bool:
     """A sign-in from the internet.  One public address is enough: no header can turn a public connection into a local one."""
     return from_internet(request.remote) or from_internet(_ip(request))
+
+
+def site_only(user: Any, outside: bool) -> bool:
+    """A "local only" account (the installer) and a visitor from the internet.  The hub's own sign-in checks this itself; Sentinel Link's doors
+    do not go through it, so they ask here (TEZ-971).  "Outside" is the rule of client_addr.py: the tailnet counts as the site."""
+    return outside and bool(getattr(user, "local_only", False))
 
 
 class _redirect(web.HTTPFound):
@@ -365,6 +373,8 @@ class AuthorizeView(HomeAssistantView):
                 st.persist()
                 return _page("Setup code", '<h1>Sentinel Hub</h1><p class="s">This setup code has expired or was already used. '
                                             'Ask the owner of the home for a new one.</p>', 401)
+            if site_only(user, _outside(request)):
+                return await self._site_only(hass, st, request, user, name, p)
             p.pop("invite", None)
             await _record(hass, request, "link_app", "success", user=user)
             return self._finish(st, user, p)
@@ -381,6 +391,9 @@ class AuthorizeView(HomeAssistantView):
             if _locked(st, *keys):
                 await _record(hass, request, "link_app", "blocked", user=user)
                 return _page("Sign in", _login_form(name, p, "Too many attempts. Try again later."), 429)
+            if site_only(user, _outside(request)):          # the password may have been entered on the site
+                st.pending.pop(ticket, None)
+                return await self._site_only(hass, st, request, user, name, p)
             if not await check_code(hass, user, t["module"], f.get("code")):
                 for k in keys:
                     st.throttle.fail(k)
@@ -410,6 +423,8 @@ class AuthorizeView(HomeAssistantView):
             msg = "This account is disabled." if why == "inactive" else "Wrong username or password."
             return _page("Sign in", _login_form(name, p, msg), 401)
         st.throttle.ok(keys[0])
+        if site_only(user, _outside(request)):
+            return await self._site_only(hass, st, request, user, name, p)
         mods = await mfa_modules(hass, user)
         if mods:
             module_id = next(iter(mods))
@@ -424,6 +439,13 @@ class AuthorizeView(HomeAssistantView):
             return _page("Sign in", _login_form(name, p, REFUSED_TEXT), 403)
         await _record(hass, request, "link_app", "success", user=user)
         return self._finish(st, user, p)
+
+    @staticmethod
+    async def _site_only(hass: HomeAssistant, st: ApiState, request: web.Request, user: Any, name: str, p: dict[str, str]) -> web.Response:
+        st.log(user, None, "auth:login", p["client_id"], "failed", {"reason": SITE_ONLY})
+        await _record(hass, request, "link_app", "blocked", user=user)
+        st.persist()
+        return _page("Sign in", _login_form(name, p, SITE_ONLY_TEXT), 403)
 
     def _finish(self, st: ApiState, user: Any, p: dict[str, str]) -> web.Response:
         code = st.book.new_code(p["client_id"], p["redirect_uri"], p["code_challenge"], user.id)
@@ -464,9 +486,14 @@ class TokenView(HomeAssistantView):
             user = await hass.auth.async_get_user(rec["user_id"])
             if user is None or not user.is_active:
                 return _json_err(400, "invalid_grant", "User is not available")
+            if site_only(user, _outside(request)):
+                return _json_err(403, SITE_ONLY, SITE_ONLY_TEXT)
             out = st.book.issue_session(user.id, cid, method=rec.get("method") or "password")
             st.log(user, st.role_for(user), "auth:token", cid, "ok", {"grant": "authorization_code"})
         elif grant == "refresh_token":
+            uid = st.book.refresh_owner(f.get("refresh_token", ""), cid)
+            if uid and site_only(await hass.auth.async_get_user(uid), _outside(request)):
+                return _json_err(403, SITE_ONLY, SITE_ONLY_TEXT)       # the session is not used up: it works again on the site
             out = st.book.refresh(f.get("refresh_token", ""), cid)
             if out is None and st.book.phone_removed(f.get("refresh_token", ""), cid):
                 # The phone's own token, so not a guess. The app forgets the hub instead of asking to sign in again (TEZ-671).
@@ -737,7 +764,7 @@ class LinkWebSocketView(HomeAssistantView):
             except (asyncio.TimeoutError, ValueError, TypeError):
                 await ws.close(code=4001, message=b"auth timeout")
                 return ws
-            auth = await st.authenticate(msg.get("access_token", "")) if isinstance(msg, dict) and msg.get("type") == "auth" else None
+            auth = await st.authenticate(msg.get("access_token", ""), request) if isinstance(msg, dict) and msg.get("type") == "auth" else None
             if auth is None:
                 await ws.send_json({"type": "auth_invalid"})
                 await ws.close(code=4003)

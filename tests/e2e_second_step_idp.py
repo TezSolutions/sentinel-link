@@ -3,7 +3,7 @@
 
 Run by tests/lab_second_step_idp.sh in a throwaway container: a new hub core on 127.0.0.1:8123, the shipped portal.py on its socket, and a fake
 Google and Apple in this process.  "gina" has two-step sign-in, "nora" has not.  Prints no password, code or token."""
-import asyncio, base64, hashlib, json, secrets, ssl, sys, time
+import asyncio, base64, hashlib, json, re, secrets, ssl, sys, time
 import aiohttp, jwt, pyotp
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -21,7 +21,8 @@ R = []
 
 
 def ok(n, c, x=""):
-    R.append(bool(c)); print(("PASS " if c else "FAIL ") + n + (f"  [{str(x)[:220]}]" if x and not c else ""), flush=True)
+    x = re.sub(r"('(?:[a-z_]*token|ticket|code|secret|nonce)': ')[^']{12,}'", r"\1***'", str(x))
+    R.append(bool(c)); print(("PASS " if c else "FAIL ") + n + (f"  [{x[:220]}]" if x and not c else ""), flush=True)
 
 
 def certs(folder):
@@ -209,6 +210,76 @@ async def main():
                 st, d, base, h, v = await app(prov, "gina", ip); tk = d.get("ticket")
                 st, d = await j("POST", AUTH + "/idtoken/code", json={**base, "ticket": tk, "code": totp.now()}, headers=h); ok(f"{where}: {prov}, right code gives a one-time code", st == 200 and d.get("code"), (st, d))
                 st, d = await j("POST", AUTH + "/token", data={"grant_type": "authorization_code", "code": (d or {}).get("code", ""), "client_id": APP, "redirect_uri": REDIR, "code_verifier": v}, headers=h); ok(f"{where}: {prov}, and that a session", st == 200 and d.get("access_token"), st)
+        print("-- a \"local only\" account (TEZ-971): everything on the site, nothing from the internet")
+        async def site_only(on):
+            async with s.ws_connect(HUB + "/api/websocket") as ws:
+                await ws.receive_json(); await ws.send_json({"type": "auth", "access_token": t["access_token"]}); await ws.receive_json()
+                for i, n in enumerate(("gina", "nora")):
+                    await ws.send_json({"id": i + 1, "type": "config/auth/update", "user_id": ids[n], "local_only": on}); r = await ws.receive_json()
+                    ok(f"{n} is local only: {on}", r.get("success") and r["result"]["user"]["local_only"] is on, r)
+
+        async def page(who, ip, **more):        # the password page of Sentinel Link
+            v = secrets.token_urlsafe(48); ch = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+            f = {"client_id": APP, "redirect_uri": REDIR, "state": "s", "code_challenge": ch, "code_challenge_method": "S256", "response_type": "code", "username": who, "password": PW[who]}
+            async with s.post(AUTH + "/authorize", data=f, headers={"X-Sentinel-Client-IP": ip}, allow_redirects=False) as r:
+                loc = r.headers.get("Location", ""); return r.status, await r.text(), (loc.split("code=")[1].split("&")[0] if "code=" in loc else ""), v
+
+        async def tokens(ip, **f):
+            return await j("POST", AUTH + "/token", data={"client_id": APP, "redirect_uri": REDIR, **f}, headers={"X-Sentinel-Client-IP": ip})
+
+        async def link_ws(token, ip, path="/api/sentinel_link/v1/ws"):
+            async with s.ws_connect(HUB + path, headers={"X-Sentinel-Client-IP": ip}) as ws:
+                m = await ws.receive_json()
+                if m["type"] == "auth_required":
+                    await ws.send_json({"type": "auth", "access_token": token}); m = await ws.receive_json()
+                return m["type"]
+        async with person(NET) as early:
+            st, d = await p(early, "/portal/login", username="gina", password=PW["gina"]); st, d = await p(early, "/portal/login/mfa", token=d["token"], code=totp.now())
+            ok("gina, internet: signed in with password and code", st == 200 and await me(early) == 200, (st, d)); await site_only(True); await asyncio.sleep(31)
+            ok("local only turned on: that session ends within half a minute", await me(early) == 401)
+        say = "only on the site network"
+        for i, n in enumerate(("nora", "gina")):
+            st, text, code, _v = await page(n, f"203.0.113.{60 + i}"); ok(f"{n}, internet: the right password is refused", st == 403 and say in text and not code, st)
+            for prov in ("google", "apple"):
+                st, d, *_ = await app(prov, n, f"203.0.113.{62 + i}"); ok(f"{n}, internet: {prov} is refused", st == 403 and d.get("error") == "site_only" and "code" not in d and "ticket" not in d, (st, d))
+            async with person(f"203.0.113.{64 + i}") as b:
+                st, d = await google(b, n, f"{n}@lab.test"); ok(f"{n}, internet: portal, Google is refused", st in (401, 403) and say in str(d) and not is_in(b), (st, d))
+            async with person(f"203.0.113.{66 + i}") as b:
+                st, d = await p(b, "/portal/login", username=n, password=PW[n])
+                if d.get("mfa"):
+                    st, d = await p(b, "/portal/login/mfa", token=d["token"], code=totp.now())
+                ok(f"{n}, internet: portal, password is refused", st in (401, 403) and not is_in(b), (st, d))
+        async with person(LAN) as b:
+            st, d = await p(b, "/portal/login", username="nora", password=PW["nora"]); ok("nora, site: portal signs in as before", st == 200 and is_in(b), (st, d))
+        async with person(LAN) as b:            # password on the site, code from the internet (TEZ-1054)
+            st, d = await p(b, "/portal/login", username="gina", password=PW["gina"]); tk = d.get("token"); b.headers["X-Real-IP"] = NET
+            st, d = await p(b, "/portal/login/mfa", token=tk, code=totp.now()); ok("gina: portal, password on the site and code from the internet is refused", bool(tk) and st == 403 and say in str(d) and not is_in(b), (st, d.get("code")))
+        async with person(LAN) as b:
+            st, d = await google(b, "gina", "gina@lab.test"); tk = d.get("token"); b.headers["X-Real-IP"] = NET
+            st, d = await p(b, "/portal/login/mfa", token=tk, code=totp.now()); ok("gina: portal, Google on the site and code from the internet is refused", bool(tk) and st in (401, 403) and not is_in(b), (st, d.get("code")))
+        async with person(LAN) as b:
+            st, d = await p(b, "/portal/login", username="gina", password=PW["gina"]); st, d = await p(b, "/portal/login/mfa", token=d["token"], code=totp.now()); ok("gina, site: portal session", st == 200 and await me(b) == 200, st)
+            b.headers["X-Real-IP"] = NET; ok("gina: that session is worth nothing from the internet", await me(b) == 401)
+            b.headers["X-Real-IP"] = LAN; ok("gina: and still works on the site", await me(b) == 200)
+        for prov in ("google", "apple"):
+            st, d, base, h, v = await app(prov, "gina", LAN); st, d = await j("POST", AUTH + "/idtoken/code", json={**base, "ticket": d.get("ticket"), "code": totp.now()}, headers={"X-Sentinel-Client-IP": NET})
+            ok(f"gina: app, {prov} on the site and code from the internet is refused", st == 403 and d.get("error") == "site_only", (st, d.get("error")))
+        st, _x, code, v = await page("nora", LAN); ok("nora, site: the password page works as before", st == 302 and code, st)
+        st, d = await tokens(NET, grant_type="authorization_code", code=code, code_verifier=v); ok("its one-time code is refused from the internet", st == 403 and "access_token" not in d, (st, d))
+        st, _x, code, v = await page("nora", LAN); st, d = await tokens(LAN, grant_type="authorization_code", code=code, code_verifier=v); ok("site: session", st == 200, st)
+        acc, ref = d["access_token"], d["refresh_token"]; me_ = lambda tk, ip: j("GET", AUTH.replace("/auth", "/me"), headers={"Authorization": "Bearer " + tk, "X-Sentinel-Client-IP": ip})  # noqa: E731
+        ok("site: the API answers", (await me_(acc, LAN))[0] == 200); ok("tailnet: the API answers", (await me_(acc, "100.101.102.103"))[0] == 200); ok("internet: the same session gets 401", (await me_(acc, NET))[0] == 401)
+        ok("site: the live connection opens", await link_ws(acc, LAN) == "auth_ok"); ok("internet: the live connection is refused", await link_ws(acc, NET) == "auth_invalid")
+        gw = "/api/sentinel_link/v1/gateway/websocket"; st, _x, code, v = await page("owner", LAN); st, o = await tokens(LAN, grant_type="authorization_code", code=code, code_verifier=v)
+        st, d = await j("PUT", f"{HUB}/api/sentinel_link/v1/gateway/members/{ids['nora']}", json={"role": "adult"}, headers={"Authorization": "Bearer " + o["access_token"]}); ok("nora is an adult of the household", st == 200, (st, d))
+        ok("internet: the phone connection is refused", await link_ws(acc, NET, gw) == "auth_invalid"); ok("site: the phone connection opens", await link_ws(acc, LAN, gw) == "auth_ok")
+        st, d = await tokens(NET, grant_type="refresh_token", refresh_token=ref); ok("internet: no renewal", st == 403 and d.get("error") == "site_only", (st, d))
+        st, d = await tokens(LAN, grant_type="refresh_token", refresh_token=ref); ok("site: the same session renews", st == 200 and d.get("access_token"), (st, d)); acc = d["access_token"]
+        st, d = await j("POST", AUTH + "/tokens", json={"name": "panel", "expires_in_days": 30, "max_role": "viewer"}, headers={"Authorization": "Bearer " + acc, "X-Sentinel-Client-IP": LAN})
+        svc = (d or {}).get("token", ""); ok("a new service token of that account works on the site", st == 201 and (await me_(svc, LAN))[0] == 200, st)
+        ok("and not from the internet", (await me_(svc, NET))[0] == 401)
+        await site_only(False); ok("local only off: the session works from the internet again", (await me_(acc, NET))[0] == 200); ok("and so does the service token", (await me_(svc, NET))[0] == 200)
+
         async with person(LAN) as own:
             await p(own, "/portal/login", username="owner", password=PW["owner"]); st, d = await p(own, "/portal/ws", type="hub_mgmt/login_list", limit=200); L = d["result"]
             seen = {(e["username"], e["method"], e["outcome"]) for e in L["logins"]}

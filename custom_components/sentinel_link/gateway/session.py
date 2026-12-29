@@ -310,7 +310,7 @@ class GatewaySession:
             auth = None
         res = None
         if isinstance(auth, dict) and auth.get("type") == "auth" and isinstance(auth.get("access_token"), str):
-            res = await self.gs.api.authenticate(auth["access_token"])
+            res = await self.gs.api.authenticate(auth["access_token"], self.request)
         member = None
         if res is not None:
             user, rec, _legacy_role = res

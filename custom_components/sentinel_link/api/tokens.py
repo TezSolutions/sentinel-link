@@ -78,6 +78,12 @@ def phone_idle(rec: dict[str, Any], now: float) -> bool:
             and (rec.get("last_used") or rec.get("created") or 0) + PHONE_IDLE_TTL <= now)
 
 
+def follows_site_rule(rec: dict[str, Any]) -> bool:
+    """A token that a "local only" account can use on the site only: every app session, and the service tokens made since TEZ-1054.
+    Older service tokens and the cloud channel's own relay token do not follow it."""
+    return bool(rec.get("refresh_id") or rec.get("site_rule"))
+
+
 def _hash(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
@@ -315,7 +321,8 @@ class TokenBook:
         tid, h, tok = new_token_string(KIND_LONG)
         rec = {"id": tid, "kind": KIND_LONG, "hash": h, "user_id": user_id, "name": name.strip(),
                "created": now, "last_used": None, "expires": now + expires_in_days * 86400,
-               "max_role": max_role, "created_by": created_by or user_id, "client_id": None, "scopes": scopes}
+               "max_role": max_role, "created_by": created_by or user_id, "client_id": None, "scopes": scopes,
+               "site_rule": True}           # follows its account: "local only" keeps it out from the internet too (TEZ-1054); older tokens lack this
         self.tokens[tid] = rec
         self.dirty = True
         return rec, tok
@@ -481,6 +488,15 @@ class TokenBook:
         while len(self.removed) > MAX_REMOVED:
             self.removed.pop(min(self.removed, key=lambda k: self.removed[k].get("at") or 0))
         return self.revoke(session_id)
+
+    def refresh_owner(self, refresh_token: str, client_id: str) -> str | None:
+        """Whose session this refresh token is, for its holder only, without using it up."""
+        p = parse_token(refresh_token)
+        rec = self.tokens.get(p[1]) if p and p[0] == KIND_REFRESH else None
+        if rec is None or rec["kind"] != KIND_REFRESH or rec.get("client_id") != client_id:
+            return None
+        h = _hash(p[2])
+        return rec["user_id"] if _eq(h, rec["hash"]) or (rec.get("prev_hash") and _eq(h, rec["prev_hash"])) else None
 
     def phone_removed(self, refresh_token: str, client_id: str) -> bool:
         """True only for the holder of the refresh token of a phone that was removed, so ids can't be probed."""

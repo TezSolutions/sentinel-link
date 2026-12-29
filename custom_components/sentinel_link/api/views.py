@@ -61,7 +61,7 @@ class _Base(HomeAssistantView):
         if st is None:
             return _err(404, "api_disabled", "Sentinel Link API is disabled on this node")
         token = _bearer(request)
-        auth = await st.authenticate(token) if token else None
+        auth = await st.authenticate(token, request) if token else None
         if auth is None:
             resp = _err(401, "unauthorized", "Missing, invalid, expired or revoked Sentinel Link token")
             resp.headers["WWW-Authenticate"] = 'Bearer realm="Sentinel Link"'
