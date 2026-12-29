@@ -369,8 +369,9 @@ class MembersView(_GwBase):
         c = await self._ctx(request, _ADMIN)
         if isinstance(c, web.Response):
             return c
-        hass, gs, *_ = c
-        users = {u.id: u for u in await hass.auth.async_get_users() if not u.system_generated}
+        hass, gs, user, *_ = c
+        users = {u.id: u for u in await hass.auth.async_get_users() if not u.system_generated
+                 and (gs.is_support(user.id) or not gs.is_support(u.id))}       # the support account is not listed for the customer
         rows = []
         for uid, u in users.items():
             m = gs.member_for(u)

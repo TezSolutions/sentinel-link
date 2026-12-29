@@ -65,7 +65,7 @@ def _role(hass, user) -> str:
 
 def _is_admin(hass, user) -> bool:
     from . import ADMIN_ROLES
-    return _role(hass, user) in ADMIN_ROLES
+    return user.is_active and _role(hass, user) in ADMIN_ROLES
 
 
 def _audit(hass, user, action: str, target: str, result: str, data: Any = None) -> None:
@@ -90,7 +90,9 @@ async def _scope(hass):
 
 
 def _speaker(hass, S, user):
-    """The member the agent acts for. A corrupt explicit assignment denies; it never falls back to the portal role."""
+    """The member the agent acts for. A corrupt explicit assignment denies; it never falls back to the portal role. Nobody, for a disabled account."""
+    if not user.is_active:
+        return None
     gs = hass.data.get(GW_DATA)
     raw = (gs.members.get(user.id) if gs is not None else None)
     if raw is not None:

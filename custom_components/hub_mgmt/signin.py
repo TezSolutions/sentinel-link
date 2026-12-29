@@ -66,7 +66,7 @@ async def _view(hass, ids, user, *, manage: bool, self_: bool) -> dict[str, Any]
 
 async def _resolve(hass, connection, msg, *, write: bool):
     """(ids, target_user, manage, self) or None after sending the error."""
-    from . import _has_cap, _removable_user
+    from . import _has_cap, _removable_user, _role
     ids = _ids(hass)
     if ids is None:
         connection.send_error(msg["id"], "unavailable", "Sign-in links are not available on this hub")
@@ -78,7 +78,7 @@ async def _resolve(hass, connection, msg, *, write: bool):
         connection.send_error(msg["id"], "unauthorized", "Not allowed to manage users")
         return None
     user = await hass.auth.async_get_user(uid)
-    if user is None or user.system_generated:
+    if user is None or user.system_generated or (_role(hass, user) == "superadmin" and _role(hass, connection.user) != "superadmin"):
         connection.send_error(msg["id"], "not_found", "Unknown user")
         return None
     manage = _removable_user(hass, user, connection.user)

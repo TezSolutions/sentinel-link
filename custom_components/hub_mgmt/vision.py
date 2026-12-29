@@ -115,8 +115,10 @@ def manages_people(hass, user) -> bool:
     """The household half of the `users` right (TEZ-1039): may this person make, change or remove accounts, set passwords, and manage other
     people's access keys and sign-in links? policy.Member.manages_people is the rule; an assignment that cannot be read refuses.
     The hub's own owner account and the vendor always may, so a bad assignment can never lock everybody out. It holds for an
-    administrator with an assignment too. Without the gateway nobody's limits can be read: only administrators may."""
+    administrator with an assignment too. Without the gateway nobody's limits can be read: only administrators may. A disabled account never may."""
     from . import _role
+    if not user.is_active:
+        return False
     role = _role(hass, user)
     if role == "superadmin" or user.is_owner:
         return True

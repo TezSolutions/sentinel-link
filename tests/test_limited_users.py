@@ -3,6 +3,7 @@
 Runs the real rule (gateway/policy.py), the real portal half (hub_mgmt/vision.py), the real role table and rights (cut out of
 hub_mgmt/__init__.py) and the real user_api.py, which the portal and the Link API share. Only the hub core is a stand-in."""
 import asyncio
+import importlib
 import importlib.util
 import pathlib
 import re
@@ -39,7 +40,7 @@ def m():
               "custom_components", "custom_components.sentinel_link", GW):
         mod(n, pkg=True)
     mod("voluptuous", Required=lambda *a, **k: a[0], Optional=lambda *a, **k: a[0], __getattr__=lambda _n: lambda *a, **k: str)
-    mod("homeassistant.auth.const", GROUP_ID_USER="system-users")
+    mod("homeassistant.auth.const", GROUP_ID_ADMIN="system-admin", GROUP_ID_USER="system-users")
 
     class InvalidUser(Exception):
         pass
@@ -58,15 +59,16 @@ def m():
     mod(HM + ".entities", _audit=None, _cap=plain)
     mod(HM + ".users", _drop_other_sessions=lambda *a: 0)
     src = (CC / "hub_mgmt/__init__.py").read_text()
-    code = 'from __future__ import annotations\nimport re\nDOMAIN = "hub_mgmt"\n' + "\n".join(
+    code = 'from __future__ import annotations\nimport re\nfrom homeassistant.auth.const import GROUP_ID_ADMIN\nDOMAIN = "hub_mgmt"\n' + "\n".join(
         src[src.index(a):src.index(b, src.index(a))] for a, b in (
-            ("STORED_ROLES = (", "def _guard("), ("USERNAME_RE = ", "async def _mfa_flag")))
+            ("STORED_ROLES = (", "def _guard("), ("USERNAME_RE = ", '@websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/users_list"})')))
     pkg.vision = load(HM + ".vision", CC / "hub_mgmt/vision.py")
     exec(compile(code, "hub_mgmt/__init__.py (cut)", "exec"), pkg.__dict__)
 
     async def saved(_hass):
         return None
     pkg._save = saved
+    pkg.user_util = importlib.import_module(HM + ".user_util")
     out.service = load(HM + ".login_service", CC / "hub_mgmt/login_service.py")
     out.logins = load(HM + ".logins", CC / "hub_mgmt/logins.py")
     out.api, out.pkg = load(HM + ".user_api", CC / "hub_mgmt/user_api.py"), pkg
@@ -76,9 +78,17 @@ def m():
     sys.modules.update(before)
 
 
+class Person(types.SimpleNamespace):
+    @property
+    def is_admin(self):
+        """As in the hub core (homeassistant/auth/models.py): no, for a disabled administrator (TEZ-1083)."""
+        return self.is_owner or (self.is_active and any(g.id == "system-admin" for g in self.groups))
+
+
 def person(uid, admin=False, owner=False):
-    return types.SimpleNamespace(id=uid, name=uid, is_admin=admin or owner, is_owner=owner, system_generated=False, is_active=True,
-                                 credentials=[types.SimpleNamespace(auth_provider_type="homeassistant", data={"username": uid})], refresh_tokens={})
+    return Person(id=uid, name=uid, is_owner=owner, system_generated=False, is_active=True,
+                  groups=[types.SimpleNamespace(id="system-admin" if admin or owner else "system-users")],
+                  credentials=[types.SimpleNamespace(auth_provider_type="homeassistant", data={"username": uid})], refresh_tokens={})
 
 
 class Hub:
