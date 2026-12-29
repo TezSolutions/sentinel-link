@@ -16,7 +16,9 @@ e.g. inside the pinned HA image:  python3 tests/e2e_gateway.py <phase>
   all                setup, rbac, rules, mobile, audit
 
 Needs the core's demo integration, S3's areas (living, kids, garage) and a relay TLS cert for RELAY_HOST
-($GW_CERTS/relay.pem, relay.key) whose CA the core trusts. Nothing here prints a password, token or key.
+($GW_CERTS/relay.pem, relay.key) whose CA the core trusts. The core checks strictly (Python 3.13 and later): the CA needs keyUsage
+keyCertSign, the relay's certificate an authorityKeyIdentifier. OpenSSL 3.0 adds neither by itself; without them no push arrives.
+Nothing here prints a password, token or key.
 Exit status: number of failed checks (capped at 100).
 """
 from __future__ import annotations
@@ -665,7 +667,9 @@ async def cmd_rules() -> None:
         # a revoked session ends the socket; a member change ends it too
         ad = await GwWs.open(s, lt["adult_r"])
         (tl,) = await native_cmds(s, await owner_ha(s), [{"type": "sentinel_link/tokens"}])
-        tid = next((t["id"] for t in (tl.get("result") or {}).get("tokens") or [] if t.get("name") == "gw adult revoke test"), None)
+        # an app session has no name (TEZ-1017): setup signs in for this one last, so it is the adult's newest. The wrong one would leave the socket open
+        mine = [t for t in (tl.get("result") or {}).get("tokens") or [] if t.get("user_id") == users["adult"]["user_id"] and t.get("kind") == "refresh"]
+        tid = max(mine, key=lambda t: t.get("created") or 0)["id"] if mine else None
         check("revoke test token found", tid is not None)
         if tid:
             await native_cmds(s, await owner_ha(s), [{"type": "sentinel_link/token_revoke", "token_id": tid}])
@@ -952,7 +956,14 @@ async def cmd_mobile() -> None:
         before = n_entries()
         st, rm = await rest(s, "DELETE", f"/devices/{wid}", lt["adult"])
         st2, _ = await rest(s, "POST", wh, lt["adult"], {"type": "get_config"})
-        check("removed phone: webhook refused", st == 200 and st2 == 404, (st, st2))
+        check("removed phone: its own session is over (TEZ-671)", st == 200 and st2 == 401, (st, st2))
+        # the rest of this suite needs a living session of the adult: sign in again, as the person would
+        async def adult_again() -> None:
+            lt["adult"] = await app_session(s, "gwadult", _load("users.json")["adult"]["password"])
+            _save("link_tokens.json", lt)
+        await adult_again()
+        st2, _ = await rest(s, "POST", wh, lt["adult"], {"type": "get_config"})
+        check("removed phone: webhook refused for a new session too", bool(lt["adult"]) and st2 == 404, st2)
         await asyncio.sleep(1)
         cfg_entries = (await ow.call({"type": "config_entries/get", "domain": "mobile_app"})).get("result") or []
         check("removed phone: hub registration deleted too", (rm or {}).get("registration_removed") is True
@@ -982,6 +993,7 @@ async def cmd_mobile() -> None:
                     if (x.get("detail") or {}).get("webhook") == np_wid[:8]]
             check("no-relay push is audited", any(x.get("result") == "no_relay" for x in rows), [x.get("result") for x in rows])
             await rest(s, "DELETE", f"/devices/{np_wid}", lt["adult"])
+            await adult_again()      # that phone's session is over too; the audit phase needs one
         await ow.close()
     await runner.cleanup()
 
