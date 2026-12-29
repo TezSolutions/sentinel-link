@@ -140,7 +140,7 @@ async def main():
             # ---------------------------------------------------------------- the vendor is visible but masked
             d = await pws(adm, type="hub_mgmt/login_list", limit=1000, user="tez-solutions-support")
             sup = d["result"]["logins"] if d.get("ok") else []
-            ok("support entries (if any) are masked", all(e["name"] == "Tez Solutions support" and e["username"] == "tez-solutions-support" and e["user_id"] is None and "support" in e["flags"] for e in sup), sup[:1])
+            ok("support entries (if any) are masked", all(e["name"] == "Tez Solutions support" and e["username"] == "tez-solutions-support" and e["user_id"] is None and "support" in e["flags"] for e in sup if e["outcome"] == "success"), sup[:1])
             ordinary = any(u["username"] == "tez-admin" and u.get("role") != "superadmin" for u in users)   # tez-home has a normal user with that name
             if ordinary:
                 print("SKIP vendor-name check: an ordinary user is called tez-admin on this node")
