@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -1110,9 +1111,19 @@ async def cmd_people() -> None:
                 page = (await hub("hub_mgmt/phones_list")).get("result") or {}
                 return {x["webhook_id"] for x in (b or {}).get("devices", [])} | {p["user_id"] for p in page.get("phones", [])}
             check("their phone is in both lists", {wid, made["gone"]} <= await listed())
+
+            async def alive(refresh: str) -> bool:
+                async with s.post(f"{BASE}/auth/token", data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": CLIENT_ID}) as r:
+                    return r.status == 200
+            in_app, browser = await ha_login(s, "gwphome2", pw), await ha_login(s, "gwphome2", pw)      # the portal's sessions are the hub's
+            mark = hashlib.sha256(b"sentinel-portal-phone:" + wid.encode()).hexdigest()[:32]
+            r = (await native_cmds(s, await ha_refresh(s, in_app), [{"type": "hub_mgmt/phone_session", "mark": mark}]))[0]
+            check("another home owner signs in to the portal in their app", r.get("success") and await alive(in_app) and await alive(browser), code(r))
             r = await hub("hub_mgmt/user_remove", user_id=made["gone"])
             await asyncio.sleep(2)
             check("removed: it is in neither", r.get("success") and not {wid, made["gone"]} & await listed(), code(r))
+            check("...and the other home owner's session in that app has ended", not await alive(in_app))
+            check("...but not their session elsewhere", await alive(browser))
             entries = (await hub("config_entries/get", domain="mobile_app")).get("result") or []
             check("the hub dropped its registration, the others stay", not any(e["title"] == "P1GW Gone" for e in entries)
                   and any(e["title"] == "P1GW People" for e in entries), [e["title"] for e in entries])

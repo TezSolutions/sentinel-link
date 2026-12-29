@@ -11,8 +11,8 @@ Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This f
   portal. A home owner can no longer make one for an installer or another home owner. Nobody can make one for the Tez Solutions support account.
   An administrator can still make one for another administrator.
 - **Home roles** (TEZ-1075): only an administrator can set or remove the home role of an administrator or of the support account.
-- **A removed person's phones** leave the list of phones, and the phone is told that it was removed. Phones left over from people who
-  were removed earlier go at the next start (TEZ-1075).
+- **A removed person's phones** leave the list of phones, and the phone is told that it was removed. Portal sessions
+  in its app end too, also those of somebody else. Phones left over from people who were removed earlier go at the next start (TEZ-1075).
 
 ## 1.10.4 (29 Dec 2026)
 

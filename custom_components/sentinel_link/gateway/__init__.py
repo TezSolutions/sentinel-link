@@ -257,16 +257,19 @@ class GatewayState:
             await self.drop_phones_of(uid)
 
     async def drop_phones_of(self, user_id: str) -> int:
-        """Forget the phones of a person who is not on the hub any more. The hub core removes their registrations itself."""
+        """Forget the phones of a person who is not on the hub any more, and end every portal session in their apps, also somebody else's.
+        The hub core removes the registrations itself."""
         gone = [wid for wid, d in self.devices.items() if d.get("user_id") == user_id]
-        for wid in gone:
+        portal: list[str] = []
+        for wid in gone:            # no wait in here: a second event for the same person must find nothing left
             d = self.devices.pop(wid)
             self.hooks.pop(d.get("hook"), None)
+            portal += d.get("portal") or []
             self.api.close_tokens(self.api.book.revoke_phone(d.get("session") or ""))
             self.log(actor_id=None, actor=None, role=None, kind="admin", command="gateway/device/remove", result="ok",
                      detail={"webhook": wid[:8], "reason": "person removed"})
         if gone:
-            await self.save_now()
+            await self.end_portal_sessions({"portal": portal})        # saves the removal as well
             await self.api.save_now()
         return len(gone)
 

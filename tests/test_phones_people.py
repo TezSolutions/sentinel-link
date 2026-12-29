@@ -101,6 +101,7 @@ class House(Hub):
         hm = self.data["hub_mgmt"]
         hm["user_roles"]["home2"], hm["user_api"] = "homeowner", self.api
         self.listeners, self.tasks, self.relay, self.sent = {}, [], self, []
+        self.hub_sessions = {}
         self.bus = N(async_fire=self.fire, async_listen=self.listen)
         self.config = N(path=lambda *a: "/nonexistent/" + "/".join(a), components=set())
         self.loop = N(call_soon=lambda f: None)
@@ -141,6 +142,12 @@ class House(Hub):
     async def async_remove_user(self, user):
         del self.people[user.id]
         self.fire("user_removed", {"user_id": user.id})
+
+    def async_get_refresh_token(self, tid):
+        return self.hub_sessions.get(tid)
+
+    def async_remove_refresh_token(self, rt):
+        del self.hub_sessions[rt.id]
 
     async def async_deactivate_user(self, user):    # no event of its own
         user.is_active = False
@@ -187,9 +194,15 @@ class House(Hub):
         r = await view().post(self.req(who, {"user_id": target}))
         return r.status == 200
 
-    async def portal(self, command, who, **msg):
+    async def portal_in_app(self, who, session, phone=None):
+        """`who` signs in to the portal in the app of `phone`; None: an app that does not say which phone it is."""
+        self.hub_sessions[session] = N(id=session)
+        mark = {"mark": self.g.phones.portal_mark(phone)} if phone else {}
+        assert await self.portal("phone_session", who, session, **mark) == {"ok": True}
+
+    async def portal(self, command, who, session=None, **msg):
         out = []
-        c = N(user=self.people[who], send_result=lambda _i, r: out.append(r), send_error=lambda _i, code, _t: out.append(code))
+        c = N(user=self.people[who], refresh_token_id=session, send_result=lambda _i, r: out.append(r), send_error=lambda _i, code, _t: out.append(code))
         await getattr(self.g.portal, "ws_" + command)(self, c, {"id": 1, **msg})
         return out[0]
 
@@ -346,4 +359,47 @@ def test_phones_left_by_people_removed_earlier_go_at_start(m, g):  # noqa: F811
         assert await h.gs.drop_removed_people() == 0
         src = (CC / "sentinel_link/gateway/__init__.py").read_text()
         assert "await gs.drop_removed_people()" in src[src.index("async def async_setup_gateway"):]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["removal", "start"])
+def test_portal_sessions_in_a_removed_persons_app_end(m, g, when):  # noqa: F811
+    """Also somebody else's (TEZ-1082, finding A): the phone is not in the list any more, so nobody could end them there."""
+    async def run():
+        h = House(m, g, phones=("manager", "viewer"))
+        h.gs.devices["wh-tablet"] = {**h.gs.devices["wh-viewer"], "hook": "hook-tablet"}
+        await h.portal_in_app("home", "home-in-viewers-app", "wh-viewer")
+        await h.portal_in_app("home2", "home2-in-viewers-tablet", "wh-tablet")
+        await h.portal_in_app("home", "home-in-managers-app", "wh-manager")
+        h.hub_sessions["home-in-a-browser"] = N(id="home-in-a-browser")
+        if when == "removal":
+            h.start()
+            await h.api.remove(h.people["home"], "viewer")
+        else:
+            del h.people["viewer"]
+            assert await h.gs.drop_removed_people() == 2
+        assert set(h.hub_sessions) == {"home-in-managers-app", "home-in-a-browser"}
+        saved = json.loads(h.gs.store.saved)        # a hub that is killed now ends them again at its next start
+        assert set(saved["devices"]) == {"wh-manager"} and set(saved["ended"]) == {"home-in-viewers-app", "home2-in-viewers-tablet"}
+        await h.portal_in_app("home", "older-app")
+        h.add_phone("operator")
+        del h.people["operator"]
+        assert await h.gs.drop_removed_people() == 1 and "older-app" not in h.hub_sessions      # as when a phone is removed
+    asyncio.run(run())
+
+
+def test_two_events_for_one_removed_person(m, g):  # noqa: F811
+    """The hub core and the portal both report a removal; the second comes while the first still saves."""
+    async def run():
+        h = House(m, g, phones=("manager", "viewer"))
+        h.gs.devices["wh-tablet"] = {**h.gs.devices["wh-viewer"], "hook": "hook-tablet"}
+        save = h.gs.store.async_save
+
+        async def slow(data):
+            await asyncio.sleep(0)
+            await save(data)
+        h.gs.store.async_save = slow
+        del h.people["viewer"]
+        assert sorted(await asyncio.gather(h.gs.drop_phones_of("viewer"), h.gs.drop_phones_of("viewer"))) == [0, 2]
+        assert set(h.gs.devices) == {"wh-manager"}
     asyncio.run(run())
