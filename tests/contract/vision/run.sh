@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # TEZ-660: hub_mgmt/vision_scope contract run on a throwaway core from the pinned HA image (no network, removed at the end).
-#   tests/contract/vision/run.sh [ha-version]        default 2026.12.1
+#   tests/contract/vision/run.sh [ha-version]        default 2026.12.1; HA_IMAGE=<image ref> for another one
 set -euo pipefail
 VER="${1:-2026.12.1}"
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/../../.." && pwd)"
 WORK="$(mktemp -d)"; NAME="tez660-vscope-$$"
-IMG="ghcr.io/home-assistant/home-assistant:$VER"
+IMG="${HA_IMAGE:-ghcr.io/home-assistant/home-assistant:$VER}"
 cleanup() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   # files written by the core belong to root: remove them from a throwaway container of the same image
@@ -15,6 +15,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$WORK/config/custom_components" "$WORK/gw/state"
 cp "$HERE/configuration.yaml" "$WORK/config/"
+echo "[]" > "$WORK/config/automations.yaml"
 cp -r "$REPO/custom_components/hub_mgmt" "$REPO/custom_components/sentinel_link" "$HERE/frigate" "$WORK/config/custom_components/"
 cp -r "$REPO/tests" "$WORK/tests"
 docker run -d --name "$NAME" --network none -v "$WORK/config:/config" -v "$WORK/tests:/tests:ro" -v "$WORK/gw:/gw" \

@@ -21,7 +21,7 @@ from . import passkey_page, rbac
 from . import tokens as tok
 from .core import API_DATA, ApiState
 from .openapi import BASE
-from .views import _JSON_HEADERS, _Base, _api, _bearer, _err
+from .views import _JSON_HEADERS, _Base, _api, _bearer, _err, note_phone_refused
 
 try:
     from custom_components.hub_mgmt.client_addr import NEEDS_2FA, REFUSED_TEXT, from_internet      # one rule for every sign-in door (TEZ-975)
@@ -311,6 +311,8 @@ class AuthorizeView(HomeAssistantView):
         if err:
             return self._redirect_error(p, "invalid_request", err)
         if p.get("invite"):
+            if _outside(request):
+                return await self._invite_outside(hass, request, st, p)
             return await self._invite_page(hass, st, name, p)
         return _page("Sign in", _login_form(name, p))
 
@@ -319,6 +321,18 @@ class AuthorizeView(HomeAssistantView):
     def _invite_ok(p: dict[str, str]) -> bool:
         from ..gateway.phones import HS_CLIENT_ID
         return p.get("client_id") == HS_CLIENT_ID
+
+    async def _invite_outside(self, hass: HomeAssistant, request: web.Request, st: ApiState, p: dict[str, str]) -> web.Response:
+        """The setup code stands in for the password, so it works on the home network only (TEZ-1016). The code is not used
+        up: the person joins the home Wi-Fi and goes on. The page says the same for a right and a wrong code; only a right
+        one goes into the history, once, because then somebody outside holds a real code."""
+        rec = st.book.peek_invite(p["invite"]) if self._invite_ok(p) else None
+        if rec is not None and not rec.get("outside_noted"):
+            rec["outside_noted"] = True
+            st.log(None, None, "auth:invite", p["client_id"], "failed", {"reason": "outside"})
+            await record_access(hass, "setup_code_outside", user=await hass.auth.async_get_user(rec["user_id"]), item="Setup code", request=request)
+        return _page("Setup code", '<h1>Sentinel Hub</h1><p class="s">A setup code works only at home. '
+                                    'Connect this phone to the home Wi-Fi, then try again.</p>', 403)
 
     async def _invite_page(self, hass: HomeAssistant, st: ApiState, name: str, p: dict[str, str], err: str | None = None) -> web.Response:
         rec = st.book.peek_invite(p["invite"]) if self._invite_ok(p) else None
@@ -355,6 +369,8 @@ class AuthorizeView(HomeAssistantView):
 
         # ---- phone invite: the one-time code stands in for the password (single use, bound to one member)
         if p.get("invite"):
+            if _outside(request):
+                return await self._invite_outside(hass, request, st, p)
             if _locked(st, akey):
                 return _page("Sign in", "<h1>Sentinel Hub</h1><p class='s'>Too many attempts. Try again later.</p>", 429)
             rec = st.book.redeem_invite(p["invite"]) if self._invite_ok(p) and f.get("confirm") == "1" else None
@@ -551,7 +567,7 @@ class TokensView(_Base):
         if isinstance(c, web.Response):
             return c
         _hass, st, user, role = c
-        everyone = st.rbac().is_admin_role(role) and request.query.get("all") == "1"
+        everyone = st.rbac().is_admin_role(role) and request.query.get("all") == "1" and st.manages_people(user)
         rows = st.book.list(None if everyone else user.id)
         names = {u.id: u.name for u in await _hass.auth.async_get_users()}
         for r in rows:
@@ -607,7 +623,7 @@ class TokenItemView(_Base):
             return c
         _hass, st, user, role = c
         rec = st.book.tokens.get(token_id)
-        if rec is None or (rec["user_id"] != user.id and not st.rbac().is_admin_role(role)):
+        if rec is None or (rec["user_id"] != user.id and not (st.rbac().is_admin_role(role) and st.manages_people(user))):
             return _err(404, "not_found", "Token not found")
         gone = st.book.revoke(token_id)
         st.close_tokens(gone)
@@ -740,7 +756,8 @@ class NewTokenView(HomeAssistantView):
 # ------------------------------------------------------------------------------------------------ Link WebSocket
 class LinkWebSocketView(HomeAssistantView):
     """Realtime for apps: ``{"type":"auth","access_token":"..."}`` then ``{"type":"subscribe", ...}``.
-    Everything is filtered by the caller's current role; a revoked token or removed user closes the socket."""
+    Everything is filtered by the caller's current role; a revoked token or removed user closes the socket, and so does "local only" for a
+    socket from the internet (TEZ-1060)."""
 
     url = f"{BASE}/ws"
     name = "api:sentinel_link:ws"
@@ -754,7 +771,7 @@ class LinkWebSocketView(HomeAssistantView):
             return _err(404, "api_disabled", "Sentinel Link API is disabled on this node")
         ws = web.WebSocketResponse(heartbeat=30, max_msg_size=16384)
         await ws.prepare(request)
-        sid = None
+        sid = cid = None
         try:
             await ws.send_json({"type": "auth_required", "api_version": "1"})
             try:
@@ -768,11 +785,15 @@ class LinkWebSocketView(HomeAssistantView):
                 await ws.close(code=4003)
                 return ws
             user, rec, role = auth
+            if tok.is_phone(rec):
+                note_phone_refused(hass, user, rec, self.name)
+                await ws.send_json({"type": "auth_invalid", "error": "phone_token"})
+                await ws.close(code=4003)
+                return ws
             if role is None:
                 await ws.send_json({"type": "auth_invalid", "error": "no_role"})
                 await ws.close(code=4003)
                 return ws
-            await ws.send_json({"type": "auth_ok", "role": role})
             cap = rec.get("max_role")
             loop = asyncio.get_running_loop()
 
@@ -782,8 +803,10 @@ class LinkWebSocketView(HomeAssistantView):
 
             def close() -> None:
                 if not ws.closed:
-                    loop.create_task(ws.close(code=4004, message=b"token revoked"))
+                    loop.create_task(ws.close(code=4004, message=b"session ended"))
 
+            cid = st.add_connection(user, rec, request, close)      # from here on it can be ended, whether it subscribes or not
+            await ws.send_json({"type": "auth_ok", "role": role})
             async for raw in ws:
                 if raw.type != aiohttp.WSMsgType.TEXT:
                     break
@@ -803,7 +826,7 @@ class LinkWebSocketView(HomeAssistantView):
                         continue
                     domains = {d for d in (m.get("domains") or []) if isinstance(d, str)}
                     ents = {e for e in (m.get("entity_ids") or []) if isinstance(e, str)}
-                    sid = st.add_subscriber(user, send, close, domains, ents, token_id=rec["id"], cap=cap)
+                    sid = st.add_subscriber(user, send, domains, ents, cap=cap)
                     await ws.send_json({"type": "subscribed"})
                     if m.get("initial", True):
                         cfg, r2, states = st.visible_states(user, cap)
@@ -815,6 +838,8 @@ class LinkWebSocketView(HomeAssistantView):
         finally:
             if sid is not None:
                 st.remove_subscriber(sid)
+            if cid is not None:
+                st.remove_connection(cid)
         return ws
 
 

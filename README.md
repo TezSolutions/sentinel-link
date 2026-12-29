@@ -37,7 +37,7 @@ core `zeroconf` domain.
 
 The wizard has three steps:
 
-1. **Local MQTT broker** — your per-node Mosquitto (default: `localhost:1883`, `nodered/NodeRED#123`)
+1. **Local MQTT broker** — your per-node Mosquitto (default: `localhost:1883`, user `nodered`; type the password of that broker)
 2. **Sentinel Cloud broker** — Flespi token + host (`mqtt.flespi.io:1883`)
 3. **Feature toggles** — availability beacon, system metrics, notification forwarding, script control
 

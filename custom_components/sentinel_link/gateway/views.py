@@ -29,6 +29,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util.aiohttp import MockRequest
 
 from ..api.core import API_DATA, ApiState
+from ..api.tokens import is_phone
+from ..api.views import PHONE_TOKEN_TEXT
 from . import GW_DATA, GatewayState
 from . import policy as P
 from . import push
@@ -60,6 +62,11 @@ async def _read(request: web.Request, limit: int) -> bytes | None:
     return bytes(buf)
 
 
+def _client_ip(request: web.Request) -> str | None:
+    from ..api.auth import _ip
+    return _ip(request)
+
+
 def _json_object(resp: web.StreamResponse) -> bool:
     """True when an HA webhook answer is a non-empty JSON object (HA's "{}" means it ignored the request)."""
     body = getattr(resp, "body", None)
@@ -83,6 +90,7 @@ def _gs(hass: HomeAssistant) -> tuple[ApiState, GatewayState] | None:
 class _GwBase(HomeAssistantView):
     requires_auth = False       # Sentinel Link tokens, not hub tokens (see api/views.py)
     cors_allowed = False
+    phone_ok = False            # may the Sentinel app's own token use this address? (TEZ-1016: only its own paths)
 
     async def _ctx(self, request: web.Request, roles: frozenset[str] | None = None):
         """(hass, gs, user, member, token record) or an error Response."""
@@ -97,6 +105,9 @@ class _GwBase(HomeAssistantView):
         if auth is None:
             return _err(401, "unauthorized", "Missing, invalid, expired or revoked Sentinel Link token")
         user, rec, _ = auth
+        if not self.phone_ok and is_phone(rec):
+            gs.phone_refused(user, rec, self.name)
+            return _err(403, "phone_token", PHONE_TOKEN_TEXT)
         member = None if rec.get("max_role") or "cloud" in (rec.get("scopes") or []) else gs.member_for(user)
         if member is None:
             return _err(403, "no_role", "No gateway role is assigned to this user")
@@ -168,6 +179,7 @@ def _rewrite_app_data(gs: GatewayState, app_data: Any, dev: dict[str, Any]) -> t
 class RegistrationsView(_GwBase):
     url = f"{GW}/mobile_app/registrations"
     name = "api:sentinel_link:gateway:mobile_app:registrations"
+    phone_ok = True
 
     async def post(self, request: web.Request) -> web.Response:
         c = await self._ctx(request, MOBILE_ROLES)
@@ -177,6 +189,7 @@ class RegistrationsView(_GwBase):
         if not _phones.may_register(gs.api.book, rec):
             gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="deny", command="mobile_app/register",
                    result="denied:setup_code_required")
+            await gs.history("phone_refused", user.id, None, ip=_client_ip(request))
             return _err(403, "setup_code_required", "Connect a new phone with the code from People, Add phone")
         if "mobile_app" not in hass.config.components:
             return _err(503, "mobile_app_not_loaded", "mobile_app is not loaded on this node")
@@ -212,6 +225,7 @@ class RegistrationsView(_GwBase):
         gs.save()
         gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="mobile_app/register",
                result="ok", detail={"webhook": wid[:8], "sealed": seal_on})
+        await gs.history("phone_added", user.id, dev["name"], ip=_client_ip(request))
         out["sentinel_push_sealed"] = seal_on
         if key:
             out["sentinel_push_key"] = push.b64u(key)     # shown once, to the registering app only
@@ -222,6 +236,7 @@ class RegistrationsView(_GwBase):
 class WebhookProxyView(_GwBase):
     url = f"{GW}/mobile_app/webhook/{{webhook_id}}"
     name = "api:sentinel_link:gateway:mobile_app:webhook"
+    phone_ok = True
 
     async def post(self, request: web.Request, webhook_id: str) -> web.Response:
         c = await self._ctx(request)
@@ -264,6 +279,11 @@ class WebhookProxyView(_GwBase):
         if pending is not None and resp.status == HTTPStatus.OK and _json_object(resp) and pending["relay_url"] != dev.get("relay_url"):
             dev["relay_url"] = pending["relay_url"]
             gs.save()
+        if typ == "update_registration" and resp.status == HTTPStatus.OK and _json_object(resp):
+            name = str((body.get("data") or {}).get("device_name") or "")[:60]
+            if name and name != dev.get("name"):        # renamed in the app: the list of phones shows the new name
+                dev["name"] = name
+                gs.save()
         if typ == "get_config" and resp.status == HTTPStatus.OK and _json_object(resp):
             # The app offers home/away only when the hub has linked this phone to the person who uses it.
             return web.json_response({**json.loads(resp.body),
@@ -494,31 +514,24 @@ class DevicesView(_GwBase):
 class DeviceView(_GwBase):
     url = f"{GW}/devices/{{webhook_id}}"
     name = "api:sentinel_link:gateway:device"
+    phone_ok = True
 
     async def delete(self, request: web.Request, webhook_id: str) -> web.Response:
         """Remove a phone: the gateway binding and the hub's registration (webhook, push hook, sensors) go at once."""
         c = await self._ctx(request)
         if isinstance(c, web.Response):
             return c
-        hass, gs, user, member, _ = c
+        _hass, gs, user, member, rec = c
         d = gs.devices.get(webhook_id)
         if d is None or (member.role != P.OWNER and d["user_id"] != user.id):
             return _err(404, "not_found", "Not found")
-        gs.devices.pop(webhook_id, None)
-        gs.hooks.pop(d.get("hook"), None)
-        # The phone's own session ends too, unless another connected phone still uses it. Both are written now, not
-        # with the usual delay: a hub restart in that time would bring the phone back without its registration.
-        session, st = d.get("session") or "", gs.api
-        if not any(x.get("session") == session for x in gs.devices.values()):
-            st.close_tokens(st.book.revoke_phone(session))
-        await gs.save_now()
-        await st.save_now()
-        # Plan section 9: removing a phone removes it from the hub too (its mobile_app registration, the
-        # webhook, the device and its sensors), not only the gateway binding. Pushes stop with the hook above.
-        removed = await _remove_registration(hass, webhook_id)
-        gs.log(actor_id=user.id, actor=user.name, role=member.role, kind="admin", command="gateway/device/remove",
-               result="ok", detail={"webhook": webhook_id[:8], "registration": removed})
-        return web.json_response({"registration_removed": removed}, headers=_H)
+        if is_phone(rec) and d.get("session") != rec.get("refresh_id"):     # a phone removes itself, never another phone
+            gs.phone_refused(user, rec, self.name)
+            return _err(404, "not_found", "Not found")
+        out = await gs.remove_phone(webhook_id, user)
+        if out is None:                              # somebody else removed it in the same moment
+            return _err(404, "not_found", "Not found")
+        return web.json_response(out, headers=_H)
 
 
 class DeviceSessionView(_GwBase):
@@ -530,6 +543,7 @@ class DeviceSessionView(_GwBase):
 
     url = f"{GW}/devices/{{webhook_id}}/session"
     name = "api:sentinel_link:gateway:device:session"
+    phone_ok = True
 
     async def post(self, request: web.Request, webhook_id: str) -> web.Response:
         c = await self._ctx(request, MOBILE_ROLES)

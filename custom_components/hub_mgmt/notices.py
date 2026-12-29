@@ -38,9 +38,13 @@ def _role(hass, user) -> str:
 
 
 def _notifications(hass) -> dict[str, dict[str, Any]]:
-    """The live notification dict of the persistent_notification integration (2026.12: helpers._async_get_or_create_notifications)."""
-    from homeassistant.components.persistent_notification import helpers as pn_helpers
-    return pn_helpers._async_get_or_create_notifications(hass)  # noqa: SLF001 - same accessor its own websocket command uses
+    """The live notification dict of the persistent_notification integration. The accessor is in `helpers` on the hub versions we ship;
+    on older ones (add-on sites before their hub update, TEZ-1019) it is in the integration itself."""
+    try:
+        from homeassistant.components.persistent_notification import helpers as pn
+    except ImportError:
+        from homeassistant.components import persistent_notification as pn
+    return pn._async_get_or_create_notifications(hass)  # noqa: SLF001 - same accessor its own websocket command uses
 
 
 async def _seen(hass) -> tuple[Store, dict[str, list[str]]]:

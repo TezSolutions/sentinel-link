@@ -199,6 +199,31 @@ def test_entity_grants_and_denies():
     assert not P.entity_in_scope(M("child", areas=["kids"], entities=["lock.x"]), "lock.x", "kids")  # domain still rules
 
 
+CAMS = ["camera.bay", "camera.kitchen", "camera.kitchen_1", "camera.kitchen_2"]
+
+
+@pytest.mark.parametrize("eid,on_device,want", [
+    ("sensor.anything", ["camera.bay"], ("camera.bay",)),                 # same device: whatever it is called
+    ("sensor.bay_status", [], ("camera.bay",)),                           # a template made for the camera has no device
+    ("input_boolean.kitchen_1_busy", [], ("camera.kitchen_1",)),          # the longest name wins, not camera.kitchen
+    ("sensor.kitchen_temperature", [], ("camera.kitchen",)),
+    ("switch.bay", [], ("camera.bay",)), ("sensor.bayside_light", [], ()), ("sensor.temperature", [], ()),
+    ("camera.kitchen_1", ["camera.kitchen_1"], ()), ("camera.bay", [], ()),
+])
+def test_whose_camera_a_value_belongs_to(eid, on_device, want):
+    assert P.cameras_of(eid, on_device, CAMS) == want
+
+
+def test_a_hidden_camera_takes_its_values_with_it():
+    m = M("adult", deny_entities=["camera.bay"])
+    assert not P.entity_in_scope(m, "sensor.bay_status", None, ("camera.bay",))
+    assert P.entity_in_scope(m, "sensor.kitchen_1_people", None, ("camera.kitchen_1",))
+    assert P.entity_in_scope(M("adult", deny_entities=["camera.bay"], entities=["sensor.bay_status"]), "sensor.bay_status", None, ("camera.bay",))
+    assert P.entity_in_scope(M("adult"), "sensor.bay_status", None, ("camera.bay",))         # no limits: as before
+    child = M("child", areas=["kids"])
+    assert P.entity_in_scope(child, "sensor.kids_room_temp", "kids", ("camera.kids_room",))  # a child sees no camera; that alone hides no sensor
+
+
 def test_owner_with_area_narrowing_becomes_scoped():
     o = M("owner", areas=["living"])
     assert o.scoped

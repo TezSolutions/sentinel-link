@@ -16,6 +16,7 @@ from homeassistant.helpers import device_registry as dr
 
 from . import commands as cmds
 from . import rbac
+from . import tokens as tok
 from .core import API_DATA, API_VERSION, MAX_STREAMS_PER_USER, ApiState
 from .openapi import BASE, SWAGGER_HTML, build_spec
 
@@ -35,6 +36,15 @@ def _api(hass: HomeAssistant) -> ApiState | None:
 def _bearer(request: web.Request) -> str | None:
     h = request.headers.get("Authorization", "")
     return h[7:].strip() if h[:7].lower() == "bearer " else None
+
+
+PHONE_TOKEN_TEXT = "The Sentinel app's sign-in works only for the app's own functions"
+
+
+def note_phone_refused(hass: HomeAssistant, user: Any, rec: dict[str, Any], what: str) -> None:
+    gs = hass.data.get("sentinel_link_gateway")
+    if gs is not None:
+        gs.phone_refused(user, rec, what)
 
 
 class _Base(HomeAssistantView):
@@ -58,6 +68,11 @@ class _Base(HomeAssistantView):
             return resp
         user, rec, role = auth
         request["sl_token"] = rec
+        if tok.is_phone(rec):
+            # The Sentinel app uses the gateway's phone paths. Everything here is closed to its token, above all making
+            # long-lived tokens: one made on a phone would outlive the phone's removal (TEZ-1016).
+            note_phone_refused(hass, user, rec, self.name)
+            return _err(403, "phone_token", PHONE_TOKEN_TEXT)
         if role is None:
             return _err(403, "no_role", "No API role is assigned to this user")
         return hass, st, user, role
@@ -168,7 +183,7 @@ class EntityView(_Base):
         hass, st, user, role = c
         cfg = st.rbac()
         state = hass.states.get(entity_id)
-        if state is None or not st.can(cfg, role, entity_id, rbac.READ):
+        if state is None or not st.can(cfg, role, entity_id, rbac.READ, user):
             return _err(404, "not_found", "Entity not found")
         return web.json_response(st.serialize(state, cfg, role), headers=_JSON_HEADERS)
 
@@ -184,7 +199,7 @@ class CommandView(_Base):
         hass, st, user, role = c
         cfg = st.rbac()
         state = hass.states.get(entity_id)
-        if state is None or not st.can(cfg, role, entity_id, rbac.READ):
+        if state is None or not st.can(cfg, role, entity_id, rbac.READ, user):
             return _err(404, "not_found", "Entity not found")
         try:
             body = await request.json()
@@ -199,7 +214,7 @@ class CommandView(_Base):
         except cmds.CommandError as exc:
             st.log(user, role, f"command:{command}", entity_id, f"rejected:{exc.code}", data)
             return _err(400, exc.code, exc.message)
-        if not st.can(cfg, role, entity_id, command):
+        if not st.can(cfg, role, entity_id, command, user):
             st.log(user, role, f"command:{command}", entity_id, "denied", data)
             return _err(403, "forbidden", f"Role '{role}' may not run '{command}' on this entity")
         try:
@@ -228,9 +243,9 @@ class SnapshotView(_Base):
         hass, st, user, role = c
         cfg = st.rbac()
         if not entity_id.startswith("camera.") or hass.states.get(entity_id) is None \
-                or not st.can(cfg, role, entity_id, rbac.READ):
+                or not st.can(cfg, role, entity_id, rbac.READ, user):
             return _err(404, "not_found", "Camera not found")
-        if not st.can(cfg, role, entity_id, cmds.SNAPSHOT_ACTION):
+        if not st.can(cfg, role, entity_id, cmds.SNAPSHOT_ACTION, user):
             return _err(403, "forbidden", "Role may not fetch camera snapshots")
         try:
             image = await camera_comp.async_get_image(hass, entity_id, timeout=10)
@@ -324,18 +339,17 @@ class EventsView(_Base):
                 queue.put_nowait(None)
 
         def close() -> None:
-            try:
-                queue.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+            while not queue.empty():        # nothing that is still waiting goes out any more
+                queue.get_nowait()
+            queue.put_nowait(None)
 
         resp = web.StreamResponse(headers={
             "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no", "Connection": "keep-alive"})
         await resp.prepare(request)
-        rec = request.get("sl_token") or {}
+        rec = request["sl_token"]
         cap = rec.get("max_role")
-        sid = st.add_subscriber(user, send, close, domains, ents, token_id=rec.get("id"), cap=cap)
+        sid, cid = st.add_subscriber(user, send, domains, ents, cap=cap), st.add_connection(user, rec, request, close)
         try:
             if q.get("initial", "1") != "0":
                 cfg, role, states = st.visible_states(user, cap)
@@ -355,6 +369,7 @@ class EventsView(_Base):
             pass
         finally:
             st.remove_subscriber(sid)
+            st.remove_connection(cid)
         return resp
 
     @staticmethod
@@ -573,7 +588,7 @@ def _hist(hass: HomeAssistant):
 
 class _LoginsBase(_Base):
     """Sign-in history.  Everybody who can use the API may read it; WHAT they get is decided by the same rules as the portal:
-    home owner, administrator and the vendor see every account's entries (administrators included), everyone else only their own.
+    home owner, administrator and the vendor see every account's entries (administrators included), everyone else and whoever has household limits only their own.
     A token capped below `manager` also sees only its own user's entries.  Entries cannot be created, edited or deleted here."""
 
     async def _hist_ctx(self, request: web.Request):
@@ -595,7 +610,7 @@ class LoginsView(_LoginsBase):
         c = await self._hist_ctx(request)
         if isinstance(c, web.Response):
             return c
-        _hass, _st, user, role, svc = c
+        _hass, st, user, role, svc = c
         q = request.query
         try:
             num = lambda k: float(q[k]) if k in q else None  # noqa: E731
@@ -610,7 +625,7 @@ class LoginsView(_LoginsBase):
             if key in q and q[key] not in allowed:
                 return _err(400, "invalid_query", f"{key} must be one of: {', '.join(allowed)}")
         alerts_only = q.get("alerts_only", "").lower() in ("1", "true", "yes")
-        res = svc.log.query(user.id, svc.role_of(user), role, user=q.get("user"), door=q.get("door"), outcome=q.get("outcome"),
+        res = svc.log.query(user.id, st.history_role(svc, user), role, user=q.get("user"), door=q.get("door"), outcome=q.get("outcome"),
                             method=q.get("method"), since=since, until=until, alerts_only=alerts_only, limit=limit, before=before)
         return web.json_response(res, headers=_JSON_HEADERS)
 
@@ -630,8 +645,8 @@ class LoginsSummaryView(_LoginsBase):
         c = await self._hist_ctx(request)
         if isinstance(c, web.Response):
             return c
-        _hass, _st, user, role, svc = c
-        return web.json_response(svc.log.summary(user.id, svc.role_of(user), role), headers=_JSON_HEADERS)
+        _hass, st, user, role, svc = c
+        return web.json_response(svc.log.summary(user.id, st.history_role(svc, user), role), headers=_JSON_HEADERS)
 
 
 class LoginsSettingsView(_LoginsBase):
@@ -642,18 +657,18 @@ class LoginsSettingsView(_LoginsBase):
         c = await self._hist_ctx(request)
         if isinstance(c, web.Response):
             return c
-        _hass, _st, user, role, svc = c
-        if svc.log.scope_for(svc.role_of(user), role) != "all":
+        _hass, st, user, role, svc = c
+        if svc.log.scope_for(st.history_role(svc, user), role) != "all":
             return _err(403, "forbidden", "Only the home owner, administrators and support can read these settings")
         return web.json_response({**svc.log.settings, "min_retention_days": svc.log.MIN_RETENTION_DAYS,
-                                  "can_change": svc.role_of(user) in ("homeowner", "admin")}, headers=_JSON_HEADERS)
+                                  "can_change": st.history_role(svc, user) in ("homeowner", "admin")}, headers=_JSON_HEADERS)
 
     async def put(self, request: web.Request) -> web.Response:
         c = await self._hist_ctx(request)
         if isinstance(c, web.Response):
             return c
         _hass, st, user, role, svc = c
-        hub_role = svc.role_of(user)
+        hub_role = st.history_role(svc, user)
         if hub_role not in ("homeowner", "admin") or svc.log.scope_for(hub_role, role) != "all":
             return _err(403, "forbidden", "Only the home owner and the administrator can change these settings")
         if "logins:settings" not in ((request.get("sl_token") or {}).get("scopes") or []):

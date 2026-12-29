@@ -125,6 +125,9 @@ async def ws_token_create(hass: HomeAssistant, connection: Any, msg: dict[str, A
     if st is None or user is None or not user.is_active or user.system_generated:
         connection.send_error(msg["id"], "not_found", "User not found or disabled")
         return
+    if user.id != connection.user.id and not st.manages_people(connection.user):
+        connection.send_error(msg["id"], "forbidden", "Your account cannot manage users")
+        return
     role = st.role_for(user)
     if role is None:
         connection.send_error(msg["id"], "no_role", "That user has no API role; assign one first")
@@ -152,6 +155,9 @@ async def ws_token_revoke(hass: HomeAssistant, connection: Any, msg: dict[str, A
     rec = st.book.tokens.get(msg["token_id"]) if st else None
     if st is None or rec is None:
         connection.send_error(msg["id"], "not_found", "Token not found")
+        return
+    if rec["user_id"] != connection.user.id and not st.manages_people(connection.user):
+        connection.send_error(msg["id"], "forbidden", "Your account cannot manage users")
         return
     st.close_tokens(st.book.revoke(msg["token_id"]))
     st.log(connection.user, rbac.ROLE_ADMIN, "auth:revoke_token", msg["token_id"], "ok", {"name": rec.get("name")})

@@ -29,7 +29,9 @@ def _is_owner(hass, user) -> bool:
 
 
 def _zones(hass):
-    return getattr(hass.data.get("zone"), "storage_collection", None)
+    """The hub's stored places. Hubs before 2026.9 keep the collection itself there, not an object around it (TEZ-1019)."""
+    z = hass.data.get("zone")
+    return z if hasattr(z, "async_create_item") else getattr(z, "storage_collection", None)
 
 
 def _persons(hass):

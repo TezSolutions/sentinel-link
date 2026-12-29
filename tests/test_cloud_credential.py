@@ -17,6 +17,8 @@ const = importlib.import_module("sl_cred_under_test.const")
 
 # A flespi token is 64 alphanumerics; flag any long opaque alphanumeric literal in source.
 # Only a container image digest (name@sha256:<hex>) is let through: it is public and has the same length.
+# The one file with test keys on purpose: made by gen_vectors.py for the ID token checker, never shipped to a site (TEZ-790).
+TEST_KEYS = os.path.join("tools", "tez_idtoken", "vectors.json")
 TOKEN_SHAPE = re.compile(r"(?<!@sha256:)(?<![A-Za-z0-9_/.-])[A-Za-z0-9]{40,}(?![A-Za-z0-9_/.-])")
 
 
@@ -28,7 +30,7 @@ def _source_files():
         files = [os.path.join(d, f) for d, _, fs in os.walk(PKG) for f in fs]
     # Vendored minified Swagger UI (api/static/) carries the base64 alphabet and long identifiers.
     return [f for f in files if f.endswith((".py", ".json", ".yaml", ".yml", ".md", ".sh", ".txt", ".js"))
-            and os.path.isfile(f) and f"{os.sep}api{os.sep}static{os.sep}" not in f]
+            and os.path.isfile(f) and f"{os.sep}api{os.sep}static{os.sep}" not in f and not f.endswith(TEST_KEYS)]
 
 
 def test_no_default_cloud_username():

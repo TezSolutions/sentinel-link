@@ -8,6 +8,7 @@ The pure rules live in `login_log.py`.  This module connects them to Home Assist
     hub, optional notify services, and a realtime `login_alert` event for the Link API (which cloud and user apps consume).
   * The same wrapper refuses a sign-in from the internet that passed no second step (TEZ-975).  The node portal signs people in through this
     flow too, so the portal and the hub's own page (Control Tower, phone app) share one check.
+  * When an account becomes "local only", its open live connections from the internet end (TEZ-1068).  The hub itself refuses only new ones.
 """
 from __future__ import annotations
 
@@ -76,6 +77,13 @@ class LoginService:
     def role_of(self, user) -> str:
         from . import _role
         return _role(self.hass, user)
+
+    def reader_role(self, user) -> str:
+        """The role to READ the history or its settings with; every reader asks here, never role_of(). Whoever may not manage people because of
+        household limits (vision.manages_people, TEZ-1039) sees only their own sign-ins and no settings, whatever their role (TEZ-1040)."""
+        from . import vision
+        role = self.role_of(user)
+        return ll.LIMITED if role in ll.FULL_ROLES and not vision.manages_people(self.hass, user) else role
 
     async def _find(self, username: str | None):
         if not username:
@@ -254,6 +262,36 @@ async def end_start_gap_sessions(hass, svc) -> int:
                 await svc.record(user=user, door="hub", outcome=NEEDS_2FA, ip=rt.last_used_ip)
                 n += 1
     return n
+
+
+def end_internet_connections(hass, user) -> int:
+    """Close this person's open connections to the hub (/api/websocket) that came from the internet; the site and the tailnet stay connected.
+
+    Judged by the address of each connection, not by the session's "last used" address: one session can be open on the site and outside at the same
+    time, and every request changes that address.  The session itself stays: the hub refuses it from the internet from now on, and it is still good on
+    the site.  The hub has no public list of open connections; it keeps one callback per connection to close it when its session is removed.  Should
+    a later hub not have them, sessions last used from the internet are removed instead, which closes their connections too."""
+    n, by_session = 0, getattr(hass.auth, "_revoke_callbacks", None)
+    for rt in list(user.refresh_tokens.values()):
+        if by_session is None:
+            if rt.last_used_ip and from_internet(rt.last_used_ip):
+                hass.auth.async_remove_refresh_token(rt)
+                n += 1
+            continue
+        for close in list(by_session.get(rt.id, ())):
+            if from_internet(getattr(getattr(close, "__self__", None), "remote", None)):
+                close()
+                n += 1
+    return n
+
+
+def watch_local_only(hass) -> None:
+    async def updated(event) -> None:
+        user = await hass.auth.async_get_user(event.data["user_id"])
+        if user is not None and user.local_only and (n := end_internet_connections(hass, user)):
+            _LOGGER.info("An account is local only now: ended %d open connection(s) from the internet", n)
+
+    hass.bus.async_listen("user_updated", updated)      # the hub sends it after every change of an account
 
 
 _HOOKED = {"done": False}

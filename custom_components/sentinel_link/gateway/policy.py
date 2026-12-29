@@ -101,6 +101,20 @@ class Member:
     def scoped(self) -> bool:
         return bool(ROLE_DEFS[self.role]["scoped"]) or bool(self.areas is not None or self.deny_entities)
 
+    @property
+    def manages_people(self) -> bool:
+        """May this member make, change or remove accounts and other people's ways to sign in (TEZ-1039)? A new account has no limits, so
+        whoever has limits must not make one: the owner, and support and adults without any limit. Never a child, a guest or the agent."""
+        limited = self.areas is not None or bool(self.deny_entities) or bool(self.deny_commands)
+        return self.role == OWNER or (self.role in (SUPPORT, ADULT) and not limited)
+
+    def may_move_device(self, area_id: str | None) -> bool:
+        """May this member put a device that is now in area_id into another room (TEZ-1040)? Whoever is limited to rooms only when the device's
+        own room is one of theirs: they see a device when they may see one of its values, and moving it would show them all the others."""
+        if self.areas is None and not ROLE_DEFS[self.role].get("needs_areas"):
+            return True
+        return area_id is not None and area_id in (self.areas or ())
+
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"role": self.role}
         if self.areas is not None:
@@ -153,8 +167,23 @@ def resolve_member(members: dict[str, dict[str, Any]], user_id: str, is_owner: b
 
 
 # ------------------------------------------------------------------ scope
-def entity_in_scope(m: Member, entity_id: str, area_id: str | None) -> bool:
-    """Is one entity visible to the member? Pure; area_id is the entity's own area, else its device's."""
+def cameras_of(entity_id: str, device_cameras: Iterable[str], all_cameras: Iterable[str]) -> tuple[str, ...]:
+    """The cameras whose values this entity carries (person counts, motion, "loading"): those on its own device. An entity without a
+    device camera (a template or helper made for one) belongs to the camera with the longest name it starts with:
+    camera.bay -> sensor.bay_status. A camera itself carries only its own."""
+    domain, _, name = entity_id.partition(".")
+    if domain == "camera":
+        return ()
+    own = tuple(device_cameras)
+    if own:
+        return own
+    hit = [c for c in all_cameras if name == (n := c.partition(".")[2]) or name.startswith(n + "_")]
+    return (max(hit, key=len),) if hit else ()
+
+
+def entity_in_scope(m: Member, entity_id: str, area_id: str | None, cameras: Iterable[str] = ()) -> bool:
+    """Is one entity visible to the member? Pure; area_id is the entity's own area, else its device's. cameras: cameras_of() of the
+    entity: a camera taken away from a member takes its values with it (TEZ-1037), unless the entity is given to them by name."""
     if entity_id in m.deny_entities:
         return False
     rd = ROLE_DEFS[m.role]
@@ -166,6 +195,8 @@ def entity_in_scope(m: Member, entity_id: str, area_id: str | None) -> bool:
         return False
     if entity_id in m.entities:
         return True
+    if any(c in m.deny_entities for c in cameras):
+        return False
     if m.areas is not None:
         return area_id is not None and area_id in m.areas
     if rd.get("needs_areas"):

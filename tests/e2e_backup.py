@@ -11,6 +11,11 @@ def ck(n, ok, x=""): res.append(bool(ok)); print(("PASS " if ok else "FAIL ") + 
 async def main():
     async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as adm, aiohttp.ClientSession() as anon:
         r = await adm.post(B + "/portal/login", json={"username": ADMIN, "password": P}, headers=H, ssl=False); ck("admin signs in", r.status == 200, r.status)
+        if (await (await anon.get(B + "/portal/info", ssl=False)).json()).get("addon") is True:      # a hand-built site has no full backup (TEZ-1019)
+            for p in ("/api/backup/list", "/api/backup/schedule", "/portal/fullbackup/x.tar.gz"):
+                for who, s in (("anonymous", anon), ("admin", adm)):
+                    r = await s.get(B + p, ssl=False); ck(f"add-on site, {who}: {p} is not there", r.status == 404, r.status)
+            return
         r = await anon.get(B + "/api/backup/list", ssl=False); ck("anonymous list refused", r.status == 401, r.status)
         r = await anon.get(B + "/portal/fullbackup/x.tar.gz", ssl=False); ck("anonymous download refused", r.status == 401, r.status)
         r = await adm.get(B + "/api/backup/list", ssl=False); d = await r.json()

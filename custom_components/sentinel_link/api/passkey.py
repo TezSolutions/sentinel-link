@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import logging
 import time
+from ipaddress import ip_address
 from typing import Any
 
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
+from homeassistant.util.network import is_local
 
 from . import tokens as tok
 from .auth import AUTH, SITE_ONLY, SITE_ONLY_TEXT, _form, _json_err, _locked, _record, from_internet, site_only
@@ -47,6 +49,17 @@ def end_flow(hass: HomeAssistant, flow: Any) -> bool:
         return False
     hass.auth.login_flow.async_abort(flow.flow_id)
     return True
+
+
+def not_from_here(user: Any, ip: str, outside: bool) -> bool:
+    """A "local only" account away from the site.  After the password the hub's own rule holds, which does not take the tailnet for the site
+    (TEZ-1068): a passkey must not open what the code does not."""
+    if site_only(user, outside):
+        return True
+    try:
+        return bool(user is not None and user.local_only) and not is_local(ip_address(ip))
+    except ValueError:          # the address could not be read
+        return True
 
 
 class PortalPasskeyView(HomeAssistantView):
@@ -83,8 +96,9 @@ class PortalPasskeyView(HomeAssistantView):
                 return gone
             bound, user = "flow:" + flow.flow_id, await hass.auth.async_get_user(flow.user.id)
 
+        refused = site_only(user, outside) if ticket else not_from_here(user, ip, outside)
         if action == "start":
-            opts = None if site_only(user, outside) else await svc.ask("signin", user, address, bound)
+            opts = None if refused else await svc.ask("signin", user, address, bound)
             return web.json_response({"options": opts}, headers=_JSON_HEADERS)
 
         async def check(person: Any) -> bool:
@@ -102,7 +116,7 @@ class PortalPasskeyView(HomeAssistantView):
             end_flow(hass, flow)
             await record("blocked", user)
             return _json_err(403, "inactive", "This account is disabled.")
-        if site_only(user, outside):
+        if refused:
             end_flow(hass, flow)
             await record("blocked", user)
             return _json_err(403, SITE_ONLY, SITE_ONLY_TEXT)

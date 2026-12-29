@@ -5,3 +5,26 @@ hub_mgmt:
 camera:
   - platform: frigate
     cameras: [front_door, kids_room, garage, no_area, birdseye]
+# values made for a camera by hand: no device, no area (TEZ-1037)
+input_boolean:
+  garage_busy:
+  front_door_busy:
+  plain:
+template:
+  - sensor:
+      - name: Garage status
+        state: "{{ states('input_boolean.garage_busy') }}"
+      - name: Front door status
+        state: "{{ states('input_boolean.front_door_busy') }}"
+  - switch:
+      - name: Garage lamp
+        unique_id: t1037_garage
+        turn_on: {action: input_boolean.turn_on, target: {entity_id: input_boolean.garage_busy}}
+        turn_off: {action: input_boolean.turn_off, target: {entity_id: input_boolean.garage_busy}}
+        state: "{{ is_state('input_boolean.garage_busy', 'on') }}"
+      - name: Front door lamp
+        unique_id: t1037_front
+        turn_on: {action: input_boolean.turn_on, target: {entity_id: input_boolean.front_door_busy}}
+        turn_off: {action: input_boolean.turn_off, target: {entity_id: input_boolean.front_door_busy}}
+        state: "{{ is_state('input_boolean.front_door_busy', 'on') }}"
+automation: !include automations.yaml

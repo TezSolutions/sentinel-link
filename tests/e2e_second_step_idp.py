@@ -3,7 +3,8 @@
 
 Run by tests/lab_second_step_idp.sh in a throwaway container: a new hub core on 127.0.0.1:8123, the shipped portal.py on its socket, and a fake
 Google and Apple in this process.  "gina" has two-step sign-in, "nora" has not.  Prints no password, code or token."""
-import asyncio, base64, functools, hashlib, json, re, secrets, ssl, sys, time
+import asyncio, base64, functools, hashlib, itertools, json, re, secrets, ssl, sys, time
+from urllib.parse import unquote, urlsplit
 import aiohttp, jwt, pyotp
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -14,7 +15,8 @@ AUD = {"google": "lab-web.apps.googleusercontent.com", "apple": "in.tezsolutions
 ISS = {"google": "https://accounts.google.com", "apple": "https://appleid.apple.com"}
 KEY = {"google": rsa.generate_private_key(public_exponent=65537, key_size=2048), "apple": ec.generate_private_key(ec.SECP256R1())}
 APP, REDIR = "lab.homesentinel", "in.tezsolutions.homesentinel:/oauth"
-NET, NET2, LAN = "203.0.113.10", "203.0.113.99", "192.168.1.20"
+NET, NET2, LAN, TAIL = "203.0.113.10", "203.0.113.99", "192.168.1.20", "100.101.102.103"
+TOWER = "https://node.controltower.lab.test"
 PW = {n: secrets.token_urlsafe(18) for n in ("owner", "gina", "nora")}
 SUB = {(p, n): f"{p}-{n}-{secrets.token_hex(4)}" for p in AUD for n in ("gina", "nora")}
 R = []
@@ -87,6 +89,19 @@ async def broker():
     await asyncio.start_server(client, "127.0.0.1", 1883)
 
 
+async def camera():
+    """Stands in for the stream server: video without an end for whoever the portal lets through."""
+    async def client(r, w):
+        try:
+            await r.readuntil(b"\r\n\r\n")
+            while True:
+                w.write(b"video" * 100); await w.drain(); await asyncio.sleep(.2)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        w.close()
+    await asyncio.start_server(client, "127.0.0.1", 8554)
+
+
 def mint(p, who, nonce, email=None):
     now = int(time.time())
     c = {"iss": ISS[p], "aud": AUD[p], "sub": SUB[p, who], "iat": now, "exp": now + 600, "nonce": hashlib.sha256(nonce.encode()).hexdigest() if p == "apple" else nonce}
@@ -142,7 +157,7 @@ async def p(b, path, **body):
 
 
 async def main():
-    await idp(); await broker()
+    await idp(); await broker(); await camera()
     async with aiohttp.ClientSession() as s:
         j = functools.partial(fetch, s); t = {"access_token": await new_hub(s)}; H = {"Authorization": "Bearer " + t["access_token"]}
 
@@ -259,7 +274,20 @@ async def main():
                 st, d = await p(b, "/portal/login", username=n, password=PW[n])
                 if d.get("mfa"):
                     st, d = await p(b, "/portal/login/mfa", token=d["token"], code=totp.now())
-                ok(f"{n}, internet: portal, password is refused", st in (401, 403) and not is_in(b), (st, d))
+                ok(f"{n}, internet: portal, password is refused, and it says why", st == 403 and say in str(d) and not is_in(b), (st, d))
+        async with person(TAIL) as b:           # the hub does not take the tailnet for the site network (TEZ-1068)
+            got = []
+            for _ in range(6):                  # a sixth try after five failed ones would get 429
+                st, d = await p(b, "/portal/login", username="gina", password=PW["gina"]); st, d = await p(b, "/portal/login/mfa", token=d.get("token"), code=totp.now()); got.append((st, d.get("code"), say in str(d)))
+            ok("gina, tailnet: password and right code get the right message, six times", got == [(403, "site_only", True)] * 6 and not is_in(b), got)
+            st, d = await p(b, "/portal/login", username="nora", password=PW["nora"]); ok("nora, tailnet: the right password gets the same message", st == 403 and say in str(d) and not is_in(b), (st, d))
+            got = []
+            for _ in range(6):                  # a new sign-in for each code: the hub ends one after three wrong codes
+                st, d = await p(b, "/portal/login", username="gina", password=PW["gina"])
+                if d.get("mfa"):
+                    st, d = await p(b, "/portal/login/mfa", token=d["token"], code=wrong())
+                got.append((st, "code is not right" in str(d)))
+            ok("gina, tailnet: wrong codes are still counted, five and then a pause", got == [(401, True)] * 5 + [(429, False)], got)
         async with person(LAN) as b:
             st, d = await p(b, "/portal/login", username="nora", password=PW["nora"]); ok("nora, site: portal signs in as before", st == 200 and is_in(b), (st, d))
         async with person(LAN) as b:            # password on the site, code from the internet (TEZ-1054)
@@ -290,6 +318,75 @@ async def main():
         svc = (d or {}).get("token", ""); ok("a new service token of that account works on the site", st == 201 and (await me_(svc, LAN))[0] == 200, st)
         ok("and not from the internet", (await me_(svc, NET))[0] == 401)
         await site_only(False); ok("local only off: the session works from the internet again", (await me_(acc, NET))[0] == 200); ok("and so does the service token", (await me_(svc, NET))[0] == 200)
+
+        print("-- connections that are already open when \"local only\" is turned on (TEZ-1060)")
+        live = {}           # (what, where) -> None while it is open, then when it ended
+
+        async def tower(ip):                    # a sign-in on the hub's own page, as the Control Tower screen passes it on
+            h = {"X-Forwarded-For": ip, "Host": urlsplit(TOWER).hostname, "X-Forwarded-Proto": "https"}; c = {"client_id": TOWER + "/"}
+            st, d = await j("POST", HUB + "/auth/login_flow", json={**c, "handler": ["homeassistant", None], "redirect_uri": TOWER + "/?auth_callback=1"}, headers=h); f = f"{HUB}/auth/login_flow/{d.get('flow_id')}"
+            st, d = await j("POST", f, json={**c, "username": "gina", "password": PW["gina"]}, headers=h); st, d = await j("POST", f, json={**c, "code": totp.now()}, headers=h)
+            st, d = await j("POST", HUB + "/auth/token", data={**c, "grant_type": "authorization_code", "code": d.get("result", "")}, headers=h); return d.get("access_token", "")
+
+        async def hub_api(token, ip):
+            return (await j("GET", HUB + "/api/", headers={"Authorization": "Bearer " + token, "X-Forwarded-For": ip}))[0]
+
+        async def link(key, token, ip, path, head="X-Sentinel-Client-IP"):
+            async with s.ws_connect(HUB + path, headers={head: ip}) as ws:
+                await ws.receive_json(); await ws.send_json({"type": "auth", "access_token": token})
+                if (await ws.receive_json())["type"] == "auth_ok":
+                    live[key] = None
+                for n in itertools.count(1):
+                    await ws.send_json({"id": n, "type": "ping"})
+                    if (await ws.receive(timeout=5)).type != aiohttp.WSMsgType.TEXT:
+                        return
+                    await asyncio.sleep(1)
+
+        async def events(key, token, ip):
+            async with s.get(HUB + "/api/sentinel_link/v1/events", headers={"Authorization": "Bearer " + token, "X-Sentinel-Client-IP": ip}) as r:
+                if r.status == 200:
+                    live[key] = None
+                async for _ in r.content.iter_any():
+                    pass
+
+        async def video(key, b):            # as nginx does it: a ticket, the viewer's own source, and from then on no request at all
+            st, d = await p(b, "/portal/vision/live/ticket", camera="camera.front_door", quality="main")
+            async with b.get("http://portal/portal/vision/_live_auth", headers={"X-Original-URI": d["ws"]}) as r:
+                src = unquote(r.headers["X-Vision-Src"])
+            r, w = await asyncio.open_connection(urlsplit(src).hostname, urlsplit(src).port); w.write(f"DESCRIBE {src} RTSP/1.0\r\n\r\n".encode())
+            while await r.read(65536):
+                live[key] = None
+            w.close()
+
+        async def hold(key, conn):
+            try:
+                await conn
+            except aiohttp.ClientConnectionResetError:      # the other side ended it
+                pass
+            except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError, KeyError, TypeError) as e:
+                print(f"     {key}: {type(e).__name__}")
+            live[key] = time.monotonic()
+        async with person(NET) as far, person(LAN) as near:
+            held = []
+            for where, ip, b in (("internet", NET, far), ("site", LAN, near)):
+                st, d = await p(b, "/portal/login", username="gina", password=PW["gina"]); st, d = await p(b, "/portal/login/mfa", token=d["token"], code=totp.now())
+                for what, conn in (("live connection, app session", lambda k: link(k, acc, ip, "/api/sentinel_link/v1/ws")), ("live connection, new service token", lambda k: link(k, svc, ip, "/api/sentinel_link/v1/ws")),
+                                   ("phone connection", lambda k: link(k, acc, ip, gw)), ("event stream", lambda k: events(k, acc, ip)), ("portal live video", lambda k: video(k, b))):
+                    held.append(asyncio.create_task(hold((what, where), conn((what, where)))))
+                await asyncio.sleep(3)      # they run with this ip and b
+            ct = await tower(NET)               # ONE Control Tower session, open in three places; the last one it was used from is on the site
+            for where, ip in (("internet", NET), ("tailnet", TAIL), ("site", LAN)):
+                k = ("Control Tower live connection", where); held.append(asyncio.create_task(hold(k, link(k, ct, ip, "/api/websocket", "X-Forwarded-For")))); await asyncio.sleep(1)
+            ok("six connections from the internet, six on the site and one on the tailnet are open", len(live) == 13 and not any(live.values()), live)
+            await site_only(True); t0 = time.monotonic(); await asyncio.sleep(66)
+            for (what, where), end in list(live.items()):
+                took = None if end is None else round(end - t0)
+                ok(f"{where}: {what} " + ("stays open" if where != "internet" else f"ends within about a minute ({took} s)"), took is None if where != "internet" else took is not None and 0 <= took <= 63, took)
+            ok("the Control Tower session is refused from the internet and still good on the site", [await hub_api(ct, ip) for ip in (NET, LAN)] == [401, 200])
+            ok("site: the portal session goes on", await me(near) == 200)
+            for h_ in held:
+                h_.cancel()
+            await asyncio.gather(*held, return_exceptions=True)
 
         async with person(LAN) as own:
             await p(own, "/portal/login", username="owner", password=PW["owner"]); st, d = await p(own, "/portal/ws", type="hub_mgmt/login_list", limit=200); L = d["result"]

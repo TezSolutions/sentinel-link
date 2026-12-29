@@ -87,7 +87,7 @@ async def main():
         finally:
             for uid in made:
                 await A(type="hub_mgmt/user_remove", user_id=uid)
-            left = [x["username"] for x in (await A(type="hub_mgmt/users_list"))["result"]["users"] if x["username"].startswith("e2esetup")]
+            left = [x["username"] for x in (await A(type="hub_mgmt/users_list"))["result"]["users"] if (x["username"] or "").startswith("e2esetup")]
             ck("throwaway users removed", not left, left)
     print(f"{sum(res)}/{len(res)} passed")
     sys.exit(0 if all(res) else 1)

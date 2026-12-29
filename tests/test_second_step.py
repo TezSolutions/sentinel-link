@@ -80,7 +80,7 @@ def mods():
     sys.modules[sl].passkey_page = out.pk = _load(f"{sl}.passkey_page", CC / "sentinel_link/api/passkey_page.py")
     _mod(f"{sl}.core", API_DATA="sentinel_link_api", ApiState=object)
     _mod(f"{sl}.openapi", BASE="/api/sentinel_link/v1")
-    _mod(f"{sl}.views", _JSON_HEADERS={}, _Base=object, _api=lambda hass: hass.data["st"], _bearer=None,
+    _mod(f"{sl}.views", _JSON_HEADERS={}, _Base=object, _api=lambda hass: hass.data["st"], _bearer=None, note_phone_refused=None,
          _err=lambda status, code, message, **k: web.json_response({"error": {"code": code, "message": message}}, status=status))
     out.auth = _load(f"{sl}.auth", CC / "sentinel_link/api/auth.py")
     yield out
@@ -153,6 +153,7 @@ class Hub:
     def __init__(self, mods, hooked=True):
         self.mods, self.flows, self.n, self.records, self.codes = mods, {}, 0, [], []
         self.remote = LAN                  # what the hub made of the connection (its trusted proxies already applied)
+        self.blocked = {}                  # username -> why the hub core refuses this account, asked after the last step
         self.app = web.Application(middlewares=[self._remote])
         self.app.router.add_post("/auth/login_flow", self.start)
         self.app.router.add_post("/auth/login_flow/{flow_id}", self.step)
@@ -192,12 +193,15 @@ class Hub:
         if fl["step"] == "init":
             if d.get("password") != "right":
                 return web.json_response({**form, "errors": {"base": "invalid_auth"}})
+            fl["user"] = d["username"]
             if d["username"] == "tina":
                 fl["step"] = "mfa"
                 return web.json_response({**form, "step_id": "mfa"})
         elif d.get("code") != "123456":
             return web.json_response({**form, "errors": {"base": "invalid_code"}})
         del self.flows[fid]
+        if fl["user"] in self.blocked:
+            return web.json_response({"message": "Login blocked: " + self.blocked[fl["user"]]}, status=403)
         self.codes.append(f"code-{fid}")
         return web.json_response({"type": "create_entry", "flow_id": fid, "result": self.codes[-1]})
 
@@ -311,6 +315,45 @@ def test_sessions_made_while_the_hub_was_starting_are_ended(mods):
                                                             async_remove_refresh_token=lambda r: gone.append(r.name)))
     assert asyncio.run(mods.svc.end_start_gap_sessions(hass, types.SimpleNamespace(record=record))) == 1
     assert gone == ["gap"] and rec == [("nora", "needs_2fa", INTERNET)]
+
+
+class OpenSocket:
+    """What the hub keeps per open connection: its address, and a bound method that closes it."""
+
+    def __init__(self, auth, rt, remote):
+        self.remote, self.open = remote, True
+        auth._revoke_callbacks.setdefault(rt.id, set()).add(self.async_auth_revoked)
+
+    def async_auth_revoked(self):
+        self.open = False
+
+
+def test_hub_connections_from_the_internet_end_when_the_account_becomes_local_only(mods):
+    """TEZ-1068: judged per connection; one session is open on the site and outside at the same time.  No session is removed."""
+    rt = lambda i, ip=LAN: types.SimpleNamespace(id=i, last_used_ip=ip)  # noqa: E731
+    phone, idle, other = rt("phone"), rt("idle", INTERNET), rt("other", INTERNET)
+    ivan = types.SimpleNamespace(id="ivan", local_only=False, refresh_tokens={r.id: r for r in (phone, idle)})
+    nora = types.SimpleNamespace(id="nora", local_only=False, refresh_tokens={"other": other})
+    removed, heard = [], {}
+
+    async def get_user(uid):
+        return {"ivan": ivan, "nora": nora}.get(uid)
+    auth = types.SimpleNamespace(_revoke_callbacks={}, async_get_user=get_user, async_remove_refresh_token=lambda r: removed.append(r.id))
+    hass = types.SimpleNamespace(auth=auth, bus=types.SimpleNamespace(async_listen=heard.__setitem__))
+    mods.svc.watch_local_only(hass)
+    far, site, tailnet, portal, unknown = (OpenSocket(auth, phone, a) for a in (INTERNET, LAN, TAILNET, "172.18.0.5", None))
+    noras = OpenSocket(auth, other, INTERNET)
+    changed = lambda uid: asyncio.run(heard["user_updated"](types.SimpleNamespace(data={"user_id": uid})))  # noqa: E731
+    changed("ivan"); changed("gone")            # another change of the account
+    assert all(c.open for c in (far, site, tailnet, portal, unknown, noras))
+    ivan.local_only = True
+    changed("nora"); assert far.open
+    changed("ivan")
+    assert not far.open and not unknown.open and all(c.open for c in (site, tailnet, portal, noras)) and removed == []
+    del auth._revoke_callbacks                  # a later hub without them: by session, as the next best thing
+    assert mods.svc.end_internet_connections(hass, ivan) == 1 and removed == ["idle"]
+    src = (CC / "hub_mgmt/__init__.py").read_text()
+    assert "\n    watch_local_only(hass)\n" in src
 
 
 # ------------------------------------------------------------------ Sentinel Link pages
@@ -480,8 +523,72 @@ def test_new_service_tokens_follow_the_account_and_older_ones_do_not(mods):
     assert not t.follows_site_rule(book.authenticate(secret))
     assert t.follows_site_rule(book.authenticate(book.issue_session("ivan", "app")["access_token"]))
     assert not t.follows_site_rule(book.authenticate(book.issue_relay("ivan", "viewer")))
-    src = (CC / "sentinel_link/api/core.py").read_text()
-    assert re.search(r"if tok\.follows_site_rule\(rec\):.*?if site_only\(user, _outside\(request\)\):\s+return None", src, re.S)
+
+
+@pytest.fixture
+def core(mods, monkeypatch):
+    """The real api/core.py on the same stand-ins."""
+    sl = "custom_components.sentinel_link.api"
+    for n, attrs in {"homeassistant.const": {"EVENT_STATE_CHANGED": "state_changed"}, "homeassistant.helpers.device_registry": {}, "homeassistant.helpers.entity_registry": {},
+                     "homeassistant.helpers.event": {"async_track_time_interval": None}, f"{sl}.commands": {}, f"{sl}.netaddr": {},
+                     f"{sl}.cloud": {"CloudChannel": lambda st: types.SimpleNamespace(check_admin=lambda: asyncio.sleep(0), stop=lambda: None)}}.items():
+        m = types.ModuleType(n)
+        m.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, n, m)
+        monkeypatch.setattr(sys.modules[n.rpartition(".")[0]], n.rpartition(".")[2], m, raising=False)
+    for n in ("Event", "State"):
+        monkeypatch.setattr(sys.modules["homeassistant.core"], n, object, raising=False)
+    monkeypatch.setattr(sys.modules[f"{sl}.rbac"], "default_exposure", dict, raising=False)
+    monkeypatch.setitem(sys.modules, f"{sl}.core_under_test", None)
+    return _load(f"{sl}.core_under_test", CC / "sentinel_link/api/core.py")
+
+
+def test_link_open_connections_end_when_the_account_becomes_local_only(mods, core, monkeypatch):
+    """TEZ-1060: the minute check ends what came from the internet; the site, the tailnet and service tokens from before the rule stay."""
+    ivan = types.SimpleNamespace(id="ivan", name="Ivan", is_active=True, system_generated=False, local_only=False)
+    nora = types.SimpleNamespace(id="nora", name="Nora", is_active=True, system_generated=False, local_only=False)
+
+    async def users():
+        return [ivan, nora]
+
+    async def user(uid):
+        return {"ivan": ivan, "nora": nora}.get(uid)
+    st = core.ApiState(types.SimpleNamespace(data={}, auth=types.SimpleNamespace(async_get_users=users, async_get_user=user)), "e", True, "n", "1")
+    monkeypatch.setattr(st, "persist", lambda: None)
+    monkeypatch.setattr(st, "role_for", lambda *_: "viewer")
+    st.book.clients["app"] = {"client_id": "app", "name": "App", "redirect_uris": ["app://cb"]}
+    session = st.book.issue_session("ivan", "app")["access_token"]
+    ivans, noras = st.book.authenticate(session), st.book.authenticate(st.book.issue_session("nora", "app")["access_token"])
+    (new, new_secret), (old, old_secret) = (st.book.create_long_lived("ivan", n, max_role="viewer") for n in ("new", "old"))
+    del old["site_rule"]
+    ended = []
+
+    def visit(addr):
+        return types.SimpleNamespace(remote="127.0.0.1", headers={"X-Sentinel-Client-IP": addr})
+
+    def join(name, who, rec, addr):
+        return st.add_connection(who, rec, visit(addr), lambda: ended.append(name))
+    for name, who, rec, addr in (("app", ivan, ivans, INTERNET), ("new token", ivan, new, INTERNET), ("old token", ivan, old, INTERNET), ("app, site", ivan, ivans, LAN),
+                                  ("app, tailnet", ivan, ivans, TAILNET), ("new token, site", ivan, new, LAN), ("nora", nora, noras, INTERNET)):
+        join(name, who, rec, addr)
+    st.remove_connection(join("left", ivan, ivans, INTERNET))
+    asyncio.run(st._sweep())
+    assert ended == [] and len(st.connections) == 7
+    ivan.local_only = True
+    asyncio.run(st._sweep()); asyncio.run(st._sweep())
+    assert ended == ["app", "new token"]            # once each
+    for secret, outside_ok in ((session, False), (new_secret, False), (old_secret, True)):       # and new requests follow the same rule
+        assert bool(asyncio.run(st.authenticate(secret, visit(INTERNET)))) is outside_ok and asyncio.run(st.authenticate(secret, visit(LAN)))
+    st.close_tokens(st.book.revoke(old["id"]))      # revoking still ends a connection at once, wherever it is
+    assert ended[2:] == ["old token"]
+    nora.is_active = False
+    asyncio.run(st._sweep())
+    assert ended[3:] == ["nora"]
+    st.book.access[ivans["id"]]["expires"] = 0      # and so does the end of the token, on the site too
+    asyncio.run(st._sweep())
+    assert ended[4:] == ["app, site", "app, tailnet"] and [c["rec"] for c in st.connections.values()] == [new]
+    st.async_stop()
+    assert ended[6:] == ["new token, site"] and not st.connections
 
 
 def test_every_place_that_takes_a_link_token_passes_the_request():
@@ -727,6 +834,43 @@ def test_portal_login(mods, ip, user, want, hooked):
         assert j == {"error": mods.addr.REFUSED_TEXT, "code": "needs_2fa"}
     if want == 200:
         assert j["mfa"] is True
+
+
+@needs_stack
+@pytest.mark.parametrize("ip", [TAILNET, INTERNET])
+@pytest.mark.parametrize("why,want", [("User cannot authenticate remotely", "site_only"), ("User is local only", "site_only"), ("User is not active", None)])
+def test_portal_says_why_the_hub_refused_an_account(mods, ip, why, want):
+    """TEZ-1068: password and code are right and the hub refuses the account: the right message, and no failed try.  A wrong code still counts."""
+    p = _load("portal_under_test", STACK / "portal/portal.py")
+
+    async def go():
+        hub = Hub(mods)
+        hub.blocked = {"tina": why, "nora": why}
+        async with TestServer(hub.app) as srv, aiohttp.ClientSession() as http:
+            p.HA = f"http://127.0.0.1:{srv.port}"
+            app = web.Application()
+            app["http"] = http
+            app.router.add_post("/portal/login", p.h_login)
+            app.router.add_post("/portal/login/mfa", p.h_login_mfa)
+            async with TestClient(TestServer(app)) as c:
+                async def post(path, **body):
+                    r = await c.post(path, json=body, headers={"X-Requested-With": "portal", "X-Real-IP": ip})
+                    assert not r.cookies
+                    return r.status, await r.json()
+
+                async def sign_in(code):
+                    st, j = await post("/portal/login", username="tina", password="right")
+                    return *await post("/portal/login/mfa", token=j["token"], code=code), j["token"]
+                for _ in range(12):             # more than any limit
+                    st, j, token = await sign_in("123456")
+                    assert st == 403 and j.get("code") == want and j["restart"] is True and "code is not right" not in j["error"]
+                    assert (j["error"] == p.SITE_ONLY_TEXT) is (want == "site_only") and token not in p.MFA_PENDING
+                st, j = await post("/portal/login", username="nora", password="right")
+                assert (st, j["error"]) == (403, p.SITE_ONLY_TEXT if want else j["error"]) and "does not support" not in j["error"]
+                assert not p.FAILS
+                st, j, token = await sign_in("000000")
+                assert (st, j["error"]) == (401, "That code is not right.") and token in p.MFA_PENDING and p.FAILS
+    asyncio.run(go())
 
 
 @needs_stack

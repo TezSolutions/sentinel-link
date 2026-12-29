@@ -23,7 +23,6 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -99,23 +98,6 @@ async def async_setup_entry(
             entities.append(
                 SentinelTempSensor(coordinator, node_id, label, entry.entry_id)
             )
-        # Geolocation and public IP sensors (ip2location.io, fetched once on boot): only with the owner's
-        # consent (CONF_GEOIP_LOOKUP, off by default; TEZ-640 G1 decision 5). The options flow reloads the entry.
-        if coordinator.geoip_enabled:
-            entities.append(
-                SentinelGeoipSensor(coordinator, node_id, entry.entry_id)
-            )
-            entities.append(
-                SentinelPublicIpSensor(coordinator, node_id, entry.entry_id)
-            )
-        else:
-            # Consent withdrawn (or never given): drop entities left from an earlier consent, so no stale
-            # location or public IP stays in the entity registry.
-            ent_reg = er.async_get(hass)
-            for key in ("geoip", "public_ip"):
-                ent_id = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{DOMAIN}_{entry.entry_id}_{key}")
-                if ent_id:
-                    ent_reg.async_remove(ent_id)
         # Next scheduled reboot sensor
         entities.append(
             SentinelNextRebootSensor(coordinator, cfg, node_id, entry.entry_id)
@@ -446,107 +428,6 @@ class SentinelUptimeSensor(_SystemSensorBase):
         if self.coordinator.data is None:
             return None
         return self.coordinator.data.get("uptime")
-
-
-# ---------------------------------------------------------------------------
-# Geolocation sensor (ip2location.io — once on boot)
-# ---------------------------------------------------------------------------
-
-class SentinelGeoipSensor(_SystemSensorBase):
-    """Geolocation sensor — shows city/country with rich attributes.
-
-    Fetched once from ip2location.io on first coordinator refresh and
-    cached for the life of the integration. State format:
-    ``City, Country``. Attributes carry the full response.
-    """
-
-    def __init__(
-        self, coordinator: SentinelCoordinator, node_id: str, entry_id: str
-    ) -> None:
-        super().__init__(coordinator, node_id, entry_id)
-        self.entity_description = SensorEntityDescription(
-            key="geoip",
-            name="Geolocation",
-            icon="mdi:map-marker",
-        )
-
-    @property
-    def unique_id(self) -> str:
-        return f"{DOMAIN}_{self._entry_id}_geoip"
-
-    @property
-    def name(self) -> str:
-        return "Sentinel IP Geolocation"
-
-    @property
-    def native_value(self) -> str | None:
-        if self.coordinator.data is None:
-            return None
-        geoip = self.coordinator.data.get("geoip")
-        if not geoip:
-            return None
-        city = geoip.get("city_name", "?")
-        country = geoip.get("country_name", "?")
-        return f"{city}, {country}"
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        if self.coordinator.data is None:
-            return {}
-        geoip = self.coordinator.data.get("geoip", {})
-        return {
-            "ip": geoip.get("ip"),
-            "country_code": geoip.get("country_code"),
-            "country_name": geoip.get("country_name"),
-            "region_name": geoip.get("region_name"),
-            "city_name": geoip.get("city_name"),
-            "latitude": geoip.get("latitude"),
-            "longitude": geoip.get("longitude"),
-            "zip_code": geoip.get("zip_code"),
-            "time_zone": geoip.get("time_zone"),
-            "asn": geoip.get("asn"),
-            "as": geoip.get("as"),
-            "isp": geoip.get("isp"),
-            "domain": geoip.get("domain"),
-        }
-
-
-# ---------------------------------------------------------------------------
-# Public IP sensor (from same ip2location geoip lookup)
-# ---------------------------------------------------------------------------
-
-class SentinelPublicIpSensor(_SystemSensorBase):
-    """Public IP sensor — shows the node's public IPv4 address.
-
-    Fetched once from ip2location.io as part of the geoip lookup.
-    """
-
-    def __init__(
-        self, coordinator: SentinelCoordinator, node_id: str, entry_id: str
-    ) -> None:
-        super().__init__(coordinator, node_id, entry_id)
-        self.entity_description = SensorEntityDescription(
-            key="public_ip",
-            name="Public IP",
-            icon="mdi:ip-network",
-        )
-
-    @property
-    def unique_id(self) -> str:
-        return f"{DOMAIN}_{self._entry_id}_public_ip"
-
-    @property
-    def name(self) -> str:
-        return "Sentinel Public IP"
-
-    @property
-    def native_value(self) -> str | None:
-        if self.coordinator.data is None:
-            return None
-        geoip = self.coordinator.data.get("geoip")
-        if not geoip:
-            return None
-        return geoip.get("ip")
 
 
 # ---------------------------------------------------------------------------

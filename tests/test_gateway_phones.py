@@ -20,8 +20,8 @@ QR = ("in.tezsolutions.homesentinel://pair?id=mz6pe8&h=192.168.1.20&p=443"
 
 
 class U:
-    def __init__(self, active=True, system=False):
-        self.is_active, self.system_generated = active, system
+    def __init__(self, active=True, system=False, admin=False):
+        self.is_active, self.system_generated, self.is_admin = active, system, admin
 
 
 class M:
@@ -68,6 +68,16 @@ def test_invite_targets():
     assert phones.invite_target_error(M("adult"), U(system=True))
 
 
+def test_only_an_administrator_invites_an_administrator():
+    """The code signs in as its person: a home owner's account must not become the administrator's (TEZ-1066)."""
+    adm, home = U(admin=True), U()
+    assert phones.invite_target_error(M("owner"), adm, home) == "only an administrator can add a phone for an administrator"
+    assert phones.invite_target_error(M("owner"), adm, adm) is None
+    assert phones.invite_target_error(M("owner"), home, home) is None and phones.invite_target_error(M("adult"), home, adm) is None
+    src = (GW / "phones.py").read_text() + (GW.parents[1] / "hub_mgmt/phones.py").read_text()
+    assert "target) if target else None, target, by)" in src and "invite_target_error(m, u, connection.user)" in src      # both doors and the page's list ask it
+
+
 def test_session_proof_same_vector_as_the_app():
     key = base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode()
     token = "sla_0011223344aa." + "test-access-value"
@@ -102,3 +112,13 @@ def test_remote_host_file(tmp_path):
     f.write_bytes(b"\xff\xfe")
     assert phones.read_remote_host(str(f)) is None
     assert "&r=villa.home.tezsolutions.in&c=" in phones.pair_qr("a", "h", 443, PIN, remote="villa.home.tezsolutions.in", code="q")
+
+
+def test_portal_mark_same_vector_as_the_app():
+    # Home Sentinel PortalTest.clientMarks
+    assert phones.portal_mark("ab" * 32) == "5f466b01a3a9ba71f90e68478aaa3092"
+    assert phones.portal_mark("ab" * 32) != phones.portal_mark("ac" * 32)
+
+
+def test_the_token_book_knows_the_app_by_its_client_id():
+    assert T.PHONE_CLIENT_ID == phones.HS_CLIENT_ID

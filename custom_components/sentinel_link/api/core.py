@@ -60,8 +60,10 @@ class ApiState:
         self.group_roles: dict[str, str] = {}
         self.default_role: str | None = None
         self.audit: deque[dict[str, Any]] = deque(maxlen=AUDIT_MAX)
-        # token -> (user_id, role_fn, send_fn, filters)
+        # who gets state events: id -> user, send, filters
         self.subscribers: dict[int, dict[str, Any]] = {}
+        # every signed-in live connection (Link WebSocket, subscribed or not, and /events), so it can be ended: id -> user_id, rec, outside, close
+        self.connections: dict[int, dict[str, Any]] = {}
         self._next_sub = 1
         self._unsub_bus: Callable[[], None] | None = None
         self.skip_reload = False  # set when an option change must not reload the entry
@@ -108,11 +110,7 @@ class ApiState:
         if getattr(self, "_unsub_users", None):
             self._unsub_users()
             self._unsub_users = None
-        for sub in list(self.subscribers.values()):
-            try:
-                sub["close"]()
-            except Exception:  # noqa: BLE001
-                pass
+        self.end_connections()
         self.subscribers.clear()
 
     @callback
@@ -166,6 +164,25 @@ class ApiState:
         gs = self.hass.data.get("sentinel_link_gateway")
         return gs is not None and gs.member_for(user) is not None
 
+    def manages_people(self, user: Any) -> bool:
+        """On top of the admin role: may this person touch OTHER people's sign-in links and tokens? The hub's own rule for managing users
+        (hub_mgmt, TEZ-1039), so an administrator with household limits is refused here as in /users."""
+        api = (self.hass.data.get("hub_mgmt") or {}).get("user_api")
+        if hasattr(api, "may_manage"):
+            return api.may_manage(user)
+        gs = self.hass.data.get("sentinel_link_gateway")      # a hub without (or with an older) hub_mgmt
+        if gs is None or getattr(user, "is_owner", False):
+            return True
+        m = gs.member_for(user)
+        return m is not None and m.manages_people
+
+    def history_role(self, svc: Any, user: Any) -> str:
+        """The hub role to read the sign-in history and its settings with: household limits included (LoginService.reader_role, TEZ-1040)."""
+        if hasattr(svc, "reader_role"):
+            return svc.reader_role(user)
+        role = svc.role_of(user)                              # an older hub_mgmt
+        return role if role == "superadmin" or self.manages_people(user) else "limited"
+
     # ------------------------------------------------------------------ Link credentials
     async def authenticate(self, token: str, request: Any) -> tuple[Any, dict[str, Any], str | None] | None:
         """Validate a Link bearer token -> (hub user, token record, effective role). Users and roles are read
@@ -180,11 +197,16 @@ class ApiState:
             self.close_tokens(self.book.revoke_user(rec["user_id"]))
             self.persist()
             return None
-        if tok.follows_site_rule(rec):
-            from .auth import _outside, site_only
-            if site_only(user, _outside(request)):
-                return None
+        from .auth import _outside
+        if self.site_rule_refuses(user, rec, _outside(request)):
+            return None
         return user, rec, self.role_for(user, rec.get("max_role"))
+
+    @staticmethod
+    def site_rule_refuses(user: Any, rec: dict[str, Any], outside: bool) -> bool:
+        """The one rule for new requests and for connections that are already open (TEZ-1060)."""
+        from .auth import site_only
+        return tok.follows_site_rule(rec) and site_only(user, outside)
 
     @callback
     def persist(self) -> None:
@@ -193,7 +215,7 @@ class ApiState:
 
     @callback
     def close_tokens(self, token_ids: list[str]) -> None:
-        """Drop live streams that were opened with any of these (now revoked) tokens."""
+        """End live connections that were opened with any of these (now revoked) tokens."""
         ids = set(token_ids)
         if not ids:
             return
@@ -202,16 +224,21 @@ class ApiState:
                 listener(list(ids))
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("token listener failed")
-        for sid, sub in list(self.subscribers.items()):
-            if sub.get("token_id") in ids:
-                try:
-                    sub["close"]()
-                except Exception:  # noqa: BLE001
-                    pass
-                self.subscribers.pop(sid, None)
+        self.end_connections(lambda c: c["rec"]["id"] in ids)
+
+    async def _end_idle_phones(self) -> None:
+        """A phone nobody used for 90 days is signed out (TEZ-1016). It stays in the list of phones until somebody removes it
+        or its person signs in on it again; the portal session opened in its app ends too."""
+        gs = self.hass.data.get("sentinel_link_gateway")
+        for rec in self.book.idle_phones():
+            self.close_tokens(self.book.revoke(rec["id"]))
+            if gs is not None:
+                await gs.phone_expired(rec["id"], rec["user_id"])
 
     async def _sweep(self, _now: Any = None) -> None:
-        """Every minute: expire tokens, revoke those of removed/disabled users, close their streams, flush to disk."""
+        """Every minute: expire tokens, revoke those of removed/disabled users, end their connections and those from the internet of an account
+        that is "local only" by now (TEZ-1060), flush to disk."""
+        await self._end_idle_phones()
         self.book.purge()
         gone, self.book.expired = self.book.expired, []
         try:
@@ -229,7 +256,8 @@ class ApiState:
             if u is None or not u.is_active:
                 self.close_tokens(self.book.revoke_user(uid))
         live = set(self.book.tokens) | set(self.book.access)
-        self.close_tokens([s["token_id"] for s in self.subscribers.values() if s.get("token_id") and s["token_id"] not in live])
+        self.close_tokens([c["rec"]["id"] for c in self.connections.values() if c["rec"]["id"] not in live])
+        self.end_connections(lambda c: self.site_rule_refuses(users.get(c["user_id"]), c["rec"], c["outside"]))
         for t in [t for t, p in self.pending.items() if p["exp"] < time.time()]:
             self.pending.pop(t, None)
         if self.book.dirty:
@@ -252,8 +280,20 @@ class ApiState:
             platform=ent.platform or "",
         )
 
-    def can(self, cfg: rbac.RbacConfig, role: str | None, entity_id: str, action: str) -> bool:
-        return cfg.can(role, self.entity_ctx(entity_id), action)
+    def household_ok(self, user: Any) -> Any:
+        """entity_id -> bool: the owner's household limits (gateway v2: areas, hidden entities) hold on this API too (TEZ-1037). A user
+        without an assignment has none: their API role and the exposure settings decide alone, as before."""
+        gs = self.hass.data.get("sentinel_link_gateway")
+        if gs is None or (user.id not in gs.members and user.id not in gs.invalid_members):
+            return lambda _eid: True
+        m = gs.member_for(user)
+        if m is None or user.id in gs.invalid_members:
+            return lambda _eid: False
+        from ..gateway.session import Scope
+        return Scope(self.hass, m).ok
+
+    def can(self, cfg: rbac.RbacConfig, role: str | None, entity_id: str, action: str, user: Any) -> bool:
+        return cfg.can(role, self.entity_ctx(entity_id), action) and self.household_ok(user)(entity_id)
 
     # ------------------------------------------------------------- serialise
     def serialize(self, state: State, cfg: rbac.RbacConfig | None = None, role: str | None = None) -> dict[str, Any]:
@@ -283,7 +323,8 @@ class ApiState:
         role = self.role_for(user, cap)
         if role is None:
             return cfg, role, []
-        states = [s for s in self.hass.states.async_all() if cfg.can(role, self.entity_ctx(s.entity_id), rbac.READ)]
+        ok = self.household_ok(user)
+        states = [s for s in self.hass.states.async_all() if cfg.can(role, self.entity_ctx(s.entity_id), rbac.READ) and ok(s.entity_id)]
         return cfg, role, states
 
     # ---------------------------------------------------------------- audit
@@ -304,14 +345,32 @@ class ApiState:
         self._schedule_save()
 
     # ------------------------------------------------------------- realtime
-    def add_subscriber(self, user: Any, send: Callable[[dict[str, Any]], None], close: Callable[[], None],
-                       domains: set[str] | None = None, entity_ids: set[str] | None = None,
-                       token_id: str | None = None, cap: str | None = None) -> int:
+    def add_connection(self, user: Any, rec: dict[str, Any], request: Any, close: Callable[[], None]) -> int:
+        """Remember a signed-in live connection and where it came from.  ``close`` must end it for good."""
+        from .auth import _outside
+        cid = self._next_sub
+        self._next_sub += 1
+        self.connections[cid] = {"user_id": user.id, "rec": rec, "outside": _outside(request), "close": close}
+        return cid
+
+    def remove_connection(self, cid: int) -> None:
+        self.connections.pop(cid, None)
+
+    @callback
+    def end_connections(self, which: Callable[[dict[str, Any]], bool] = lambda _c: True) -> None:
+        for cid, c in list(self.connections.items()):
+            if which(c):
+                self.connections.pop(cid, None)
+                try:
+                    c["close"]()
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("closing a live connection failed", exc_info=True)
+
+    def add_subscriber(self, user: Any, send: Callable[[dict[str, Any]], None],
+                       domains: set[str] | None = None, entity_ids: set[str] | None = None, cap: str | None = None) -> int:
         sid = self._next_sub
         self._next_sub += 1
-        self.subscribers[sid] = {"user": user, "send": send, "close": close,
-                                 "domains": domains or set(), "entity_ids": entity_ids or set(),
-                                 "token_id": token_id, "cap": cap}
+        self.subscribers[sid] = {"user": user, "send": send, "domains": domains or set(), "entity_ids": entity_ids or set(), "cap": cap}
         return sid
 
     def remove_subscriber(self, sid: int) -> None:
@@ -340,7 +399,7 @@ class ApiState:
             key = (user.id, sub.get("cap"))
             if key not in by_user:
                 role = self.role_for(user, sub.get("cap"))
-                by_user[key] = (role, cfg.can(role, ctx, rbac.READ))
+                by_user[key] = (role, cfg.can(role, ctx, rbac.READ) and self.household_ok(user)(entity_id))
             role, visible = by_user[key]
             if not visible:
                 continue
@@ -373,7 +432,7 @@ class ApiState:
     @callback
     def _on_login(self, event: Event) -> None:
         """Sign-in history -> realtime `login` event (and `login_alert` when it triggers an alert), each subscriber getting only what
-        they may read: homeowner/admin/vendor see everybody's, everyone else only their own.  Passwords/tokens are never in an entry."""
+        they may read: homeowner/admin/vendor see everybody's, everyone else and whoever has household limits only their own.  Passwords/tokens are never in an entry."""
         if not self.enabled or not self.subscribers:
             return
         svc = (self.hass.data.get("hub_mgmt") or {}).get("logins")
@@ -385,7 +444,7 @@ class ApiState:
         for sub in list(self.subscribers.values()):
             try:
                 u = sub["user"]
-                hub_role = svc.role_of(u)
+                hub_role = self.history_role(svc, u)
                 link_role = self.role_for(u, sub.get("cap"))
                 if not svc.log.visible(e, u.id, hub_role, link_role):
                     continue

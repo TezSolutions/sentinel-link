@@ -38,7 +38,7 @@ def test_installer_cannot_touch_users_system_or_debug():
 
 
 def test_homeowner_scope():
-    assert CAPS["homeowner"] == {"users", "entities", "areas", "scenes", "profile", "logins", "vision"}
+    assert CAPS["homeowner"] == {"users", "entities", "areas", "scenes", "profile", "logins", "vision", "phones"}
     assert not ({"devices", "integrations", "system", "debug", "infra"} & CAPS["homeowner"])
 
 
@@ -62,7 +62,7 @@ def test_vendor_account_hidden_from_other_admins():
 
 
 def test_whoami_reports_caps():
-    assert '"caps": sorted(CAPS.get(' in SRC
+    assert '"caps": sorted(_caps_of(' in SRC
 
 
 def test_every_portal_role_has_the_sign_in_history_capability():
@@ -130,3 +130,7 @@ def test_p3_automate_cap_split():   # TEZ-670 plan rev 1 section 3.3, D-P3-2 / D
 def test_vision_cap_every_portal_role():
     # which cameras and which rights come from hub_mgmt/vision_scope; the cap only lets the command run (TEZ-660)
     assert sorted(r for r, c in CAPS.items() if "vision" in c) == ["admin", "homeowner", "installer", "superadmin"]
+
+
+def test_phones_are_for_the_home_owner_and_administrators():
+    assert sorted(r for r, c in CAPS.items() if "phones" in c) == ["admin", "homeowner", "superadmin"]

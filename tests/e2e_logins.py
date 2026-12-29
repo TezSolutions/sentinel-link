@@ -107,7 +107,8 @@ async def main():
             ok("hub door success recorded", find(username="e2elginst", door="hub", outcome="success"), mine[:5])
             ok("hub door wrong password recorded", find(username="e2elginst", door="hub", outcome="wrong_password"), mine[:6])
             ok("unknown account recorded without the typed name", any(e["outcome"] == "wrong_password" and e["username"] is None for e in rows) and not any("e2elg-nobody" in json.dumps(e) for e in rows))
-            ok("entries carry address and short device", all(e.get("ip") for e in mine if e["kind"] == "signin") and all(len(e.get("device", "")) <= 60 for e in mine), mine[:2])
+            # sign-ins only: "token added" from an earlier run of this suite has no address
+            ok("entries carry address and short device", all(e.get("ip") for e in mine if e.get("kind", "signin") == "signin") and all(len(e.get("device", "")) <= 60 for e in mine), mine[:2])
             bridge = [e["ip"] for e in find(door="portal") if (e["ip"] or "").startswith("172.")]
             if bridge:   # Docker's userland proxy hides LAN/VPN source addresses from the portal; only Caddy-forwarded visitors keep theirs
                 print("WARN portal sign-ins from LAN/VPN show the Docker bridge address", bridge[:1])

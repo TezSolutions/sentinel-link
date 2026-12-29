@@ -38,7 +38,7 @@ def jar():
 async def post(s, path, body=None):
     for _ in range(14):
         r = await s.post(B + path, json=body, headers=H, ssl=False)
-        if r.status == 429 and r.content_type != "application/json":
+        if r.status in (429, 503) and r.content_type != "application/json":      # the web server's own limits
             await asyncio.sleep(5); continue
         try:
             return r.status, await r.json()

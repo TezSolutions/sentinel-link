@@ -9,7 +9,7 @@ import asyncio, base64, functools, hashlib, html, json, re, secrets, sys, time
 import aiohttp, pyotp
 sys.path[:0] = ["/r/tests", "/r/tools/tez_passkey"]
 import e2e_second_step_idp as lab
-from e2e_second_step_idp import APP, AUTH, CID, HUB, LAN, PW, REDIR, fetch, ok, p, person
+from e2e_second_step_idp import APP, AUTH, CID, HUB, LAN, PW, REDIR, TAIL, fetch, ok, p, person
 from soft_key import SoftKey
 
 RP, OTHER = "lab.portal.tezsolutions.in", "other.portal.tezsolutions.in"
@@ -185,12 +185,25 @@ async def ravi(owner):
     a = SoftKey(); await with_key("ravi", a, "203.0.113.60")
     async with person("203.0.113.26") as b:         # removed or disabled while the question is open
         st, d = await first(b, "ravi"); st, x = await ws(owner, "user_set_active", user_id=IDS["ravi"], active=False); ok("owner disables ravi", x.get("ok"), x)
-        st, x = await p(b, "/portal/login/mfa", token=d["token"], passkey=a.get(d["passkey"])); ok("disabled account: the passkey is refused", st == 401 and x.get("restart") and "Cookie" not in b.headers, (st, x))
+        st, x = await p(b, "/portal/login/mfa", token=d["token"], passkey=a.get(d["passkey"])); ok("disabled account: the passkey is refused", st == 403 and x.get("code") == "inactive" and x.get("restart") and "Cookie" not in b.headers, (st, x))
         await ws(owner, "user_set_active", user_id=IDS["ravi"], active=True)
     async with person(LAN) as b, aiohttp.ClientSession() as s:      # password at the site, passkey from the internet, and the account becomes local only
         st, d = await first(b, "ravi"); await hub_ws(s, "config/auth/update", user_id=IDS["ravi"], local_only=True); b.headers["X-Real-IP"] = "203.0.113.27"
-        st, x = await p(b, "/portal/login/mfa", token=d["token"], passkey=a.get(d["passkey"])); ok("local-only account from the internet: the passkey is refused", st == 401 and "site network" in str(x) and "Cookie" not in b.headers, (st, x))
+        st, x = await p(b, "/portal/login/mfa", token=d["token"], passkey=a.get(d["passkey"])); ok("local-only account from the internet: the passkey is refused", st == 403 and x.get("code") == "site_only" and "site network" in str(x) and "Cookie" not in b.headers, (st, x))
         await hub_ws(s, "config/auth/update", user_id=IDS["ravi"], local_only=False)
+    async with person(LAN) as b, aiohttp.ClientSession() as s:      # the hub does not take the tailnet for the site (TEZ-1068), and its refusal is not a wrong try
+        got = []
+        for _ in range(6):
+            b.headers["X-Real-IP"] = LAN; st, d = await first(b, "ravi"); await hub_ws(s, "config/auth/update", user_id=IDS["ravi"], local_only=True)
+            b.headers["X-Real-IP"] = TAIL; st, x = await p(b, "/portal/login/mfa", token=d["token"], passkey=a.get(d["passkey"])); got.append((st, x.get("code"), "Cookie" in b.headers))
+            st, x = await first(b, "ravi"); got.append("passkey" in x)
+            await hub_ws(s, "config/auth/update", user_id=IDS["ravi"], local_only=False)
+        ok("local-only account on the tailnet: refused six times, as with the code, and no passkey is offered", got == [(403, "site_only", False), False] * 6, got)
+        st, d = await first(b, "ravi"); st, x = await p(b, "/portal/login/mfa", token=d["token"], passkey=a.get(d["passkey"])); ok("not local only any more: the passkey works at once, so nothing was counted", st == 200, (st, x))
+    app = {"User-Agent": "HomeSentinel/1.0 SentinelPhone/" + "0" * 32}
+    async with person("203.0.113.28") as b:         # the page inside the phone app of a phone the hub does not know (removed, TEZ-1016)
+        b.headers.update(app); st, d = await first(b, "ravi"); st, x = await p(b, "/portal/login/mfa", token=d["token"], passkey=a.get(d["passkey"]))
+        ok("a passkey brings no removed phone back into the portal", st == 403 and x.get("code") == "phone_removed" and "Cookie" not in b.headers, (st, x))
 
 
 async def tara():

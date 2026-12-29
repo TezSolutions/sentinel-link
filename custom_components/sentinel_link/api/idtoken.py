@@ -427,8 +427,8 @@ class IdentitiesView(_Base):
         return (*c, ids)
 
     @staticmethod
-    def _is_admin(st, role: str | None, request: web.Request) -> bool:
-        return st.rbac().is_admin_role(role) and "users:write" in ((request.get("sl_token") or {}).get("scopes") or [])
+    def _is_admin(st, user: Any, role: str | None, request: web.Request) -> bool:
+        return st.rbac().is_admin_role(role) and st.manages_people(user) and "users:write" in ((request.get("sl_token") or {}).get("scopes") or [])
 
     async def get(self, request: web.Request) -> web.Response:
         c = await self._ctx2(request)
@@ -436,7 +436,7 @@ class IdentitiesView(_Base):
             return c
         hass, st, user, role, ids = c
         target = request.query.get("user_id") or user.id
-        if target != user.id and not st.rbac().is_admin_role(role):
+        if target != user.id and not (st.rbac().is_admin_role(role) and st.manages_people(user)):
             return _err(403, "forbidden", "Admin role required")
         tu = await hass.auth.async_get_user(target)
         if tu is None:
@@ -480,7 +480,7 @@ class IdentitiesView(_Base):
             return web.json_response({"nonce_id": nid, "nonce": nonce, "expires_in": idn.NONCE_TTL}, headers=_JSON_HEADERS)
 
         target = str(b.get("user_id") or user.id)
-        if target != user.id and not self._is_admin(st, role, request):
+        if target != user.id and not self._is_admin(st, user, role, request):
             return _err(403, "forbidden", "Admin role and the 'users:write' scope are needed to change another person's sign-in")
         tu = await hass.auth.async_get_user(target)
         if tu is None or tu.system_generated:
@@ -492,7 +492,7 @@ class IdentitiesView(_Base):
             return _err(400, "invalid_action", "action must be nonce, link_self, link_email, unlink or allow")
         if action == "allow" and target == user.id:
             return _err(403, "forbidden", "Only the home owner or an admin can turn this on for a person")
-        if action == "allow" and not self._is_admin(st, role, request):
+        if action == "allow" and not self._is_admin(st, user, role, request):
             return _err(403, "forbidden", "Admin role required")
         if action == "link_self" and target != user.id:
             return _err(400, "invalid_action", "A person links their own account; use link_email for someone else")

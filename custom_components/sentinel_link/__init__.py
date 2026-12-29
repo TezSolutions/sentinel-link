@@ -51,6 +51,7 @@ from .const import (
 from .api.setup import async_setup_api, async_unload_api
 from .coordinator import SentinelCoordinator
 from .mqtt_local import SentinelMqttLocal
+from .old_location import async_clear_local_topics, async_remove_leftovers
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -244,6 +245,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Sentinel Link from a config entry."""
     hass.data.setdefault(DOMAIN, {})
     _upgrade_cloud_transport(hass, entry)
+    async_remove_leftovers(hass, entry)
 
     # Merge data + options (options override data)
     cfg: dict[str, Any] = dict(entry.data)
@@ -304,6 +306,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 3. Local MQTT helper (kept for potential future use — no discovery)
     # ------------------------------------------------------------------
     mqtt_local = SentinelMqttLocal(hass, node_id)
+
+    # The location older versions left on the local broker (the cloud client clears the cloud copy)
+    entry.async_create_background_task(
+        hass, async_clear_local_topics(hass, node_id), "sentinel_link_old_location"
+    )
 
     # ------------------------------------------------------------------
     # 4. Store runtime objects
