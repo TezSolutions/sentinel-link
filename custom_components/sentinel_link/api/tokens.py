@@ -465,6 +465,15 @@ class TokenBook:
             self.removed.pop(min(self.removed, key=lambda k: self.removed[k].get("at") or 0))
         return self.revoke(session_id)
 
+    def refresh_owner(self, refresh_token: str, client_id: str) -> str | None:
+        """Whose session this refresh token is, for its holder only, without using it up."""
+        p = parse_token(refresh_token)
+        rec = self.tokens.get(p[1]) if p and p[0] == KIND_REFRESH else None
+        if rec is None or rec["kind"] != KIND_REFRESH or rec.get("client_id") != client_id:
+            return None
+        h = _hash(p[2])
+        return rec["user_id"] if _eq(h, rec["hash"]) or (rec.get("prev_hash") and _eq(h, rec["prev_hash"])) else None
+
     def phone_removed(self, refresh_token: str, client_id: str) -> bool:
         """True only for the holder of the refresh token of a phone that was removed, so ids can't be probed."""
         p = parse_token(refresh_token)

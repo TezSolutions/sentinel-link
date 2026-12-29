@@ -186,9 +186,11 @@ class ApiState:
         return role if role == "superadmin" or self.manages_people(user) else "limited"
 
     # ------------------------------------------------------------------ Link credentials
-    async def authenticate(self, token: str) -> tuple[Any, dict[str, Any], str | None] | None:
+    async def authenticate(self, token: str, request: Any) -> tuple[Any, dict[str, Any], str | None] | None:
         """Validate a Link bearer token -> (hub user, token record, effective role). Users and roles are read
-        LIVE from the hub, so removing/disabling a user or changing a role takes effect on the next call."""
+        LIVE from the hub, so removing/disabling a user or changing a role takes effect on the next call.
+        The app session of a site-only account is worth nothing from the internet, as with the hub's own sessions, and works again
+        on the site (TEZ-971). A service token is not a person's sign-in: it keeps working."""
         rec = self.book.authenticate(token)
         if rec is None:
             return None
@@ -197,6 +199,10 @@ class ApiState:
             self.close_tokens(self.book.revoke_user(rec["user_id"]))
             self.persist()
             return None
+        if rec.get("refresh_id"):
+            from .auth import _outside, site_only
+            if site_only(user, _outside(request)):
+                return None
         return user, rec, self.role_for(user, rec.get("max_role"))
 
     @callback
