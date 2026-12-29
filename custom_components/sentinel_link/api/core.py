@@ -246,8 +246,20 @@ class ApiState:
             platform=ent.platform or "",
         )
 
-    def can(self, cfg: rbac.RbacConfig, role: str | None, entity_id: str, action: str) -> bool:
-        return cfg.can(role, self.entity_ctx(entity_id), action)
+    def household_ok(self, user: Any) -> Any:
+        """entity_id -> bool: the owner's household limits (gateway v2: areas, hidden entities) hold on this API too (TEZ-1037). A user
+        without an assignment has none: their API role and the exposure settings decide alone, as before."""
+        gs = self.hass.data.get("sentinel_link_gateway")
+        if gs is None or (user.id not in gs.members and user.id not in gs.invalid_members):
+            return lambda _eid: True
+        m = gs.member_for(user)
+        if m is None or user.id in gs.invalid_members:
+            return lambda _eid: False
+        from ..gateway.session import Scope
+        return Scope(self.hass, m).ok
+
+    def can(self, cfg: rbac.RbacConfig, role: str | None, entity_id: str, action: str, user: Any) -> bool:
+        return cfg.can(role, self.entity_ctx(entity_id), action) and self.household_ok(user)(entity_id)
 
     # ------------------------------------------------------------- serialise
     def serialize(self, state: State, cfg: rbac.RbacConfig | None = None, role: str | None = None) -> dict[str, Any]:
@@ -277,7 +289,8 @@ class ApiState:
         role = self.role_for(user, cap)
         if role is None:
             return cfg, role, []
-        states = [s for s in self.hass.states.async_all() if cfg.can(role, self.entity_ctx(s.entity_id), rbac.READ)]
+        ok = self.household_ok(user)
+        states = [s for s in self.hass.states.async_all() if cfg.can(role, self.entity_ctx(s.entity_id), rbac.READ) and ok(s.entity_id)]
         return cfg, role, states
 
     # ---------------------------------------------------------------- audit
@@ -334,7 +347,7 @@ class ApiState:
             key = (user.id, sub.get("cap"))
             if key not in by_user:
                 role = self.role_for(user, sub.get("cap"))
-                by_user[key] = (role, cfg.can(role, ctx, rbac.READ))
+                by_user[key] = (role, cfg.can(role, ctx, rbac.READ) and self.household_ok(user)(entity_id))
             role, visible = by_user[key]
             if not visible:
                 continue

@@ -138,6 +138,7 @@ class Target:
     area_id: str | None = None           # the entity's own area, else its device's
     device_id: str | None = None
     device_class: str | None = None
+    cameras: tuple[str, ...] = ()        # policy.cameras_of: the cameras whose values it carries
 
 
 def decide(member: P.Member | None, scope: AgentScope, t: Target, *, write: bool) -> str:
@@ -146,7 +147,7 @@ def decide(member: P.Member | None, scope: AgentScope, t: Target, *, write: bool
         return "deny:no_member"
     if member.role not in scope.roles_on or member.role == P.AGENT:
         return "deny:role_off"
-    if not P.entity_in_scope(member, t.entity_id, t.area_id):
+    if not P.entity_in_scope(member, t.entity_id, t.area_id, t.cameras):
         return "deny:out_of_scope"
     if not P.entity_in_scope(_AGENT_CAP, t.entity_id, t.area_id):
         return "deny:agent_cap"

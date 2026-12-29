@@ -22,7 +22,7 @@ from homeassistant.helpers import (
 
 from . import area_util as au
 from . import ent_util as eu
-from .entities import NO_DEVICE, _audit, _cap, _ent_name, _role  # noqa: F401  (shared helpers)
+from .entities import NO_DEVICE, _audit, _cap, _device_shown, _ent_name, _role, _sees  # noqa: F401  (shared helpers)
 
 _LOGGER = logging.getLogger(__name__)
 _areas = _cap("areas", "Not allowed to manage areas")
@@ -60,12 +60,13 @@ def ws_area_overview(hass, connection, msg):
     from . import _iter_devices
     dev_count: dict[str | None, int] = {}
     ent_states: dict[str | None, list] = {}
+    ok = _sees(hass, connection.user)
     for d in _iter_devices(dreg):
-        if d.entry_type == dr.DeviceEntryType.SERVICE:
+        if d.entry_type == dr.DeviceEntryType.SERVICE or not _device_shown(ereg, d, ok):
             continue
         dev_count[d.area_id] = dev_count.get(d.area_id, 0) + 1
     for e in ereg.entities.values():
-        if e.disabled_by is not None or e.entity_id.split(".", 1)[0] in {"person", "zone", "device_tracker", "update"}:
+        if e.disabled_by is not None or e.entity_id.split(".", 1)[0] in {"person", "zone", "device_tracker", "update"} or not ok(e.entity_id):
             continue
         a = _area_of_entity(e, dreg)
         st = hass.states.get(e.entity_id)
@@ -99,18 +100,18 @@ def ws_area_detail(hass, connection, msg):
             connection.send_error(msg["id"], "not_found", "Unknown area")
             return
     want = None if aid == NONE_AREA else aid
-    devices = []
+    devices, ok = [], _sees(hass, connection.user)
     for d in _iter_devices(dreg):
-        if d.entry_type == dr.DeviceEntryType.SERVICE or d.area_id != want:
+        if d.entry_type == dr.DeviceEntryType.SERVICE or d.area_id != want or not _device_shown(ereg, d, ok):
             continue
-        ents = er.async_entries_for_device(ereg, d.id)
+        ents = [e for e in er.async_entries_for_device(ereg, d.id) if ok(e.entity_id)]
         devices.append({"id": d.id, "name": d.name_by_user or d.name or "Device", "manufacturer": eu.brand(d.manufacturer), "model": d.model,
                         "available": any((hass.states.get(e.entity_id) or 0) and hass.states.get(e.entity_id).state != "unavailable" for e in ents) or not ents,
                         "entities": len(ents), "labels": _label_names(hass, d.labels)})
     devices.sort(key=lambda x: x["name"].casefold())
     loose = []
     for e in ereg.entities.values():
-        if e.disabled_by is not None or e.entity_id.split(".", 1)[0] in {"person", "zone", "device_tracker", "update"}:
+        if e.disabled_by is not None or e.entity_id.split(".", 1)[0] in {"person", "zone", "device_tracker", "update"} or not ok(e.entity_id):
             continue
         # entities placed in this area directly (their own area), or helper entities with no device and no area
         direct = (e.area_id == want) if want else (e.area_id is None and e.device_id is None)
@@ -217,6 +218,10 @@ def ws_area_delete(hass, connection, msg):
         return
     devs = [d for d in _iter_devices(dreg) if d.area_id == a.id]
     ents = [e for e in ereg.entities.values() if e.area_id == a.id]
+    ok = _sees(hass, connection.user)        # a person limited to areas must not move things they cannot see into one they can
+    if not all(_device_shown(ereg, d, ok) for d in devs) or not all(ok(e.entity_id) for e in ents):
+        connection.send_error(msg["id"], "forbidden", "This area has devices that you cannot see. Ask the owner to delete it.")
+        return
     refs: list[str] = []
     st = hass.data.get("sentinel_link_api")
     if st is not None:
@@ -410,7 +415,9 @@ def ws_bulk_assign(hass, connection, msg):
         return
     devs = [dreg.async_get(i) for i in dids]
     ents = [ereg.async_get(i) for i in eids]
-    if any(d is None or d.entry_type == dr.DeviceEntryType.SERVICE for d in devs) or any(e is None for e in ents):
+    ok = _sees(hass, connection.user)
+    if any(d is None or d.entry_type == dr.DeviceEntryType.SERVICE or not _device_shown(ereg, d, ok) for d in devs) \
+            or any(e is None or not ok(e.entity_id) for e in ents):
         connection.send_error(msg["id"], "not_found", "One of the selected items no longer exists")
         return
     role = _role(hass, connection.user)

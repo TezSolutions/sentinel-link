@@ -118,6 +118,8 @@ def _actor(row: dict[str, Any], subject_device: dict[str, Any] | None, info: Cal
             return u
         return {"type": "hub", "id": None, "name": None}
     cev, cdom, ceid = row.get("context_event_type"), row.get("context_domain"), row.get("context_entity_id")
+    if ceid and (info(ceid) or {}).get("hidden"):        # caused by something this person may not see
+        return {"type": "hub", "id": None, "name": None}
     if cev == "automation_triggered" or cdom == "automation" or (ceid or "").startswith("automation."):
         i = info(ceid) if ceid else None
         return {"type": "rule", "id": ceid, "name": (i or {}).get("name") or row.get("context_name")}

@@ -81,6 +81,42 @@ def may_see(hass, user) -> Any:
     return ok
 
 
+def sees(hass, user) -> Any:
+    """entity_id -> bool for every other device value the portal hands out (lists, states, history, activity, Home, scenes): the gateway's
+    own Scope, so the portal, the app and the agent hide the same things, a hidden camera's values included (TEZ-1037, finding 3).
+    Owner and vendor see everything. So does an installer, on purpose: they commission and repair devices, and need names, states and
+    history for that; they get no recordings (vision_scope) and are not household members."""
+    from . import _role
+    if _role(hass, user) != "homeowner":
+        return lambda _eid: True
+    member, policy = _member(hass, user)
+    if policy is None or member is vu.CORRUPT:
+        return lambda _eid: False
+    scope = importlib.import_module(policy.__name__.rsplit(".", 1)[0] + ".session").Scope(hass, member or policy.Member(policy.ADULT))
+
+    def ok(eid) -> bool:
+        try:
+            return bool(scope.ok(eid))
+        except Exception:  # noqa: BLE001 - a rule error denies that entity
+            return False
+    return ok
+
+
+def names_people(hass, user) -> bool:
+    """May this person choose people for a rule ("when Asha comes home")? Everyone the portal shows Places to, except children and guests."""
+    from . import _role
+    if _role(hass, user) != "homeowner":
+        return True
+    member, policy = _member(hass, user)
+    return policy is not None and member is not vu.CORRUPT and (member is None or member.role in (policy.OWNER, policy.SUPPORT, policy.ADULT))
+
+
+def usable(hass, user) -> Any:
+    """entity_id -> bool: what this person may name in a rule or a scene."""
+    ok, people = sees(hass, user), names_people(hass, user)
+    return lambda eid: eid.startswith("zone.") or (people and eid.startswith(("person.", "device_tracker."))) or ok(eid)
+
+
 @websocket_api.websocket_command({vol.Required("type"): "hub_mgmt/vision_scope"})
 @websocket_api.async_response
 @_cap("vision", "Not allowed to view cameras")

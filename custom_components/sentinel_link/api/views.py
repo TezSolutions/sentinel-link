@@ -168,7 +168,7 @@ class EntityView(_Base):
         hass, st, user, role = c
         cfg = st.rbac()
         state = hass.states.get(entity_id)
-        if state is None or not st.can(cfg, role, entity_id, rbac.READ):
+        if state is None or not st.can(cfg, role, entity_id, rbac.READ, user):
             return _err(404, "not_found", "Entity not found")
         return web.json_response(st.serialize(state, cfg, role), headers=_JSON_HEADERS)
 
@@ -184,7 +184,7 @@ class CommandView(_Base):
         hass, st, user, role = c
         cfg = st.rbac()
         state = hass.states.get(entity_id)
-        if state is None or not st.can(cfg, role, entity_id, rbac.READ):
+        if state is None or not st.can(cfg, role, entity_id, rbac.READ, user):
             return _err(404, "not_found", "Entity not found")
         try:
             body = await request.json()
@@ -199,7 +199,7 @@ class CommandView(_Base):
         except cmds.CommandError as exc:
             st.log(user, role, f"command:{command}", entity_id, f"rejected:{exc.code}", data)
             return _err(400, exc.code, exc.message)
-        if not st.can(cfg, role, entity_id, command):
+        if not st.can(cfg, role, entity_id, command, user):
             st.log(user, role, f"command:{command}", entity_id, "denied", data)
             return _err(403, "forbidden", f"Role '{role}' may not run '{command}' on this entity")
         try:
@@ -228,9 +228,9 @@ class SnapshotView(_Base):
         hass, st, user, role = c
         cfg = st.rbac()
         if not entity_id.startswith("camera.") or hass.states.get(entity_id) is None \
-                or not st.can(cfg, role, entity_id, rbac.READ):
+                or not st.can(cfg, role, entity_id, rbac.READ, user):
             return _err(404, "not_found", "Camera not found")
-        if not st.can(cfg, role, entity_id, cmds.SNAPSHOT_ACTION):
+        if not st.can(cfg, role, entity_id, cmds.SNAPSHOT_ACTION, user):
             return _err(403, "forbidden", "Role may not fetch camera snapshots")
         try:
             image = await camera_comp.async_get_image(hass, entity_id, timeout=10)

@@ -29,7 +29,7 @@ from homeassistant.helpers import area_registry as ar, device_registry as dr, en
 from homeassistant.util import dt as dt_util
 
 from . import activity_util as au
-from .entities import _cap
+from .entities import _cap, _sees
 
 _LOGGER = logging.getLogger(__name__)
 _entities = _cap("entities", "Not allowed to see the activity")
@@ -37,7 +37,7 @@ MAX_WINDOW = timedelta(days=31)
 PAD = timedelta(milliseconds=1)
 
 
-def _info_lookup(hass):
+def _info_lookup(hass, ok):
     ereg, dreg, areg = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
     cache: dict[str, dict[str, Any] | None] = {}
 
@@ -47,8 +47,11 @@ def _info_lookup(hass):
         e = ereg.async_get(eid)
         st = hass.states.get(eid)
         if e is None and st is None:
-            cache[eid] = None
-            return None
+            cache[eid] = None if ok(eid) else {"hidden": True}
+            return cache[eid]
+        if not ok(eid):                      # also as the cause of a change: then the hub did it, without a name
+            cache[eid] = {"hidden": True}
+            return cache[eid]
         dev = dreg.async_get(e.device_id) if e is not None and e.device_id else None
         area_id = (e.area_id if e is not None else None) or (dev.area_id if dev is not None else None)
         area = areg.async_get_area(area_id) if area_id else None
@@ -136,6 +139,7 @@ async def ws_activity(hass, connection, msg):
         q_start = max(start, dt_util.utc_from_timestamp(cursor["n"][0]) - PAD)
     elif cursor and cursor.get("o"):
         q_end = min(end, dt_util.utc_from_timestamp(cursor["o"][0]) + PAD)
+    ok = _sees(hass, connection.user)
     empty = {"items": [], "cursor": au.encode_cursor(cursor or {"n": None, "o": None}), "more": False}
     if q_start >= q_end:
         connection.send_result(msg["id"], empty)
@@ -158,12 +162,12 @@ async def ws_activity(hass, connection, msg):
                 connection.send_result(msg["id"], empty)
                 return
     if entity_ids is not None:
-        entity_ids = [e for e in entity_ids if not au.entity_hidden(e)]
+        entity_ids = [e for e in entity_ids if not au.entity_hidden(e) and ok(e)]
         if not entity_ids and not device_ids:
             connection.send_result(msg["id"], empty)
             return
 
-    info = _info_lookup(hass)
+    info = _info_lookup(hass, ok)
     user, users, role_of = await _user_lookup(hass, connection.user)
     want_hub_rows = kinds is None or bool(kinds - {"sign_in"})
     rows: list[dict[str, Any]] = []

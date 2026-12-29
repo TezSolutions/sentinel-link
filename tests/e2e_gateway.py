@@ -250,6 +250,24 @@ async def rest(s: aiohttp.ClientSession, method: str, path: str, token: str | No
             return r.status, None
 
 
+async def app_session(s: aiohttp.ClientSession, username: str, password: str) -> str | None:
+    """Password sign-in of the phone app -> access token, or None when this person may not sign in."""
+    import hashlib
+    from urllib.parse import parse_qs, urlparse
+    v = secrets.token_urlsafe(48)
+    ch = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+    f = {"client_id": HS_CLIENT, "redirect_uri": HS_REDIR, "state": "s1", "code_challenge": ch, "code_challenge_method": "S256", "response_type": "code",
+         "username": username, "password": password}
+    await asyncio.sleep(0.6)
+    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/authorize", data=f, allow_redirects=False) as r:
+        ac = parse_qs(urlparse(r.headers.get("Location", "")).query).get("code", [None])[0]
+    if ac is None:
+        return None
+    async with s.post(f"{BASE}/api/sentinel_link/v1/auth/token", data={"grant_type": "authorization_code", "code": ac, "client_id": HS_CLIENT,
+                                                                       "redirect_uri": HS_REDIR, "code_verifier": v}) as r:
+        return (await r.json(content_type=None)).get("access_token")
+
+
 # ------------------------------------------------------------------ setup
 async def cmd_setup() -> None:
     async with aiohttp.ClientSession() as s:
@@ -320,6 +338,12 @@ async def cmd_setup() -> None:
         lt = _load("link_tokens.json", {})
 
         async def mk(role: str, name: str, **extra: Any) -> str | None:
+            """A session as the phone app gets it: a long-lived token always has a role cap now (TEZ-1017), and a capped one never opens the
+            gateway. A capped token was asked for, or the person may not sign in (no role at all): a long-lived one."""
+            if not extra:
+                if tk := await app_session(s, "gwowner" if role == "owner" else f"gw{role}", (_load("owner.json") if role == "owner" else users[role])["password"]):
+                    return tk
+                extra = {"max_role": "viewer"}
             (t,) = await native_cmds(s, await owner_ha(s), [{"type": "sentinel_link/token_create",
                                                              "user_id": users[role]["user_id"], "name": name, **extra}])
             return t["result"]["token"] if t.get("success") else None
