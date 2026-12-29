@@ -128,9 +128,21 @@ class Scope:
         self._cache: dict[str, bool] = {}
         self._ents = er.async_get(hass)
         self._devs = dr.async_get(hass)
+        self._cams: list[str] | None = None
 
     def clear(self) -> None:
         self._cache.clear()
+        self._cams = None
+
+    def cameras_of(self, entity_id: str) -> tuple[str, ...]:
+        """policy.cameras_of from the registries."""
+        if self._cams is None:
+            self._cams = sorted({e.entity_id for e in self._ents.entities.values() if e.entity_id.startswith("camera.")}
+                                | set(self.hass.states.async_entity_ids("camera")))
+        ent = self._ents.async_get(entity_id)
+        on_device = [e.entity_id for e in er.async_entries_for_device(self._ents, ent.device_id, True)
+                     if e.entity_id.startswith("camera.")] if ent is not None and ent.device_id else []
+        return P.cameras_of(entity_id, on_device, self._cams)
 
     def area_of(self, entity_id: str) -> str | None:
         ent = self._ents.async_get(entity_id)
@@ -147,7 +159,8 @@ class Scope:
             return True
         hit = self._cache.get(entity_id)
         if hit is None:
-            hit = P.entity_in_scope(self.m, entity_id, self.area_of(entity_id))
+            hit = P.entity_in_scope(self.m, entity_id, self.area_of(entity_id),
+                                    self.cameras_of(entity_id) if self.m.deny_entities else ())
             self._cache[entity_id] = hit
         return hit
 

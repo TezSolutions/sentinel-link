@@ -81,8 +81,19 @@ def _ent_name(hass: HomeAssistant, e: er.RegistryEntry) -> str:
     return (e.name or (st.attributes.get("friendly_name") if st else None) or e.original_name or e.entity_id)
 
 
-def _device_row(hass: HomeAssistant, dev: dr.DeviceEntry, ereg: er.EntityRegistry, areg: ar.AreaRegistry) -> dict[str, Any]:
+def _sees(hass, user):
+    from .vision import sees
+    return sees(hass, user)
+
+
+def _device_shown(ereg: er.EntityRegistry, dev: dr.DeviceEntry, ok) -> bool:
+    """A device is there for a person who may see one of its entities; one without entities only for a person without limits."""
     ents = er.async_entries_for_device(ereg, dev.id, include_disabled_entities=True)
+    return any(ok(e.entity_id) for e in ents) if ents else ok("sensor.none")
+
+
+def _device_row(hass: HomeAssistant, dev: dr.DeviceEntry, ereg: er.EntityRegistry, areg: ar.AreaRegistry, ok=lambda _eid: True) -> dict[str, Any]:
+    ents = [e for e in er.async_entries_for_device(ereg, dev.id, include_disabled_entities=True) if ok(e.entity_id)]
     live = [e for e in ents if not e.disabled]
     unavailable = bool(live)
     battery = None
@@ -131,13 +142,14 @@ def _loose_entities(ereg: er.EntityRegistry) -> list[er.RegistryEntry]:
 def ws_device_list(hass, connection, msg):
     dreg, ereg, areg = dr.async_get(hass), er.async_get(hass), ar.async_get(hass)
     from . import _iter_devices
+    ok = _sees(hass, connection.user)
     rows = [
-        _device_row(hass, d, ereg, areg)
+        _device_row(hass, d, ereg, areg, ok)
         for d in _iter_devices(dreg)
-        if d.entry_type != dr.DeviceEntryType.SERVICE
+        if d.entry_type != dr.DeviceEntryType.SERVICE and _device_shown(ereg, d, ok)
     ]
     rows.sort(key=lambda r: (r["name"] or "").lower())
-    loose = _loose_entities(ereg)
+    loose = [e for e in _loose_entities(ereg) if ok(e.entity_id)]
     if loose:
         rows.insert(0, {"id": NO_DEVICE, "name": "Entities without a device", "default_name": None, "manufacturer": None,
                         "model": "Helpers, templates and groups", "sw_version": None, "hw_version": None,
@@ -175,9 +187,9 @@ def _entity_row(hass: HomeAssistant, e: er.RegistryEntry, role: str) -> dict[str
 @_entities
 def ws_device_detail(hass, connection, msg):
     dreg, ereg, areg = dr.async_get(hass), er.async_get(hass), ar.async_get(hass)
-    role = _role(hass, connection.user)
+    role, ok = _role(hass, connection.user), _sees(hass, connection.user)
     if msg["device_id"] == NO_DEVICE:
-        loose = _loose_entities(ereg)
+        loose = [e for e in _loose_entities(ereg) if ok(e.entity_id)]
         connection.send_result(msg["id"], {
             "id": NO_DEVICE, "name": "Entities without a device", "manufacturer": None, "model": "Helpers, templates and groups",
             "integration": "helpers", "integration_name": "Helpers", "sw_version": None, "hw_version": None, "area_id": None, "area": None, "entities": len(loose),
@@ -186,16 +198,16 @@ def ws_device_detail(hass, connection, msg):
             "entity_list": sorted((_entity_row(hass, e, role) for e in loose), key=lambda r: (r["disabled"], r["domain"], r["name"].lower()))})
         return
     dev = dreg.async_get(msg["device_id"])
-    if dev is None or dev.entry_type == dr.DeviceEntryType.SERVICE:
+    if dev is None or dev.entry_type == dr.DeviceEntryType.SERVICE or not _device_shown(ereg, dev, ok):
         connection.send_error(msg["id"], "not_found", "Unknown device")
         return
-    row = _device_row(hass, dev, ereg, areg)
+    row = _device_row(hass, dev, ereg, areg, ok)
     row["serial"] = None  # never exposed
     row["connections"] = sorted({c[0] for c in dev.connections})
     row["config_entry_titles"] = [
         e.title for e in (hass.config_entries.async_get_entry(c) for c in dev.config_entries) if e is not None
     ]
-    ents = er.async_entries_for_device(ereg, dev.id, include_disabled_entities=True)
+    ents = [e for e in er.async_entries_for_device(ereg, dev.id, include_disabled_entities=True) if ok(e.entity_id)]
     row["entity_list"] = sorted(
         (_entity_row(hass, e, role) for e in ents),
         key=lambda r: (r["disabled"], r["category"] is not None, r["domain"], r["name"].lower()),
@@ -219,9 +231,10 @@ def ws_device_states(hass, connection, msg):
     ereg = er.async_get(hass)
     out = {}
     ents = _loose_entities(ereg) if msg["device_id"] == NO_DEVICE else er.async_entries_for_device(ereg, msg["device_id"])
+    ok = _sees(hass, connection.user)
     for e in ents:
         st = hass.states.get(e.entity_id)
-        if st is not None:
+        if st is not None and ok(e.entity_id):
             out[e.entity_id] = {"state": st.state, "ctl": eu.control_attrs(st.attributes),
                                 "attrs": eu.clip_attrs(st.attributes), "changed": st.last_changed.isoformat()}
     connection.send_result(msg["id"], out)
@@ -240,7 +253,7 @@ def ws_device_states(hass, connection, msg):
 def ws_entity_update(hass, connection, msg):
     ereg = er.async_get(hass)
     ent = ereg.async_get(msg["entity_id"])
-    if ent is None:
+    if ent is None or not _sees(hass, connection.user)(ent.entity_id):
         connection.send_error(msg["id"], "not_found", "Unknown entity")
         return
     domain = ent.entity_id.split(".", 1)[0]
@@ -289,7 +302,7 @@ async def ws_entity_control(hass, connection, msg):
         _audit(hass, connection.user, "entity_control", eid, "denied", {"command": msg["command"]})
         connection.send_error(msg["id"], "forbidden", why)
         return
-    if hass.states.get(eid) is None:
+    if hass.states.get(eid) is None or not _sees(hass, connection.user)(eid):
         connection.send_error(msg["id"], "not_found", "That entity is not available")
         return
     try:
@@ -331,9 +344,9 @@ async def ws_entity_history(hass, connection, msg):
         connection.send_error(msg["id"], "invalid", "Give entity_id or entity_ids (not both)")
         return
     eids = [single] if single is not None else list(dict.fromkeys(multi))
-    ereg = er.async_get(hass)
+    ereg, ok = er.async_get(hass), _sees(hass, connection.user)
     for eid in eids:
-        if ereg.async_get(eid) is None and hass.states.get(eid) is None:
+        if (ereg.async_get(eid) is None and hass.states.get(eid) is None) or not ok(eid):      # one answer for "not there" and "not yours"
             connection.send_error(msg["id"], "not_found", "Unknown entity")
             return
     end = dt_util.utcnow()

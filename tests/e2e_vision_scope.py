@@ -11,9 +11,11 @@ Exit status: number of failed checks (capped at 100). Nothing here prints a pass
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import secrets
 import sys
+import time
 
 import aiohttp
 
@@ -125,9 +127,85 @@ async def main() -> int:
         st, _ = await G.rest(s, "PUT", f"/members/{nid}", lt["owner"], {"role": "adult", "deny_entities": ["camera.garage"]})
         r = await scope(s, users["nscope"]["refresh_token"])
         check("deny_entities removes that camera", st == 200 and ids(r) == ["camera.front_door", "camera.kids_room", "camera.no_area"], ids(r))
+        # ---- and its values with it, at every door (TEZ-1037, finding 3); the garage camera is hidden from nscope now
+        ref, start = users["nscope"]["refresh_token"], time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 3600))
+        for v in ("garage_busy", "front_door_busy", "plain"):
+            await one(s, owner, {"type": "call_service", "domain": "input_boolean", "service": "turn_on", "service_data": {"entity_id": "input_boolean." + v}})
+        await asyncio.sleep(7)         # the recorder writes every 5 s
+        hid, seen = ["sensor.garage_status", "input_boolean.garage_busy", "switch.garage_lamp", "camera.garage"], ["sensor.front_door_status", "switch.front_door_lamp", "input_boolean.front_door_busy", "input_boolean.plain"]
+
+        async def values(who: str, refresh: str, link: str | None) -> dict[str, set]:
+            """door -> the test entities it answers for."""
+            got: dict[str, set] = {}
+            every = hid + seen
+            for e in every:
+                r = await one(s, refresh, {"type": "hub_mgmt/entity_history", "entity_id": e})
+                if r.get("success"):
+                    got.setdefault("history", set()).add(e)
+                elif (r.get("error") or {}).get("code") != "not_found":
+                    got.setdefault("history", set()).add(f"{e}: {r.get('error')}")
+                if not e.startswith("camera."):
+                    r = await one(s, refresh, {"type": "hub_mgmt/activity", "start": start, "entity_ids": [e]})
+                    if (r.get("result") or {}).get("items"):
+                        got.setdefault("activity of one", set()).add(e)
+                r = await one(s, refresh, {"type": "hub_mgmt/entity_update", "entity_id": e})          # changes nothing
+                if r.get("success"):
+                    got.setdefault("update", set()).add(e)
+            for door, m in {"activity": {"type": "hub_mgmt/activity", "start": start, "limit": 200}, "device page": {"type": "hub_mgmt/device_detail", "device_id": "_none"},
+                            "device states": {"type": "hub_mgmt/device_states", "device_id": "_none"}, "area page": {"type": "hub_mgmt/area_detail", "area_id": "_none"},
+                            "scene devices": {"type": "hub_mgmt/scene_candidates"}, "scene capture": {"type": "hub_mgmt/scene_capture", "entity_ids": [e for e in every if e.startswith("input_")]},
+                            "home": {"type": "hub_mgmt/home_get", "candidates": True}, "device list": {"type": "hub_mgmt/device_list"}}.items():
+                r = await one(s, refresh, m)
+                check(f"{who}: {door} answers", r.get("success"), r.get("error"))
+                res = r.get("result")
+                if door == "scene capture":
+                    res = res["entities"]
+                got[door] = {e for e in every if f'"{e}"' in json.dumps(res)}
+            if link:
+                for e in every:
+                    async with s.get(f"{G.BASE}/api/sentinel_link/v1/entities/{e}", headers={"Authorization": "Bearer " + link}) as r2:
+                        if r2.status == 200:
+                            got.setdefault("link api", set()).add(e)
+                async with s.get(f"{G.BASE}/api/sentinel_link/v1/entities", headers={"Authorization": "Bearer " + link}) as r2:
+                    body = await r2.text()
+                    check(f"{who}: link api list answers", r2.status == 200, r2.status)
+                    got["link api list"] = {e for e in every if f'"{e}"' in body}
+                gw = await G.GwWs.open(s, link)
+                got["app"] = {x["entity_id"] for x in (await gw.call({"type": "get_states"})).get("result") or [] if x["entity_id"] in every}
+                await gw.close()
+            return got
+        full = await values("owner", owner, lt["owner"])
+        mine = await values("nscope", ref, lt["nscope"])
+        for door, all_ in sorted(full.items()):
+            if door in ("device list", "scene capture"):
+                continue
+            check(f"{door}: the owner gets the hidden camera's values (the test can see a leak)", any(e in all_ for e in hid), all_)
+            check(f"{door}: nothing of a hidden camera", not (set(hid) & mine.get(door, set())), mine.get(door))
+            check(f"{door}: everything else as the owner", mine.get(door, set()) == all_ - set(hid), (mine.get(door), all_))
+        r = await one(s, ref, {"type": "hub_mgmt/entity_control", "entity_id": "switch.garage_lamp", "command": "turn_off"})
+        check("control of a hidden value: refused", (r.get("error") or {}).get("code") == "not_found", r)
+        r = await one(s, ref, {"type": "hub_mgmt/entity_control", "entity_id": "switch.front_door_lamp", "command": "turn_off"})
+        check("control of a visible one: works", r.get("success"), r)
+        r = await one(s, ref, {"type": "hub_mgmt/bulk_assign", "entity_ids": ["camera.garage"], "area_id": "living"})
+        check("a hidden camera cannot be moved into an own area", (r.get("error") or {}).get("code") == "not_found", r)
+        r = await one(s, ref, {"type": "hub_mgmt/area_delete", "area_id": "garage", "move_to": "living"})
+        check("nor by deleting its area", (r.get("error") or {}).get("code") == "forbidden", r)
+        async def rule(eid: str) -> dict:
+            return await one(s, ref, {"type": "hub_mgmt/rule_save", "rule": {"name": "peek " + eid[-5:], "enabled": False, "trigger": {"type": "state", "entity_id": eid, "to": "on"},
+                                                                             "actions": [{"type": "entity", "entity_id": "input_boolean.plain", "command": "turn_on"}]}})
+        r = await rule("input_boolean.plain")
+        check("a rule on a visible value: saved", r.get("success"), r.get("error"))
+        if r.get("success"):
+            await one(s, ref, {"type": "hub_mgmt/rule_delete", "rule_id": r["result"]["id"]})
+        r = await rule("input_boolean.garage_busy")
+        check("a rule on a hidden value: refused", (r.get("error") or {}).get("code") == "invalid" and "not available" in str(r["error"].get("message")), r)
+        inst = await values("installer", extra["installer"]["refresh_token"], None)
+        check("installer: sees devices, states and history of everything (on purpose)", all(inst.get(d) == full[d] for d in ("history", "device page", "device states", "activity of one")), inst)
         st, _ = await G.rest(s, "PUT", f"/members/{nid}", lt["owner"], {"role": "child", "areas": ["living", "kids", "garage"]})
         r = await scope(s, users["nscope"]["refresh_token"])
         check("same user made child: no cameras", st == 200 and ids(r) == [], ids(r))
+        got = await values("child", ref, lt["nscope"])
+        check("child: none of the values outside their areas, at any door", not any(got.values()), {k: v for k, v in got.items() if v})
         st, _ = await G.rest(s, "PUT", f"/members/{nid}", lt["owner"], G.MEMBERS["nscope"])
         check("nscope restored", st == 200)
     print(f"{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILED'}")

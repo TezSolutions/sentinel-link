@@ -32,8 +32,10 @@ def _store(hass) -> dict[str, Any]:
     return hass.data[DOMAIN]
 
 
-def _visible(hass):
-    ereg = er.async_get(hass)
+def _visible(hass, user=None):
+    """user None: the owner's import, every entity."""
+    from .entities import _sees
+    ereg, sees = er.async_get(hass), _sees(hass, user) if user is not None else (lambda _eid: True)
 
     def ok(eid: str) -> bool:
         dom = eid.split(".", 1)[0]
@@ -42,7 +44,7 @@ def _visible(hass):
         ent = ereg.async_get(eid)
         if ent is not None and (ent.platform, dom) in ent_util.HARD_DENY_PLATFORM_DOMAIN:
             return False
-        return hass.states.get(eid) is not None or ent is not None
+        return (hass.states.get(eid) is not None or ent is not None) and sees(eid)
     return ok
 
 
@@ -123,7 +125,7 @@ def _tiles(hass, user, page: dict[str, Any]) -> dict[str, Any]:
     from .areas import _area_of_entity
     ereg, dreg = er.async_get(hass), dr.async_get(hass)
     role = _role(hass, user)
-    vis = _visible(hass)
+    vis = _visible(hass, user)
     shown = {r["area_id"] for r in page["rooms"] if r["shown"]}
     per_room: dict[str, list[dict[str, Any]]] = {}
     for e in ereg.entities.values():
@@ -157,13 +159,13 @@ def _tiles(hass, user, page: dict[str, Any]) -> dict[str, Any]:
     return tiles
 
 
-def _candidates(hass) -> list[dict[str, Any]]:
+def _candidates(hass, user) -> list[dict[str, Any]]:
     """What Edit Home offers as favourites: every visible, enabled, primary entity that can be a tile (name, domain, room).
     Read through home_get so that every portal role can choose its own favourites (D-C2) without the `entities` cap."""
     from homeassistant.helpers import device_registry as dr
     from .entities import _ent_name
     from .areas import _area_of_entity
-    ereg, dreg, vis = er.async_get(hass), dr.async_get(hass), _visible(hass)
+    ereg, dreg, vis = er.async_get(hass), dr.async_get(hass), _visible(hass, user)
     out = []
     for e in ereg.entities.values():
         dom = e.entity_id.split(".", 1)[0]
@@ -183,13 +185,13 @@ async def ws_home_get(hass, connection, msg):
     from . import _has_cap
     st = _store(hass)
     home = st["home"]
-    vis, areas = _visible(hass), _areas(hass)
+    vis, areas = _visible(hass, connection.user), _areas(hass)
     scope, lay = hu.effective(home, connection.user.id)
     out: dict[str, Any] = {"scope": scope, **hu.view(lay, areas, vis), "can_household": _has_cap(hass, connection.user, "system")}
     if msg["tiles"]:
         out["tiles"] = _tiles(hass, connection.user, out)
     if msg["candidates"]:
-        out["candidates"] = _candidates(hass)
+        out["candidates"] = _candidates(hass, connection.user)
     out["sets"] = [{"id": s["id"], "title": s["title"], "favourites": [e for e in s["favourites"] if vis(e)], "rooms": s["rooms"]}
                    for s in home["sets"]]
     if out["can_household"]:

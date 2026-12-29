@@ -127,8 +127,12 @@ async def main():
             d2 = (await A(type="hub_mgmt/activity", start=iso(t0), entity_ids=[eid], limit=1, cursor=d1["cursor"]))["result"]
             ck("Load earlier returns the previous item", d1["items"] and d2["items"] and d1["items"][0]["key"] == "turned_off" and d2["items"][0]["key"] == "turned_on"
                and d1["more"], (d1, d2))
-            d = await A(type="hub_mgmt/entity_control", entity_id=eid, command="turn_on"); await asyncio.sleep(3)
-            d3 = (await A(type="hub_mgmt/activity", start=iso(t0), entity_ids=[eid], cursor=d2["cursor"], direction="newer"))["result"]
+            d = await A(type="hub_mgmt/entity_control", entity_id=eid, command="turn_on")
+            for _ in range(8):                  # the hub writes its history every 5 seconds
+                await asyncio.sleep(2)
+                d3 = (await A(type="hub_mgmt/activity", start=iso(t0), entity_ids=[eid], cursor=d2["cursor"], direction="newer"))["result"]
+                if d3["items"]:
+                    break
             ck("poll for newer returns only the new change", [i["key"] for i in d3["items"]] == ["turned_on"], d3)
             d4 = (await A(type="hub_mgmt/activity", start=iso(t0), entity_ids=[eid], cursor=d3["cursor"], direction="newer"))["result"]
             ck("poll again: nothing new", d4["items"] == [] and not d4["more"], d4)

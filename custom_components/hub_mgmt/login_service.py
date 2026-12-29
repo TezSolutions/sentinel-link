@@ -78,6 +78,13 @@ class LoginService:
         from . import _role
         return _role(self.hass, user)
 
+    def reader_role(self, user) -> str:
+        """The role to READ the history or its settings with; every reader asks here, never role_of(). Whoever may not manage people because of
+        household limits (vision.manages_people, TEZ-1039) sees only their own sign-ins and no settings, whatever their role (TEZ-1040)."""
+        from . import vision
+        role = self.role_of(user)
+        return ll.LIMITED if role in ll.FULL_ROLES and not vision.manages_people(self.hass, user) else role
+
     async def _find(self, username: str | None):
         if not username:
             return None

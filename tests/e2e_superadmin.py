@@ -29,6 +29,8 @@ R = []
 H = {"X-Requested-With": "portal", "Content-Type": "application/json"}
 LEAKS = ("homeassistant", "nginx-proxy", "tez-portal", "frigate-review", "mosquitto", "nodered", "matter-server", "docker", ".service")
 CONTAINER_WORDS = ("nginx-proxy", "tez-portal", "frigate-review", "Container homeassistant", "docker compose", "ghcr.io")
+# TEZ-661: backend product names must not show even to the vendor account (dashboard data, full bundle names/keys)
+BACKEND = re.compile(r"(?i)home[ _-]?assistant|frigate|go2rtc|music[ _-]?assistant|wyoming|whisper|piper|mosquitto|nginx|ollama|espresense|ghcr\.io")
 
 
 def ok(n, c, x=""):
@@ -72,6 +74,9 @@ async def main():
             # ---- dashboard data: container level only for the vendor account
             st, body, _ = await get(sup, "/data/current.json"); cur = json.loads(body) if st == 200 else {}
             ok("super admin reads container-level current.json", st == 200 and cur.get("docker", {}).get("containers"), st)
+            dt = json.dumps({k: cur.get(k) for k in ("docker", "services")})
+            ok("current.json containers carry product labels only (TEZ-661)", all("label" in c and c.get("name", c["label"]) == c["label"] and not c.get("image")
+               for c in cur.get("docker", {}).get("containers", [])) and not BACKEND.search(dt), (BACKEND.search(dt) or [None])[0])
             st, body, _ = await get(adm, "/data/current.json"); ok("customer admin is refused current.json", st == 403, st)
             st, body, _ = await get(adm, "/data/basic.json"); basic = json.loads(body) if st == 200 else {}
             ok("customer admin reads basic.json", st == 200 and basic.get("view") == "basic" and basic.get("services"), st)
@@ -98,8 +103,10 @@ async def main():
             ok("role counts do not reveal the vendor account", "superadmin" not in json.dumps(d["result"]), counts)
 
             # ---- link api user overview hides it
-            st, d = await ws(adm, type="sentinel_link/overview")
-            ok("Link API overview hides the vendor account", "tez-admin" not in json.dumps(d), None)
+            st, d = await ws(adm, type="sentinel_link/users"); lst = (d.get("result") or {}).get("users") or []
+            ids = [u.get("id") for u in lst]; _, d2 = await ws(adm, type="hub_mgmt/users_list")      # this list has ids, no login names
+            ok("Link API user list names the customer's admin", next((u["id"] for u in d2["result"]["users"] if u["username"] == ADMIN), None) in ids, d)
+            ok("Link API user list hides the vendor account", bool(ids) and bool(uid) and uid not in ids and "tez-admin" not in json.dumps(lst), ids)
 
             # ---- support bundle
             for who, jr, full in (("customer admin", adm, False), ("super admin", sup, True)):
@@ -119,6 +126,9 @@ async def main():
                     ok("standard bundle names no containers or units", not [w for w in CONTAINER_WORDS if w in allt], [w for w in CONTAINER_WORDS if w in allt])
                 else:
                     ok("full bundle includes container logs", any(n.startswith("host/container_log_") for n in names), names)
+                    cl = [n for n in names if n.startswith("host/container_log_")]
+                    ct = z.read("host/containers.json").decode("utf-8", "replace") if has_c else ""
+                    ok("full bundle names containers by product label (TEZ-661)", not BACKEND.search(" ".join(cl) + ct), cl)
                 ok(f"{who} bundle has no user list", '"username"' not in allt)
 
             # ---- other roles: no bundle, no container data, no infra

@@ -5,7 +5,7 @@ and every support-file download.  Never recorded: passwords, tokens, 2FA codes, 
 when it is not an existing account (that is stored as "(unknown account)").
 
 Who sees what (the privacy rule):
-  homeowner, admin, superadmin  -> everybody's entries, including administrators
+  homeowner, admin, superadmin  -> everybody's entries, including administrators; not when the owner has limited them (role LIMITED)
   everyone else                 -> only their own entries
   vendor (superadmin) entries   -> shown to everyone else as "Tez Solutions support", so the vendor cannot look without it being visible
 Nobody can edit or delete entries through any API.  Each entry carries the hash of the one before it; `verify()` detects a missing,
@@ -34,6 +34,7 @@ METHODS = ("password", "passkey", "google", "apple", "whatsapp", "token")
 FORMAT = 3       # v2 adds "method" to the hashed fields, v3 "item" and "by"; older entries keep their old hash and still verify
 FLAGS = ("new_ip", "failed_burst", "support", "bundle")
 FULL_ROLES = ("homeowner", "admin", "superadmin")
+LIMITED = "limited"           # what LoginService.reader_role() makes of a full role that may not manage people (TEZ-1040): own entries, no settings
 FULL_LINK_ROLES = (None, "manager", "admin")     # a token capped below manager only ever sees its own user's entries
 MIN_RETENTION_DAYS = 90
 DEFAULT_RETENTION_DAYS = 365

@@ -136,10 +136,11 @@ async def ws_scene_candidates(hass, connection, msg):
     ereg, areg = er.async_get(hass), ar.async_get(hass)
     from homeassistant.helpers import device_registry as dr
     dreg = dr.async_get(hass)
-    out = []
+    from .vision import usable
+    out, ok = [], usable(hass, connection.user)
     for st in hass.states.async_all():
         dom = st.entity_id.split(".", 1)[0]
-        if dom not in su.SCENE_DOMAINS and dom not in ("binary_sensor", "person", "scene"):
+        if (dom not in su.SCENE_DOMAINS and dom not in ("binary_sensor", "person", "scene")) or not ok(st.entity_id):
             continue
         ent = ereg.async_get(st.entity_id)
         if ent and (ent.hidden_by or ent.disabled_by):
@@ -159,9 +160,10 @@ async def ws_scene_capture(hass, connection, msg):
     if len(msg["entity_ids"]) > su.MAX_SCENE_ENTITIES:
         connection.send_error(msg["id"], "invalid", f"At most {su.MAX_SCENE_ENTITIES} devices")
         return
-    out, skipped = {}, []
+    from .entities import _sees
+    out, skipped, ok = {}, [], _sees(hass, connection.user)
     for eid in msg["entity_ids"]:
-        st = hass.states.get(eid)
+        st = hass.states.get(eid) if ok(eid) else None
         c = su.capture(eid.split(".", 1)[0], st.state, dict(st.attributes)) if st else None
         if c is None:
             skipped.append(eid)
@@ -182,8 +184,10 @@ async def ws_scene_save(hass, connection, msg):
     except su.Invalid as err:
         connection.send_error(msg["id"], "invalid", str(err))
         return
+    from .entities import _sees
+    ok = _sees(hass, connection.user)
     for eid in ents:
-        if hass.states.get(eid) is None:
+        if hass.states.get(eid) is None or not ok(eid):
             connection.send_error(msg["id"], "invalid", f"{eid} is not available on this node")
             return
     sp, _ = _paths(hass)
@@ -275,8 +279,10 @@ async def ws_rule_save(hass, connection, msg):
         connection.send_error(msg["id"], "invalid", str(err))
         return
     watch = [spec["trigger"].get("entity_id")] + [a.get("scene_id") or a.get("entity_id") for a in spec["actions"]]
+    from .vision import usable
+    ok = usable(hass, connection.user)
     for eid in [w for w in watch if w]:
-        if not _exists(hass, eid):
+        if not _exists(hass, eid) or not ok(eid):
             connection.send_error(msg["id"], "invalid", f"{eid} is not available on this node")
             return
     _, ap = _paths(hass)
@@ -449,8 +455,10 @@ async def ws_scene_preview(hass, connection, msg):
     except su.Invalid as err:
         connection.send_error(msg["id"], "invalid", str(err))
         return
+    from .entities import _sees
+    ok = _sees(hass, connection.user)
     for eid in ents:
-        if hass.states.get(eid) is None:
+        if hass.states.get(eid) is None or not ok(eid):
             connection.send_error(msg["id"], "invalid", f"{eid} is not available on this node")
             return
     uid = connection.user.id

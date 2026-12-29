@@ -150,93 +150,99 @@ async def main():
                 st, d = await ws(ins, type="hub_mgmt/usb_scan"); ok("installer may scan for USB adapters", d.get("ok") or err(d) == "unavailable", d)
                 st, d = await ws(ins, type="hub_mgmt/integ_set_disabled", entry_id=made_entry, disabled=True); ok("installer may switch an integration off", d.get("ok"), d)
                 await ws(ins, type="hub_mgmt/integ_set_disabled", entry_id=made_entry, disabled=False)
-                # network access by role
-                st, d = await post(ins, "/api/net/status", None, "GET"); ok("installer: net status", st == 200 and "interfaces" in d, (st, d))
-                st, d = await post(hom, "/api/net/status", None, "GET"); ok("homeowner: net status refused", st == 403, (st, d))
-                st, d = await post(hom, "/api/net/apply", {"iface": "enp4s0", "mode": "dhcp"}); ok("homeowner: net apply refused", st == 403, (st, d))
-                st, d = await post(ins, "/api/ts/logout", {}); ok("installer still cannot touch the VPN", st == 403, (st, d))
-                st, d = await post(ins, "/api/iot/run", {"what": "zigbee", "action": "disable"}); ok("installer still cannot touch radios", st == 403, (st, d))
-                st, d = await post(ins, "/api/net/hack", {}); ok("unknown /api/net path -> 404", st == 404, (st, d))
-            async with aiohttp.ClientSession() as anon:
-                r = await anon.get(B + "/api/net/status", ssl=False); ok("anon net status blocked", r.status == 401, r.status)
-            r = await adm.post(B + "/api/net/confirm", json={}, ssl=False); ok("net POST needs the CSRF header", r.status in (400, 403), r.status)
-
-            # ---- network: validation through the real tool
-            st, d = await post(adm, "/api/net/status", None, "GET"); ns = d
-            ok("net status: editable wired ports, VPN not editable", st == 200 and ns.get("editable") and any(i["editable"] and i["kind"] == "lan" for i in ns["interfaces"]) and all(not i["editable"] for i in ns["interfaces"] if i["kind"] in ("vpn", "wifi")), (st, str(d)[:200]))
-            wired = next(i for i in ns["interfaces"] if i["editable"] and i["state"] == "up" and i["ipv4"])
-            cur = wired["config"]
-            gw = ns["gateway"]["via"]
-            bads = [({"iface": "tailscale0", "mode": "dhcp"}, "VPN port"), ({"iface": "wlo1", "mode": "dhcp"}, "Wi-Fi port"), ({"iface": "../../x", "mode": "dhcp"}, "path in name"),
-                    ({"iface": wired["name"], "mode": "static", "address": "999.1.1.1/24", "gateway": gw}, "bad address"),
-                    ({"iface": wired["name"], "mode": "static", "address": wired["ipv4"][0], "gateway": "8.8.8.8"}, "gateway outside"),
-                    ({"iface": wired["name"], "mode": "static", "address": "127.0.0.5/8", "gateway": "127.0.0.1"}, "loopback"),
-                    ({"iface": wired["name"], "mode": "dhcp", "dns": ["bad"]}, "bad dns"), ({"iface": wired["name"], "mode": "dhcp", "revert_s": 3}, "timer too short"),
-                    ({"iface": wired["name"], "mode": "dhcp", "revert_s": 99999}, "timer too long")]
-            for body, why in bads:
-                st, d = await post(adm, "/api/net/plan", body); ok(f"net plan refuses {why}", st == 200 and d.get("ok") is False and d.get("error"), (st, d))
-                st, d = await post(adm, "/api/net/apply", body); ok(f"net apply refuses {why} (nothing queued)", st == 400, (st, d))
-            st, d = await post(adm, "/api/net/plan", {"iface": wired["name"], "mode": "dhcp"}); ok("net plan accepts DHCP and describes it", d.get("ok") and "automatic" in d["summary"]["after"], d)
-            st, d = await post(adm, "/api/net/plan", {"iface": wired["name"], "mode": "static", "address": wired["ipv4"][0], "gateway": gw})
-            ok("net plan for a fixed address says the address may change", d.get("ok") and d["summary"]["after"].startswith("static"), d)
-            st, d = await post(adm, "/api/net/confirm", {}); ok("confirm with nothing pending -> false, nothing happens", d.get("ok") is False, d)
-
-            if NET_APPLY:
-                if cur["mode"] != "dhcp":
-                    print("SKIP net apply round trip: wired port is not on DHCP, no equivalent-settings test is possible")
+                addon = (await post(adm, "/portal/info", None, "GET"))[1].get("addon") is True       # a hand-built site: no host tools (TEZ-1019)
+                if addon:
+                    for who, s in (("installer", ins), ("homeowner", hom), ("administrator", adm)):
+                        for path in ("/api/net/apply", "/api/ts/logout", "/api/iot/run"):
+                            st, d = await post(s, path, {}); ok(f"add-on site: no {path} for the {who}", st == 404, st)
                 else:
-                    ip0 = wired["ipv4"][0]
-                    # 1) apply equivalent settings and confirm
-                    st, d = await post(adm, "/api/net/apply", {"iface": wired["name"], "mode": "dhcp", "revert_s": 60}); ok("net apply (equivalent DHCP settings) queued", st == 200 and d.get("ok"), (st, d))
-                    pend = None
-                    for _ in range(30):
-                        await asyncio.sleep(2)
-                        st, ns2 = await post(adm, "/api/net/status", None, "GET")
-                        if st == 200 and ns2.get("pending"):
-                            pend = ns2["pending"]; break
-                    ok("a pending change with a countdown appears", pend and 0 < pend["seconds_left"] <= 60, ns2 if not pend else pend)
-                    ok("job reports waiting for confirmation", (ns2.get("job") or {}).get("state") == "waiting", ns2.get("job"))
-                    left0 = pend["seconds_left"]
-                    st, d = await post(adm, "/api/net/apply", {"iface": wired["name"], "mode": "dhcp", "dns": ["9.9.9.9"], "revert_s": 300}); await asyncio.sleep(3)
-                    st, ns3 = await post(adm, "/api/net/status", None, "GET"); p3 = ns3.get("pending") or {}
-                    ok("a second change while one is pending does not reset or replace the countdown", p3 and p3["seconds_left"] < left0 and p3["seconds_left"] <= 60 and "9.9.9.9" not in str(p3), (left0, p3))
-                    st, d = await post(adm, "/api/net/confirm", {}); ok("confirm keeps the settings", d.get("ok") is True, d)
-                    await asyncio.sleep(2)
-                    st, ns4 = await post(adm, "/api/net/status", None, "GET")
-                    w4 = next(i for i in ns4["interfaces"] if i["name"] == wired["name"])
-                    ok("confirmed: nothing pending, same address, link up", not ns4.get("pending") and w4["ipv4"] == wired["ipv4"] and w4["state"] == "up", (ns4.get("pending"), w4["ipv4"], ip0))
-                    ok("the portal itself is still reachable after the change", st == 200)
-                    # 2) apply and DO NOT confirm: the timer must put the old file back
-                    st, d = await post(adm, "/api/net/apply", {"iface": wired["name"], "mode": "dhcp", "dns": ["9.9.9.9"], "revert_s": 30}); ok("second apply (not to be confirmed) queued", st == 200 and d.get("ok"), (st, d))
-                    seen = False
-                    for _ in range(15):
-                        await asyncio.sleep(2)
-                        st, ns5 = await post(adm, "/api/net/status", None, "GET")
-                        if ns5.get("pending"): seen = True; break
-                    ok("pending change visible", seen, ns5)
-                    reverted = False
-                    for _ in range(40):
-                        await asyncio.sleep(3)
-                        st, ns6 = await post(adm, "/api/net/status", None, "GET")
-                        if st == 200 and not ns6.get("pending") and (ns6.get("job") or {}).get("state") == "reverted":
-                            reverted = True; break
-                    ok("unconfirmed change was reverted by the safety timer", reverted, ns6.get("job"))
-                    w6 = next(i for i in ns6["interfaces"] if i["name"] == wired["name"])
-                    ok("after the revert the wired port is up with its address and DNS 9.9.9.9 is gone", w6["state"] == "up" and w6["ipv4"] == wired["ipv4"] and "9.9.9.9" not in (w6["config"].get("dns") or []), (w6["ipv4"], w6.get("config")))
-                    # 3) manual revert restores the very first file (wildcard) as the latest backup chain allows
-                    st, d = await post(adm, "/api/net/revert", {}); ok("manual revert queued", st == 200 and d.get("ok"), (st, d))
-                    for _ in range(20):
-                        await asyncio.sleep(2)
-                        st, ns7 = await post(adm, "/api/net/status", None, "GET")
-                        if (ns7.get("job") or {}).get("state") in ("reverted", "error"): break
-                    ok("manual revert completed", (ns7.get("job") or {}).get("state") == "reverted", ns7.get("job"))
-                    w7 = next(i for i in ns7["interfaces"] if i["name"] == wired["name"])
-                    ok("...and the node kept its address", w7["ipv4"] == wired["ipv4"] and w7["state"] == "up", w7["ipv4"])
+                    st, d = await post(ins, "/api/net/status", None, "GET"); ok("installer: net status", st == 200 and "interfaces" in d, (st, d))
+                    st, d = await post(hom, "/api/net/status", None, "GET"); ok("homeowner: net status refused", st == 403, (st, d))
+                    st, d = await post(hom, "/api/net/apply", {"iface": "enp4s0", "mode": "dhcp"}); ok("homeowner: net apply refused", st == 403, (st, d))
+                    st, d = await post(ins, "/api/ts/logout", {}); ok("installer still cannot touch the VPN", st == 403, (st, d))
+                    st, d = await post(ins, "/api/iot/run", {"what": "zigbee", "action": "disable"}); ok("installer still cannot touch radios", st == 403, (st, d))
+                    st, d = await post(ins, "/api/net/hack", {}); ok("unknown /api/net path -> 404", st == 404, (st, d))
+            if not addon:
+                async with aiohttp.ClientSession() as anon:
+                    r = await anon.get(B + "/api/net/status", ssl=False); ok("anon net status blocked", r.status == 401, r.status)
+                r = await adm.post(B + "/api/net/confirm", json={}, ssl=False); ok("net POST needs the CSRF header", r.status in (400, 403), r.status)
 
-            # ---- audit
-            st, d = await ws(adm, type="sentinel_link/audit"); blob = str(d.get("result"))
-            ok("audit records integration actions", all(k in blob for k in ("integ_flow_start", "integ_added", "integ_reload", "integ_disable")), blob[:200])
-            ok("audit has no passwords", PW not in blob and P not in blob)
+                # ---- network: validation through the real tool
+                st, d = await post(adm, "/api/net/status", None, "GET"); ns = d
+                ok("net status: editable wired ports, VPN not editable", st == 200 and ns.get("editable") and any(i["editable"] and i["kind"] == "lan" for i in ns["interfaces"]) and all(not i["editable"] for i in ns["interfaces"] if i["kind"] in ("vpn", "wifi")), (st, str(d)[:200]))
+                wired = next(i for i in ns["interfaces"] if i["editable"] and i["state"] == "up" and i["ipv4"])
+                cur = wired["config"]
+                gw = ns["gateway"]["via"]
+                bads = [({"iface": "tailscale0", "mode": "dhcp"}, "VPN port"), ({"iface": "wlo1", "mode": "dhcp"}, "Wi-Fi port"), ({"iface": "../../x", "mode": "dhcp"}, "path in name"),
+                        ({"iface": wired["name"], "mode": "static", "address": "999.1.1.1/24", "gateway": gw}, "bad address"),
+                        ({"iface": wired["name"], "mode": "static", "address": wired["ipv4"][0], "gateway": "8.8.8.8"}, "gateway outside"),
+                        ({"iface": wired["name"], "mode": "static", "address": "127.0.0.5/8", "gateway": "127.0.0.1"}, "loopback"),
+                        ({"iface": wired["name"], "mode": "dhcp", "dns": ["bad"]}, "bad dns"), ({"iface": wired["name"], "mode": "dhcp", "revert_s": 3}, "timer too short"),
+                        ({"iface": wired["name"], "mode": "dhcp", "revert_s": 99999}, "timer too long")]
+                for body, why in bads:
+                    st, d = await post(adm, "/api/net/plan", body); ok(f"net plan refuses {why}", st == 200 and d.get("ok") is False and d.get("error"), (st, d))
+                    st, d = await post(adm, "/api/net/apply", body); ok(f"net apply refuses {why} (nothing queued)", st == 400, (st, d))
+                st, d = await post(adm, "/api/net/plan", {"iface": wired["name"], "mode": "dhcp"}); ok("net plan accepts DHCP and describes it", d.get("ok") and "automatic" in d["summary"]["after"], d)
+                st, d = await post(adm, "/api/net/plan", {"iface": wired["name"], "mode": "static", "address": wired["ipv4"][0], "gateway": gw})
+                ok("net plan for a fixed address says the address may change", d.get("ok") and d["summary"]["after"].startswith("static"), d)
+                st, d = await post(adm, "/api/net/confirm", {}); ok("confirm with nothing pending -> false, nothing happens", d.get("ok") is False, d)
+
+                if NET_APPLY:
+                    if cur["mode"] != "dhcp":
+                        print("SKIP net apply round trip: wired port is not on DHCP, no equivalent-settings test is possible")
+                    else:
+                        ip0 = wired["ipv4"][0]
+                        # 1) apply equivalent settings and confirm
+                        st, d = await post(adm, "/api/net/apply", {"iface": wired["name"], "mode": "dhcp", "revert_s": 60}); ok("net apply (equivalent DHCP settings) queued", st == 200 and d.get("ok"), (st, d))
+                        pend = None
+                        for _ in range(30):
+                            await asyncio.sleep(2)
+                            st, ns2 = await post(adm, "/api/net/status", None, "GET")
+                            if st == 200 and ns2.get("pending"):
+                                pend = ns2["pending"]; break
+                        ok("a pending change with a countdown appears", pend and 0 < pend["seconds_left"] <= 60, ns2 if not pend else pend)
+                        ok("job reports waiting for confirmation", (ns2.get("job") or {}).get("state") == "waiting", ns2.get("job"))
+                        left0 = pend["seconds_left"]
+                        st, d = await post(adm, "/api/net/apply", {"iface": wired["name"], "mode": "dhcp", "dns": ["9.9.9.9"], "revert_s": 300}); await asyncio.sleep(3)
+                        st, ns3 = await post(adm, "/api/net/status", None, "GET"); p3 = ns3.get("pending") or {}
+                        ok("a second change while one is pending does not reset or replace the countdown", p3 and p3["seconds_left"] < left0 and p3["seconds_left"] <= 60 and "9.9.9.9" not in str(p3), (left0, p3))
+                        st, d = await post(adm, "/api/net/confirm", {}); ok("confirm keeps the settings", d.get("ok") is True, d)
+                        await asyncio.sleep(2)
+                        st, ns4 = await post(adm, "/api/net/status", None, "GET")
+                        w4 = next(i for i in ns4["interfaces"] if i["name"] == wired["name"])
+                        ok("confirmed: nothing pending, same address, link up", not ns4.get("pending") and w4["ipv4"] == wired["ipv4"] and w4["state"] == "up", (ns4.get("pending"), w4["ipv4"], ip0))
+                        ok("the portal itself is still reachable after the change", st == 200)
+                        # 2) apply and DO NOT confirm: the timer must put the old file back
+                        st, d = await post(adm, "/api/net/apply", {"iface": wired["name"], "mode": "dhcp", "dns": ["9.9.9.9"], "revert_s": 30}); ok("second apply (not to be confirmed) queued", st == 200 and d.get("ok"), (st, d))
+                        seen = False
+                        for _ in range(15):
+                            await asyncio.sleep(2)
+                            st, ns5 = await post(adm, "/api/net/status", None, "GET")
+                            if ns5.get("pending"): seen = True; break
+                        ok("pending change visible", seen, ns5)
+                        reverted = False
+                        for _ in range(40):
+                            await asyncio.sleep(3)
+                            st, ns6 = await post(adm, "/api/net/status", None, "GET")
+                            if st == 200 and not ns6.get("pending") and (ns6.get("job") or {}).get("state") == "reverted":
+                                reverted = True; break
+                        ok("unconfirmed change was reverted by the safety timer", reverted, ns6.get("job"))
+                        w6 = next(i for i in ns6["interfaces"] if i["name"] == wired["name"])
+                        ok("after the revert the wired port is up with its address and DNS 9.9.9.9 is gone", w6["state"] == "up" and w6["ipv4"] == wired["ipv4"] and "9.9.9.9" not in (w6["config"].get("dns") or []), (w6["ipv4"], w6.get("config")))
+                        # 3) manual revert restores the very first file (wildcard) as the latest backup chain allows
+                        st, d = await post(adm, "/api/net/revert", {}); ok("manual revert queued", st == 200 and d.get("ok"), (st, d))
+                        for _ in range(20):
+                            await asyncio.sleep(2)
+                            st, ns7 = await post(adm, "/api/net/status", None, "GET")
+                            if (ns7.get("job") or {}).get("state") in ("reverted", "error"): break
+                        ok("manual revert completed", (ns7.get("job") or {}).get("state") == "reverted", ns7.get("job"))
+                        w7 = next(i for i in ns7["interfaces"] if i["name"] == wired["name"])
+                        ok("...and the node kept its address", w7["ipv4"] == wired["ipv4"] and w7["state"] == "up", w7["ipv4"])
+
+                # ---- audit
+                st, d = await ws(adm, type="sentinel_link/audit"); blob = str(d.get("result"))
+                ok("audit records integration actions", all(k in blob for k in ("integ_flow_start", "integ_added", "integ_reload", "integ_disable")), blob[:200])
+                ok("audit has no passwords", PW not in blob and P not in blob)
     finally:
         async with jar() as adm:
             st, me = await login(adm, ADMIN, P)

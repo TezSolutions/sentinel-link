@@ -36,8 +36,8 @@ def _device_cmds() -> dict[str, dict[str, tuple]]:
 
 
 def _caps(hass, user) -> frozenset[str]:
-    from . import CAPS, _role
-    return frozenset(CAPS.get(_role(hass, user), ()))
+    from . import _caps_of
+    return _caps_of(hass, user)
 
 
 def _err(connection, msg, key: str, **args: Any) -> None:
@@ -88,11 +88,13 @@ def _on_node(hass, eid: str) -> bool:
     return er.async_get(hass).async_get(eid) is not None
 
 
-async def _check_refs(hass, model: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+async def _check_refs(hass, model: dict[str, Any], user) -> tuple[str, dict[str, Any]] | None:
     """Every entity must be on this node; a button trigger must be one the device offers (in-process
     device_automation/trigger/list, P3-0 decision a). -> error (key, args) or None."""
+    from .vision import usable
+    ok = usable(hass, user)
     for eid in rs.entity_refs(model):
-        if not _on_node(hass, eid):
+        if not _on_node(hass, eid) or not ok(eid):
             return "unknown_entity", {"entity_id": eid}
     devs = rs.device_refs(model)
     if not devs:
@@ -235,7 +237,7 @@ async def ws_automation_save(hass, connection, msg):
     if am.needs_automate(model) and "automate" not in caps:
         _err(connection, msg, "not_allowed")
         return
-    bad = await _check_refs(hass, model)
+    bad = await _check_refs(hass, model, connection.user)
     if bad:
         _err(connection, msg, bad[0], **bad[1])
         return
@@ -501,7 +503,7 @@ async def ws_script_save(hass, connection, msg):
     if am.needs_automate(model) and "automate" not in caps:
         _err(connection, msg, "not_allowed")
         return
-    bad = await _check_refs(hass, model)
+    bad = await _check_refs(hass, model, connection.user)
     if bad:
         _err(connection, msg, bad[0], **bad[1])
         return

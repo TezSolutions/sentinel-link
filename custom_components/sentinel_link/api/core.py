@@ -164,6 +164,25 @@ class ApiState:
         gs = self.hass.data.get("sentinel_link_gateway")
         return gs is not None and gs.member_for(user) is not None
 
+    def manages_people(self, user: Any) -> bool:
+        """On top of the admin role: may this person touch OTHER people's sign-in links and tokens? The hub's own rule for managing users
+        (hub_mgmt, TEZ-1039), so an administrator with household limits is refused here as in /users."""
+        api = (self.hass.data.get("hub_mgmt") or {}).get("user_api")
+        if hasattr(api, "may_manage"):
+            return api.may_manage(user)
+        gs = self.hass.data.get("sentinel_link_gateway")      # a hub without (or with an older) hub_mgmt
+        if gs is None or getattr(user, "is_owner", False):
+            return True
+        m = gs.member_for(user)
+        return m is not None and m.manages_people
+
+    def history_role(self, svc: Any, user: Any) -> str:
+        """The hub role to read the sign-in history and its settings with: household limits included (LoginService.reader_role, TEZ-1040)."""
+        if hasattr(svc, "reader_role"):
+            return svc.reader_role(user)
+        role = svc.role_of(user)                              # an older hub_mgmt
+        return role if role == "superadmin" or self.manages_people(user) else "limited"
+
     # ------------------------------------------------------------------ Link credentials
     async def authenticate(self, token: str, request: Any) -> tuple[Any, dict[str, Any], str | None] | None:
         """Validate a Link bearer token -> (hub user, token record, effective role). Users and roles are read
@@ -261,8 +280,20 @@ class ApiState:
             platform=ent.platform or "",
         )
 
-    def can(self, cfg: rbac.RbacConfig, role: str | None, entity_id: str, action: str) -> bool:
-        return cfg.can(role, self.entity_ctx(entity_id), action)
+    def household_ok(self, user: Any) -> Any:
+        """entity_id -> bool: the owner's household limits (gateway v2: areas, hidden entities) hold on this API too (TEZ-1037). A user
+        without an assignment has none: their API role and the exposure settings decide alone, as before."""
+        gs = self.hass.data.get("sentinel_link_gateway")
+        if gs is None or (user.id not in gs.members and user.id not in gs.invalid_members):
+            return lambda _eid: True
+        m = gs.member_for(user)
+        if m is None or user.id in gs.invalid_members:
+            return lambda _eid: False
+        from ..gateway.session import Scope
+        return Scope(self.hass, m).ok
+
+    def can(self, cfg: rbac.RbacConfig, role: str | None, entity_id: str, action: str, user: Any) -> bool:
+        return cfg.can(role, self.entity_ctx(entity_id), action) and self.household_ok(user)(entity_id)
 
     # ------------------------------------------------------------- serialise
     def serialize(self, state: State, cfg: rbac.RbacConfig | None = None, role: str | None = None) -> dict[str, Any]:
@@ -292,7 +323,8 @@ class ApiState:
         role = self.role_for(user, cap)
         if role is None:
             return cfg, role, []
-        states = [s for s in self.hass.states.async_all() if cfg.can(role, self.entity_ctx(s.entity_id), rbac.READ)]
+        ok = self.household_ok(user)
+        states = [s for s in self.hass.states.async_all() if cfg.can(role, self.entity_ctx(s.entity_id), rbac.READ) and ok(s.entity_id)]
         return cfg, role, states
 
     # ---------------------------------------------------------------- audit
@@ -367,7 +399,7 @@ class ApiState:
             key = (user.id, sub.get("cap"))
             if key not in by_user:
                 role = self.role_for(user, sub.get("cap"))
-                by_user[key] = (role, cfg.can(role, ctx, rbac.READ))
+                by_user[key] = (role, cfg.can(role, ctx, rbac.READ) and self.household_ok(user)(entity_id))
             role, visible = by_user[key]
             if not visible:
                 continue
@@ -400,7 +432,7 @@ class ApiState:
     @callback
     def _on_login(self, event: Event) -> None:
         """Sign-in history -> realtime `login` event (and `login_alert` when it triggers an alert), each subscriber getting only what
-        they may read: homeowner/admin/vendor see everybody's, everyone else only their own.  Passwords/tokens are never in an entry."""
+        they may read: homeowner/admin/vendor see everybody's, everyone else and whoever has household limits only their own.  Passwords/tokens are never in an entry."""
         if not self.enabled or not self.subscribers:
             return
         svc = (self.hass.data.get("hub_mgmt") or {}).get("logins")
@@ -412,7 +444,7 @@ class ApiState:
         for sub in list(self.subscribers.values()):
             try:
                 u = sub["user"]
-                hub_role = svc.role_of(u)
+                hub_role = self.history_role(svc, u)
                 link_role = self.role_for(u, sub.get("cap"))
                 if not svc.log.visible(e, u.id, hub_role, link_role):
                     continue

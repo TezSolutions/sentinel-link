@@ -132,8 +132,11 @@ async def config(s, base, ph):
     return (await link(s, base, "POST", f"/gateway/mobile_app/webhook/{ph['wid']}", ph["access"], json={"type": "get_config"}))[0]
 
 
+T0 = time.time() - 5      # only what this run put there: an earlier suite on the same node leaves its own entries
+
+
 async def history(web, n=60):
-    return [(e["outcome"], e["item"]) for e in (await web.ok("hub_mgmt/login_list", limit=n))["logins"]]
+    return [(e["outcome"], e["item"]) for e in (await web.ok("hub_mgmt/login_list", limit=n))["logins"] if e["ts"] >= T0]
 
 
 async def main():

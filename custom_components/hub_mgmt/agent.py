@@ -103,14 +103,17 @@ def _speaker(hass, S, user):
 
 
 def _target(hass, S, eid: str):
-    ent = er.async_get(hass).async_get(eid)
+    ereg = er.async_get(hass)
+    ent = ereg.async_get(eid)
+    cams = S.P.cameras_of(eid, [e.entity_id for e in er.async_entries_for_device(ereg, ent.device_id, True) if e.entity_id.startswith("camera.")]
+                          if ent is not None and ent.device_id else [], hass.states.async_entity_ids("camera"))
     if ent is None:
-        return S.Target(eid)
+        return S.Target(eid, cameras=cams)
     area = ent.area_id
     if area is None and ent.device_id:
         dev = dr.async_get(hass).async_get(ent.device_id)
         area = dev.area_id if dev else None
-    return S.Target(eid, area, ent.device_id, ent.device_class or ent.original_device_class)
+    return S.Target(eid, area, ent.device_id, ent.device_class or ent.original_device_class, cams)
 
 
 def _row(hass, eid: str, decision: str | None = None) -> dict[str, Any]:

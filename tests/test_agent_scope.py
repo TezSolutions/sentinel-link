@@ -170,6 +170,12 @@ def test_member_narrowing_applies():
     assert S.decide(denied, ON, KITCHEN_LIGHT, write=True) == "deny:out_of_scope"
 
 
+def test_the_agent_does_not_read_out_a_hidden_cameras_values():
+    m, st = M("adult", deny_entities=["camera.porch"]), T("sensor.porch_person_count", "porch", "dev_p1", None, ("camera.porch",))
+    assert S.decide(m, ON, st, write=False) == "deny:out_of_scope"
+    assert S.decide(M("adult"), ON, st, write=False) == S.READ
+
+
 def test_child_without_areas_sees_nothing():
     assert S.decide(M("child"), ON, KITCHEN_LIGHT, write=False) == "deny:out_of_scope"
 
