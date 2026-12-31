@@ -529,7 +529,7 @@ def core(mods, monkeypatch):
     """The real api/core.py on the same stand-ins."""
     sl = "custom_components.sentinel_link.api"
     for n, attrs in {"homeassistant.const": {"EVENT_STATE_CHANGED": "state_changed"}, "homeassistant.helpers.device_registry": {}, "homeassistant.helpers.entity_registry": {},
-                     "homeassistant.helpers.event": {"async_track_time_interval": None}, f"{sl}.commands": {}, f"{sl}.netaddr": {},
+                     "homeassistant.helpers.event": {"async_track_time_interval": None}, f"{sl}.commands": {}, f"{sl}.netaddr": {}, f"{sl}.support": {"reset_support_accounts": lambda *_a: asyncio.sleep(0)},
                      f"{sl}.cloud": {"CloudChannel": lambda st: types.SimpleNamespace(check_admin=lambda: asyncio.sleep(0), stop=lambda: None)}}.items():
         m = types.ModuleType(n)
         m.__dict__.update(attrs)

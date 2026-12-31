@@ -11,6 +11,7 @@ from homeassistant.components import websocket_api
 
 from . import discovery
 from .core import API_DATA, ApiState
+from .support import reset_support_accounts
 from .tokens import Throttle as tok_throttle
 from .auth import AUTH_VIEWS
 from .views import ALL_VIEWS
@@ -36,6 +37,7 @@ async def async_setup_api(hass: HomeAssistant, entry: ConfigEntry, cfg: dict[str
     await async_setup_gateway(hass, st)     # gateway v2 (TEZ-640 P1-3): same tokens, same on/off switch
     from .idtoken import async_setup_identity
     await async_setup_identity(hass)        # Google / Apple sign-in links (TEZ-790 H1)
+    await reset_support_accounts(hass, st)
     if enabled:
         await discovery.async_register(hass, version)
     else:

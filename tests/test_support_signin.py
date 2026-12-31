@@ -60,7 +60,7 @@ def s(m, g):  # noqa: F811
     load(HM + ".client_addr", "hub_mgmt/client_addr.py")
     load(SL + ".const", "sentinel_link/const.py")
     out = N(**{n: load(f"{SL}.api.{n}", f"sentinel_link/api/{n}.py") for n in (
-        "rbac", "commands", "netaddr", "cloud_rules", "cloud", "core", "openapi", "views", "auth", "identity", "tez_idtoken", "idtoken", "websocket")})
+        "rbac", "commands", "netaddr", "cloud_rules", "cloud", "support", "core", "openapi", "views", "auth", "identity", "tez_idtoken", "idtoken", "websocket")})
     ent = sys.modules[HM + ".entities"]
     ent._role, ent._audit = m.pkg._role, lambda *a, **k: None
     out.keys_page = load(HM + ".service_tokens_real", "hub_mgmt/service_tokens.py")
@@ -331,3 +331,171 @@ def test_the_cloud_page(h):
     c.approve_debug(30, h.people["adm"])
     assert c.status()["enrolled_by"] == c.status()["debug"]["approved_by"] == "adm"
     assert c.status()["debug"]["approved_until"] > time.time()
+
+
+# ------------------------------------------------------------------ what was opened that way before the update
+class Used(Site):
+    """The administrator used the gap: `mine` is what they hold. Support and `adm` also have things of their own."""
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.saved = []
+        self.entries = [N(entry_id=e, data={"user_id": u, "webhook_id": w}) for e, u, w in (
+            ("e1", "vendor", "wh-vendor"), ("e2", "vendor", "wh-hub-only"), ("e3", "adm", "wh-adm"))]
+        self.config_entries = N(async_entries=lambda _d: list(self.entries), async_remove=self.drop_entry)
+        for uid in ("vendor", "adm"):
+            self.add_phone(uid)
+            for tid, kind in ((uid + "-portal", "normal"), (uid + "-core", "long_lived_access_token")):
+                self.people[uid].refresh_tokens[tid] = self.hub_sessions[tid] = N(id=tid, token_type=kind)
+        self.gs.save = lambda: self.saved.append("gateway")
+        self.ids.persist = lambda: self.saved.append("links")
+        self.link.persist = lambda: self.saved.append("api")
+
+    async def drop_entry(self, eid):
+        self.entries = [e for e in self.entries if e.entry_id != eid]
+
+    def async_remove_refresh_token(self, rt):
+        super().async_remove_refresh_token(rt)
+        for u in self.people.values():
+            u.refresh_tokens.pop(rt.id, None)
+
+    async def works(self, token):
+        return bool(await self.link.authenticate(token, Req(self)))
+
+    def reset(self):
+        return self.s.support.reset_support_accounts(self, self.link)
+
+
+@pytest.fixture
+def used(m, g, s, monkeypatch):  # noqa: F811
+    return Used(m, g, s, monkeypatch)
+
+
+def test_what_was_opened_through_the_gap_ends_with_the_update(used):
+    """An access key made with the wrong key names support as its maker, and a session names nobody: only a fresh start ends them."""
+    async def run():
+        h, book = used, used.link.book
+        h.ids.store.link_pending("vendor", "google", "me@example.com", "adm")
+        h.ids.store.note_portal_session("vendor", "google", "vendor-portal")
+        key, app = h.key("vendor", by="vendor"), book.issue_session("vendor", "app", method="google")
+        others = [h.key("adm"), h.key("viewer", by="vendor"), book.issue_session("adm", "app")["access_token"]]
+        code, invite = book.new_code("app", "app://cb", "x" * 43, "vendor"), book.new_invite("vendor", "vendor")[0]
+        h.link.pending["t"] = {"user_id": "vendor", "exp": time.time() + 99}
+        closed = []
+        h.link.token_listeners.append(closed.extend)
+        assert await h.works(key) and await h.works(app["access_token"])
+        await h.reset()
+        assert not await h.works(key) and not await h.works(app["access_token"]) and book.refresh(app["refresh_token"], "app") is None
+        assert not [t for t in (*book.tokens.values(), *book.access.values()) if t["user_id"] == "vendor"] and app["refresh_id"] in closed
+        assert book.redeem_code(code, "app", "app://cb", "x") is None and book.peek_invite(invite) is None and not h.link.pending
+        assert "vendor" not in h.ids.store.links and "vendor" not in h.ids.store.portal and not h.gs.devices.get("wh-vendor")
+        assert "hook-vendor" not in h.gs.hooks and [e.entry_id for e in h.entries] == ["e3"]
+        assert set(h.hub_sessions) == {"vendor-core", "adm-portal", "adm-core"}        # nobody gets a token of the hub core this way
+        assert all([await h.works(k) for k in others]) and h.gs.devices["wh-adm"] and h.gs.hooks["hook-adm"]
+        assert h.saved[-1] == "api"                                                    # "done" is written last
+        (e,) = h.link.audit_rows(h.people["adm"], list(h.people.values()), 9)
+        assert e["action"] == "support_reset" and e["data"] == {"links": 1, "keys": 1, "app_sessions": 1, "portal_sessions": 1, "phones": 1} and hidden(e)
+    asyncio.run(run())
+
+
+def test_it_happens_once_and_also_after_a_restart(used):
+    async def run():
+        h = used
+        h.ids.store.link_self("vendor", "google", "sub-ravi", "ravi@example.com")
+        await h.reset()
+        assert h.ids.store.links["vendor"]["google"]["status"] == "active"             # support's own link takes its password: it stays
+        key = h.key("vendor")
+        await h.reset()
+        assert await h.works(key)
+        kept = json.loads(json.dumps(h.link._data_to_save()))
+        again = h.link = h.data["sentinel_link_api"] = h.s.core.ApiState(h, "e", True, "n", "1")
+        again.store = N(async_load=lambda: asyncio.sleep(0, kept), async_delay_save=lambda *a: None)
+        await again.async_load()
+        await h.s.support.reset_support_accounts(h, again)
+        assert await h.works(key)
+    asyncio.run(run())
+
+
+def test_it_waits_until_the_support_account_is_known(used):
+    """hub_mgmt names it and may load later; the minute sweep comes back to it. A failure must not stop the hub, nor count as done."""
+    async def run():
+        h, hm = used, used.data["hub_mgmt"]
+        key = h.key("vendor")
+        hm["superadmins"] = []
+        await h.reset()
+        assert not h.link.support_reset and await h.works(key)
+        hm["superadmins"] = ["vendor", "not-there"]
+
+        async def broken(_eid):
+            raise RuntimeError
+        h.config_entries.async_remove = broken
+        await h.reset()
+        assert not h.link.support_reset
+        h.config_entries.async_remove = h.drop_entry
+        h.link._end_idle_phones = h.link.cloud.check_admin = lambda: asyncio.sleep(0)
+        await h.link._sweep()
+        assert h.link.support_reset == {"vendor"} and not await h.works(key)
+    asyncio.run(run())
+
+
+# ------------------------------------------------------------------ smaller findings of the security check (TEZ-1186)
+def test_a_link_does_not_say_who_made_it(h):
+    async def run():
+        await h.links("vendor", action="link_email", user_id="viewer", email="v@example.com")
+        st, r = await h.rest(h.s.idtoken.IdentitiesView, "adm", user_id="viewer")
+        assert st == 200 and r["links"][0]["email_hint"] and hidden(r)
+        assert h.ids.store.linked_by("viewer", "google") == "vendor"
+    asyncio.run(run())
+
+
+def test_a_wrong_password_for_support_in_the_log(h):
+    for typed in ("Vendor", "viewer"):
+        h.link.log(None, None, "auth:login", "app", "failed", {"username": typed})
+    users = list(h.people.values())
+    assert [e["data"]["username"] for e in h.link.audit_rows(h.people["adm"], users, 9)] == ["viewer", SHOWN]
+    assert [e["data"]["username"] for e in h.link.audit_rows(h.people["vendor"], users, 9)] == ["viewer", "Vendor"]
+
+
+def test_removing_a_link_ends_the_portal_sessions_started_with_it(h):
+    async def run():
+        h.ids.store.link_self("viewer", "google", "s", "v@example.com")
+        for tid in ("google-1", "password-1"):
+            h.hub_sessions[tid] = N(id=tid)
+        for tid in ("google-1", "gone-already"):
+            h.ids.store.note_portal_session("viewer", "google", tid)
+        assert (await h.links("adm", action="unlink", user_id="viewer"))[0] == 200
+        assert set(h.hub_sessions) == {"password-1"} and not h.ids.store.portal
+    asyncio.run(run())
+
+
+def test_the_hubs_list_of_people_through_the_gateway(h, monkeypatch):
+    """`config/auth/list` is the hub core's own command: it knows no support account."""
+    async def run():
+        class Core:                                  # the hub core's connection: answers with everybody
+            def __init__(self, _logger, _hass, send, *_a):
+                self.send = send
+
+            def async_handle(self, msg):
+                self.send({"id": msg["id"], "type": "result", "success": True, "result": [{"id": u.id, "name": u.name} for u in h.people.values()]})
+
+            def async_handle_close(self):
+                pass
+        ha = "homeassistant."
+        for name, attrs in ((ha + "components.websocket_api", {"messages": N()}), (ha + "components.websocket_api.connection", {"ActiveConnection": Core, "current_connection": N(set=lambda _c: None)}),
+                            (ha + "components.websocket_api.http", {"WebSocketAdapter": object}), (ha + "helpers.json", {"json_bytes": None}), (ha + "util.json", {"json_loads": json.loads}),
+                            (ha + "helpers.target", {"TargetSelection": object, "async_extract_referenced_entity_ids": None})):
+            x = types.ModuleType(name)
+            x.__dict__.update(attrs)
+            monkeypatch.setitem(sys.modules, name, x)
+        spec = importlib.util.spec_from_file_location(GW + ".session_real", CC / "sentinel_link/gateway/session.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        for who, sees in (("adm", False), ("owner", False), ("vendor", True)):
+            got = []
+            sess = N(gs=h.gs, hass=N(loop=N(call_later=lambda *_a: None)), user_id=who, conn=N(user=h.people[who]), logger=None, remote=None, send=got.append)
+            msg = {"id": 7, "type": "config/auth/list"}
+            if real.GatewaySession._cls_admin_read(sess, msg, 7, msg["type"]) == real.PASS:
+                Core(None, None, got.append).async_handle(msg)
+            assert got[0]["id"] == 7 and hidden(got) is not sees and {"adm", "home"} <= {p["id"] for p in got[0]["result"]}, who
+        assert real.GatewaySession._cls_admin_read(sess, {}, 8, "person/list") == real.PASS
+    asyncio.run(run())

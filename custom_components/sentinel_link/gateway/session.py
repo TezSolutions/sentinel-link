@@ -488,6 +488,16 @@ class GatewaySession:
         ch.conn.async_handle(msg)
         return HANDLED
 
+    def _cls_admin_read(self, m: dict[str, Any], mid: int, t: str) -> str:
+        gs = self.gs
+        if t != "config/auth/list" or gs.is_support(self.user_id or ""):
+            return PASS
+        # the hub's own list of people: without the support account, as in /members (TEZ-1085)
+        ch = _Child(self, mid, dict(m), "once", _result_filter(lambda people: [p for p in people or [] if not gs.is_support(p.get("id"))]))
+        ch.start()
+        self.hass.loop.call_later(30, ch.close)
+        return HANDLED
+
     def _cls_read_entities(self, m: dict[str, Any], mid: int, t: str) -> str:
         assert self.member is not None and self.scope is not None
         if not self.member.scoped:

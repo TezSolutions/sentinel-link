@@ -24,12 +24,19 @@ Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This f
   administrator could link their own Google address to the Tez Solutions support account, or make an access key for it, and sign in as support.
   For an administrator that account is now not found. An administrator can no longer change the sign-in links of another administrator or make
   an access key for them either; everybody does that for their own account.
-- **Links and access keys that somebody else put on the support account stop working** with this version. App and portal sessions that were
-  already started with such a link go on: **after the update, support opens My account, removes any Google or Apple link that is not its own,
-  and ends sessions it does not know.**
+- **The Tez Solutions support account is signed out everywhere, once**, at the first start with this version (TEZ-1085). What somebody opened
+  through the gap above cannot be told from support's own, so all of it goes: portal sessions, app sessions, access keys, phones, and Google or
+  Apple links that support did not make. **After the update, support signs in again with its password, and makes new access keys and adds its
+  phones again where it needs them. Before the update, check whether a service at the site uses an access key of support.** Tokens of the hub core
+  itself stay: nobody could get one this way. The Link API log says how much was ended (`support_reset`). It happens once for each support
+  account, also for one that is named in the configuration later.
+- **Links and access keys that somebody else puts on the support account do not count**, whichever way they get there (TEZ-1085).
+- **Removing a Google or Apple link through the Link API** now also ends the portal sessions started with it, for everybody, as in the portal (TEZ-1085).
+- The list of a person's sign-in links no longer has `linked_by`, the id of who made the link (TEZ-1085).
 - **The support account's name and id are no longer shown** in the lists of access keys, the Link API log, the gateway log, the gateway's
-  `/devices` and the cloud page, old entries included. The sign-in history names it "Tez Solutions support" when it adds or removes
-  somebody else's key; entries from before keep the name. An administrator or home owner can still remove an access key of support (TEZ-1085).
+  `/devices`, the hub's list of people through the gateway (`config/auth/list`) and the cloud page, old entries
+  included. The sign-in history names it "Tez Solutions support" when it adds or removes somebody else's key; entries from before keep the
+  name. An administrator or home owner can still remove an access key of support (TEZ-1085).
 
 ## 1.10.4 (29 Dec 2026)
 

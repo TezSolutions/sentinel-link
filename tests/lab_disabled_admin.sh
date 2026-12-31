@@ -6,7 +6,7 @@ set -euo pipefail
 HAI="${1:-ghcr.io/home-assistant/home-assistant:2026.12.1}"; REPO="$(cd "$(dirname "$0")/.." && pwd)"; HUB="$(cd "${2:-$REPO}" && pwd)"
 docker run --rm --name "tez1083-$$" --network none --memory 2g -v "$REPO/tests:/tests:ro" -v "$HUB/custom_components:/cc:ro" -e PYTHONDONTWRITEBYTECODE=1 --entrypoint bash "$HAI" -c '
 set -e; mkdir -p /c/custom_components /s; chmod 700 /s; cp -r /cc/hub_mgmt /cc/sentinel_link /c/custom_components/; export GW_STATE=/s
-conf(){ printf "http:\n  server_host: 127.0.0.1\nconfig:\nwebsocket_api:\nperson:\nhub_mgmt:\n%s" "$1" > /c/configuration.yaml; }
+conf(){ printf "http:\n  server_host: 127.0.0.1\nconfig:\nwebsocket_api:\nperson:\nmobile_app:\nhub_mgmt:\n%s" "$1" > /c/configuration.yaml; }
 hub(){ python3 -m homeassistant -c /c >> /s/ha.log 2>&1 & H=$!; }
 conf ""; hub; timeout 150 python3 /tests/e2e_disabled_admin.py seed
 kill $H; wait $H || true                # the support account is named in the configuration only

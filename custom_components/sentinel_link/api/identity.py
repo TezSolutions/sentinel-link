@@ -114,7 +114,7 @@ class IdentityStore:
         self._expire(time.time() if now is None else now)
         out = []
         for p, r in sorted((self.links.get(user_id) or {}).items()):
-            out.append({k: r.get(k) for k in ("provider", "email_hint", "linked_at", "linked_by", "status", "expires")})
+            out.append({k: r.get(k) for k in ("provider", "email_hint", "linked_at", "status", "expires")})
         return out
 
     def count(self) -> int:

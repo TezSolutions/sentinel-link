@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """What a home owner can do with a disabled administrator and a disabled Tez support account (TEZ-1083), and what an administrator can do
-with the support account's sign-in through the Link API (TEZ-1085), on a real hub core.
+with the support account's sign-in through the Link API (TEZ-1085), on a real hub core. What the later support account opened before its first start
+as such must have ended.
 
 Run by lab_disabled_admin.sh, in two parts, because the support account is named in the hub's configuration, which is read at start:
   seed    owner, administrator `boss`, support account `tezsup`, home owner `home`, viewer `kid`; Sentinel Link on; $GW_STATE/vendor_id
   check   both accounts are disabled the way the hub core does it, then every door is tried as the home owner
 Throwaway container only. Prints no password or token. Exit status: number of failed checks (capped at 100)."""
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import secrets
 import sys
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 
@@ -52,6 +56,32 @@ async def broker() -> None:
     await asyncio.start_server(client, "127.0.0.1", 1883)
 
 
+async def app_tokens(s, username: str, password: str) -> dict:
+    """The lab app signs in with a password -> its whole answer, refresh token included (G.app_session gives the access token only)."""
+    v = secrets.token_urlsafe(48)
+    f = {"client_id": G.ADMIN_APP[0], "redirect_uri": G.ADMIN_APP[1], "state": "s", "code_challenge_method": "S256", "response_type": "code",
+         "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode(), "username": username, "password": password}
+    async with s.post(f"{V1}/auth/authorize", data=f, allow_redirects=False) as r:
+        code = parse_qs(urlparse(r.headers.get("Location", "")).query).get("code", [""])[0]
+    async with s.post(f"{V1}/auth/token", data={"grant_type": "authorization_code", "code": code, "code_verifier": v, "client_id": f["client_id"],
+                                                "redirect_uri": f["redirect_uri"]}) as r:
+        return await r.json(content_type=None)
+
+
+async def still_works(s, old: dict) -> dict:
+    """Which of the things from before the restart still open something."""
+    out = {}
+    async with s.post(f"{G.BASE}/auth/token", data={"grant_type": "refresh_token", "refresh_token": old["portal"], "client_id": G.CLIENT_ID}) as r:
+        out["portal"] = r.status == 200
+    async with s.post(f"{V1}/auth/token", data={"grant_type": "refresh_token", "refresh_token": old["app"], "client_id": G.ADMIN_APP[0]}) as r:
+        out["app"] = r.status == 200
+    out["key"] = (await G.rest(s, "GET", f"{V1}/entities", old["key"]))[0] == 200
+    out["core"] = (await G.rest(s, "GET", f"{G.BASE}/api/config", old["core"]))[0] == 200
+    async with s.post(f"{G.BASE}/api/webhook/{old['hook']}", json={"type": "get_config", "data": {}}) as r:
+        out["hook"] = "version" in await r.text()          # an unknown webhook answers 200 with nothing
+    return out
+
+
 async def seed() -> None:
     await broker()
     async with aiohttp.ClientSession() as s:
@@ -81,7 +111,21 @@ async def seed() -> None:
         r = await G.native_cmds(s, tok, [{"type": "sentinel_link/set_enabled", "enabled": True},
                                          {"type": "sentinel_link/client_save", "client_id": G.ADMIN_APP[0], "name": "Lab app", "redirect_uris": [G.ADMIN_APP[1]]}])
         ck("its API is on", all(x.get("success") for x in r), r)
-        G._save("people.json", {"ids": ids, "pw": pw})
+        # opened as the later support account before the hub knows it as such: all of it must end at the next start, boss's must not (TEZ-1085)
+        old = {}
+        for name in ("tezsup", "boss"):
+            rt = await G.ha_login(s, name, pw[name])
+            t = await G.ha_refresh(s, rt)
+            key, core = await G.native_cmds(s, t, [{"type": "sentinel_link/token_create", "user_id": ids[name], "name": "Before", "max_role": "manager"},
+                                                   {"type": "auth/long_lived_access_token", "client_name": "Service", "lifespan": 1}])
+            app = await app_tokens(s, name, pw[name])
+            async with s.post(f"{G.BASE}/api/mobile_app/registrations", headers={"Authorization": f"Bearer {t}"}, json={
+                    "device_id": name, "app_id": "lab", "app_name": "Lab", "app_version": "1", "device_name": name, "manufacturer": "x", "model": "x",
+                    "os_name": "x", "os_version": "1", "supports_encryption": False}) as resp:
+                hook = (await resp.json()).get("webhook_id") if resp.status == 201 else None
+            old[name] = {"portal": rt, "key": (key.get("result") or {}).get("token"), "core": core.get("result"), "app": app.get("refresh_token"), "hook": hook}
+            ck(f"{name} has a session, a key, a hub token, an app session and a phone registration", all(old[name].values()), {k: bool(v) for k, v in old[name].items()})
+        G._save("people.json", {"ids": ids, "pw": pw, "old": old})
         with open(os.path.join(G.STATE, "vendor_id"), "w") as f:
             f.write(ids["tezsup"])
         await asyncio.sleep(12)          # the core writes its accounts with a delay
@@ -95,6 +139,11 @@ async def check() -> None:
         d = G._load("people.json")
         ids, pw = d["ids"], d["pw"]
         tok = await G.owner_ha(s)
+
+        print("-- the first start with this support account (TEZ-1085)")
+        for name, ended in (("tezsup", {"portal", "app", "key", "hook"}), ("boss", set())):
+            w = await still_works(s, d["old"][name])
+            ck(f"{name}: ended are {sorted(ended) or 'none'}, the rest works", {k for k, v in w.items() if not v} == ended, w)
 
         async def cmd(token, **m):
             return (await G.native_cmds(s, token, [m]))[0]
@@ -153,6 +202,13 @@ async def check() -> None:
         for where, data in shown.items():
             text = json.dumps(data)
             ck(f"{where}: support is there as Tez Solutions support only", "Tez Solutions support" in text and SECRET_NAME not in text and ids["tezsup"] not in text)
+        for who, tk, sees in (("administrator", lt_owner, False), ("support", lt_sup, True)):
+            gw = await G.GwWs.open(s, tk)
+            r = await gw.call({"type": "config/auth/list"})
+            people = {u["id"] for u in r.get("result") or []}
+            ck(f"the hub's list of people through the gateway, {who}: support is {'there' if sees else 'not there'}",
+               ids["boss"] in people and (ids["tezsup"] in people) is sees, G.code(r))
+            await gw.close()
         ck("support itself still sees its own name", SECRET_NAME in json.dumps(await cmd(sup, type="sentinel_link/tokens")))
 
         for name in ("boss", "tezsup"):

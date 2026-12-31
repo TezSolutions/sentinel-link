@@ -2,6 +2,7 @@
   "domain": "sentinel_link",
   "name": "Sentinel Link",
   "after_dependencies": [
+    "hub_mgmt",
     "mobile_app",
     "webhook",
     "logbook",

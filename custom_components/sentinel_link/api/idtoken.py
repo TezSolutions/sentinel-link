@@ -533,6 +533,9 @@ class IdentitiesView(_Base):
             err = None if gone else "not_linked"
             if gone:
                 st.close_tokens(st.book.revoke_user_method(target, provider))
+                for rt_id in ids.store.take_portal_sessions(target, provider):          # as the portal does
+                    if (rt := hass.auth.async_get_refresh_token(rt_id)) is not None:
+                        hass.auth.async_remove_refresh_token(rt)
             outcome, info = "unlink", {}
         else:
             ids.store.set_allowed(target, bool(b.get("allowed")))

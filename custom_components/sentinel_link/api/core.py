@@ -18,6 +18,7 @@ from . import commands as cmds
 from . import netaddr
 from . import rbac
 from . import tokens as tok
+from .support import reset_support_accounts
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ class ApiState:
         self.custom_roles: dict[str, dict[str, Any]] = {}
         self.group_roles: dict[str, str] = {}
         self.default_role: str | None = None
+        self.support_reset: set[str] = set()      # support accounts whose old sign-ins were ended (support.py)
         self.audit: deque[dict[str, Any]] = deque(maxlen=AUDIT_MAX)
         # who gets state events: id -> user, send, filters
         self.subscribers: dict[int, dict[str, Any]] = {}
@@ -83,6 +85,7 @@ class ApiState:
         self.custom_roles = dict(data.get("roles") or {})
         self.group_roles = dict(data.get("group_roles") or {})
         self.default_role = data.get("default_role") or None
+        self.support_reset = set(data.get("support_reset") or [])
         for item in data.get("audit") or []:
             self.audit.append(item)
         self.book.load(data.get("auth"))
@@ -129,6 +132,7 @@ class ApiState:
             "roles": self.custom_roles,
             "group_roles": self.group_roles,
             "default_role": self.default_role,
+            "support_reset": sorted(self.support_reset),
             "audit": list(self.audit),
             "auth": self.book.to_dict(),
             "cloud": self.cloud.to_dict(),
@@ -178,12 +182,12 @@ class ApiState:
         return m is not None and m.manages_people
 
     # ------------------------------------------------------------------ whose account it is (TEZ-1085)
-    def _support_ids(self) -> set[str]:
+    def support_ids(self) -> set[str]:
         """The Tez Solutions support accounts: named in the node's own configuration only."""
         return set((self.hass.data.get(HUB_DOMAIN) or {}).get("superadmins", ()))
 
     def is_support(self, user_id: str | None) -> bool:
-        return user_id in self._support_ids()
+        return user_id in self.support_ids()
 
     def hides(self, viewer: Any, user_id: str | None) -> bool:
         """The support account is not shown, or found, for anyone but support."""
@@ -224,10 +228,11 @@ class ApiState:
 
     def audit_rows(self, viewer: Any, users: list[Any], limit: int) -> list[dict[str, Any]]:
         """The newest log entries as `viewer` may see them: without the support account's name and id. Hidden when read, so old entries too."""
-        rows, ids = list(self.audit)[:limit], self._support_ids()
+        rows, ids = list(self.audit)[:limit], self.support_ids()
         if not ids or self.is_support(viewer.id):
             return rows
         names = {u.name for u in users if u.id in ids}
+        logins = {str(c.data.get("username")).casefold() for u in users if u.id in ids for c in u.credentials if c.auth_provider_type == "homeassistant"}
 
         def mask(v: Any) -> Any:
             if isinstance(v, dict):
@@ -248,6 +253,8 @@ class ApiState:
                 for k in ("for", "name") if about else ("for",):       # a name is hidden only where it is a person's: "admin" is also a role
                     if new["data"].get(k) in names:
                         new["data"][k] = SUPPORT_NAME
+                if "username" in new["data"] and str(new["data"]["username"]).casefold() in logins:       # a wrong password
+                    new["data"]["username"] = SUPPORT_NAME
             out.append(new)
         return out
 
@@ -315,6 +322,7 @@ class ApiState:
     async def _sweep(self, _now: Any = None) -> None:
         """Every minute: expire tokens, revoke those of removed/disabled users, end their connections and those from the internet of an account
         that is "local only" by now (TEZ-1060), flush to disk."""
+        await reset_support_accounts(self.hass, self)
         await self._end_idle_phones()
         self.book.purge()
         gone, self.book.expired = self.book.expired, []
@@ -565,7 +573,7 @@ class ApiState:
 
     def users_overview(self, users: list[Any]) -> list[dict[str, Any]]:
         out = []
-        vendor = self._support_ids()  # the vendor account is not listed for the customer
+        vendor = self.support_ids()  # the vendor account is not listed for the customer
         for u in users:
             if not u.is_active or u.system_generated or u.id in vendor:
                 continue
