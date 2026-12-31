@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sentinel regression suite: unit tests, then every end-to-end suite against ONE node, paced to stay under the login rate limit.
 #   tests/run_all.sh <node-host> [admin-user] [--quick] [--net]
-# Needs: python3 venv with pytest aiohttp pyotp pyyaml (REGRESSION_PY, default python3), HA_UI_PASS in the environment (admin password),
+# Needs: python3 venv with pytest aiohttp pyotp pyyaml pillow (REGRESSION_PY, default python3), HA_UI_PASS in the environment (admin password),
 # and SSH key login to the node (the hub core is loopback-only: run_all.sh tunnels to it and sets HUB_URL).
 # Safe by design: throwaway users and virtual switches only, never real devices; a real restore/restart is never run.
 # --quick: unit tests only.  --net: also run a real network apply/revert (keeps the IP; use only with physical access).
