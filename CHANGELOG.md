@@ -16,6 +16,8 @@ Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This f
 - **A disabled administrator or Tez Solutions support account stays what it is** (TEZ-1083). While it was disabled, the portal took it for an
   ordinary account: a home owner could set a new password for it, enable it and sign in as administrator, and saw the support account in
   the list and in the sign-in history. Only the hub's own settings can enable such an account again.
+  **Before you enable one there:** set a new password, remove its sign-in links and set up two-step sign-in again. In earlier versions a home
+  owner could already have changed these while the account was disabled, and this version does not undo that.
 - **A disabled account has no rights**, whatever its role, also on a connection that is still open (TEZ-1083).
 - **The support account is not listed** by the gateway's `/members` either, and the sign-in methods page does not find it (TEZ-1083).
 
