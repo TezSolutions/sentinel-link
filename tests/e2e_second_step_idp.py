@@ -338,9 +338,9 @@ async def main():
                 async for _ in r.content.iter_any():
                     pass
 
-        async def video(key, b):            # as nginx does it: a ticket, the viewer's own source, and from then on no request at all
+        async def video(key, b):            # as nginx does it: a ticket, the viewer's own source, and from then on no request at all. HLS: a source for a WebSocket ends 8 s after its connection is gone (TEZ-1091)
             st, d = await p(b, "/portal/vision/live/ticket", camera="camera.front_door", quality="main")
-            async with b.get("http://portal/portal/vision/_live_auth", headers={"X-Original-URI": d["ws"]}) as r:
+            async with b.get("http://portal/portal/vision/_live_auth", headers={"X-Original-URI": d["hls"]}) as r:
                 src = unquote(r.headers["X-Vision-Src"])
             r, w = await asyncio.open_connection(urlsplit(src).hostname, urlsplit(src).port); w.write(f"DESCRIBE {src} RTSP/1.0\r\n\r\n".encode())
             while await r.read(65536):
