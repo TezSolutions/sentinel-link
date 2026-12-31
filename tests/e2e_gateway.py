@@ -1045,7 +1045,7 @@ async def cmd_phone() -> None:
                 "app_id": HS_CLIENT, "app_name": "Sentinel", "app_version": "1", "device_name": name, "manufacturer": "Tez", "model": "T",
                 "os_name": "Android", "os_version": "16", "device_id": secrets.token_hex(8) if device_id is None else device_id, "supports_encryption": False,
                 "app_data": {"push_websocket_channel": True, "push_token": "tok-" + role,
-                             "push_url": f"https://{RELAY_HOST}:{RELAY_PORT}/push/v1/send", **app}})
+                             "push_url": f"https://{RELAY_HOST}:{RELAY_PORT}/push/v1/send", **app} if app.get("push_url", 1) else {"push_websocket_channel": True}})
             check(f"{role}: phone registers", st == 201, st)
             return {"role": role, "tk": tk, "wid": b["webhook_id"], "name": name}
 
@@ -1209,6 +1209,84 @@ async def cmd_phone() -> None:
         check("two phones never get one name at the same moment", same == 0, f"{same} of 20")
         await rename(adult, adult["name"])
         await asyncio.sleep(1)
+
+        # names and device ids that a phone gave up (TEZ-1102): an automation may still alert them
+        async def device_of(did: str) -> str | None:
+            return next((d["id"] for d in (await nat.call({"type": "config/device_registry/list"}))["result"] if ["mobile_app", did] in d["identifiers"]), None)
+
+        async def alert_device(dev: str | None, message: str) -> bool:
+            return bool((await nat.call({"type": "execute_script", "sequence": [{"device_id": dev, "domain": "mobile_app", "type": "notify", "message": message,
+                                                                                "data": {"actions": [{"action": "OLD_ONLY", "title": "Go"}]}}]})).get("success"))
+
+        async def reached(ph: dict[str, Any], send_it: Any, message: str) -> tuple[bool, int]:
+            """Does this phone get the alert, and does the hub take its button from it?"""
+            pc, pm = await channel(ph)
+            await send_it
+            g1 = await got(pc, pm, ph, 1.5)
+            await pc.close()
+            return bool(g1), await press(ph, action="OLD_ONLY", message=message)
+
+        def old_name(message: str) -> Any:
+            return alert("T1102 old", message, actions=[{"action": "OLD_ONLY", "title": "Go"}])
+
+        for how in ("renamed", "removed"):
+            did = secrets.token_hex(8)
+            v = await add_phone("adult", "T1102 old", did, adult["tk"])
+            await asyncio.sleep(0.6)
+            dev = await device_of(did)
+            res = [await reached(v, old_name("m1"), "m1"), await reached(v, alert_device(dev, "m2"), "m2")]
+            check(f"{how}: before that, the phone gets alerts by name and as a device", res == [(True, 200)] * 2, res)
+            if how == "renamed":
+                await rename(v, "T1102 new")
+            else:
+                await rest(s, "DELETE", f"/devices/{v['wid']}", lt["owner"])
+            await asyncio.sleep(0.6)
+            for role in ("child", "nscope", "owner"):
+                x = await add_phone(role, "t1102-OLD", did, phones[role]["tk"])
+                y = await add_phone(role, f"T1102 y {role}", None, phones[role]["tk"])
+                st, b = await rename(y, "T1102 old")
+                await asyncio.sleep(0.6)
+                res = [await reached(ph, old_name("m3"), "m3") for ph in (x, y)] + [await reached(ph, alert_device(dev, "m4"), "m4") for ph in (x, y)]
+                check(f"{how}: another person's phone ({role}) gets nothing sent to the old name or device", st == 200 and res == [(False, 403)] * 4, (st, (b or {}).get("device_name"), res))
+                for ph in (x, y):
+                    await rest(s, "DELETE", f"/devices/{ph['wid']}", ph["tk"])
+            if how == "renamed":
+                st, b = await rename(v, "T1102 old")
+                check("renamed: the same person gets the name back", (b or {}).get("device_name") == "T1102 old", (st, (b or {}).get("device_name")))
+            else:
+                v = await add_phone("adult", "T1102 old", did, adult["tk"])
+            await asyncio.sleep(0.6)
+            res = [await reached(v, old_name("m5"), "m5"), await reached(v, alert_device(dev, "m6"), "m6")]
+            check(f"{how}: the same phone of the same person is itself again, by name and as a device", res == [(True, 200)] * 2 and await device_of(did) == dev, res)
+            await rest(s, "DELETE", f"/devices/{v['wid']}", lt["owner"])
+        await asyncio.sleep(3)
+        kept = json.loads(open(store).read())["data"] if os.path.exists(store) else {}
+        check("the old names are saved for after a restart", (kept.get("phone_names") or {}).get("mobile_app_t1102_old") == users["adult"]["user_id"], len(kept.get("phone_names") or {}))
+
+        # a withdrawn alert whose withdrawal can't reach the phone (TEZ-1102)
+        async def withdrawn(ph: dict[str, Any]) -> tuple[int, int]:
+            await reached(ph, alert(ph["name"], "Gate?", tag="gate", actions=[{"action": "OLD_ONLY", "title": "Go"}]), "x")
+            r1 = await press(ph, action="OLD_ONLY", message="Gate?", tag="gate")
+            await asyncio.sleep(0.3)
+            await alert(ph["name"], "clear_notification", tag="gate")      # not connected now
+            return r1, await press(ph, action="OLD_ONLY", message="Gate?", tag="gate")
+        v = await add_phone("child", "T1102 no relay", None, child["tk"], push_url=None)
+        w = await add_phone("child", "T1102 relay", None, child["tk"])
+        await asyncio.sleep(0.6)
+        res = await withdrawn(v)
+        check("withdrawn: the button ends on a phone without a relay address", res == (200, 403), res)
+        await rest(s, "DELETE", "/relay_credential", lt["owner"])
+        res = await withdrawn(w)
+        st, _ = await rest(s, "PUT", "/relay_credential", lt["owner"], {"credential": _load("relay_cred.json")["credential"]})
+        check("...and on a hub without a relay credential", res == (200, 403) and st in (200, 204), (res, st))
+
+        # a very long name (TEZ-1102)
+        st, b = await rename(v, "L" * 240_000)
+        st2, b2 = await rename(w, "L" * 240_000)
+        names = [(x or {}).get("device_name") for x in (b, b2)]
+        check("a very long name is cut", (st, st2) == (200, 200) and names == ["L" * 100, "L" * 100 + " (2)"], [len(x or "") for x in names])
+        for ph in (v, w):
+            await rest(s, "DELETE", f"/devices/{ph['wid']}", ph["tk"])
 
         # messages the hub can't read or save
         async def raw(ph: dict[str, Any], text: str) -> int:

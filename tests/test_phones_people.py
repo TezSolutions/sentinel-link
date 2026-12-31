@@ -1,10 +1,12 @@
-"""Phones of people who are disabled or removed, and who may make a setup code or change a home role (TEZ-1075).
+"""Phones of people who are disabled or removed, and who may make a setup code or change a home role (TEZ-1075). Names that a phone
+gave up, and alerts that are withdrawn (TEZ-1102).
 
 Runs the real gateway (state, views, phones, policy, push), the real token book, and the real hub_mgmt/phones.py and user_api.py, each
 through the door that people use. Only the hub core is a stand-in."""
 import asyncio
 import importlib.util
 import json
+import re
 import sys
 import types
 
@@ -46,9 +48,11 @@ def g(m):  # noqa: F811
     mod("homeassistant.const", __version__="2026.12.1")
     mod("homeassistant.core", HomeAssistant=object, callback=lambda f: f)
     mod("homeassistant.helpers.storage", Store=Store)
+    mod("homeassistant.config_entries", SIGNAL_CONFIG_ENTRY_CHANGED="config_entry_changed")
+    mod("homeassistant.helpers.dispatcher", async_dispatcher_connect=lambda hass, sig, fn: hass.listen(sig, fn))
     mod("homeassistant.helpers.aiohttp_client", async_get_clientsession=lambda hass: hass.relay)
     mod("homeassistant.components.http", KEY_HASS="hass", HomeAssistantView=object)
-    mod("homeassistant.util", __path__=[])
+    mod("homeassistant.util", __path__=[], slugify=lambda t: re.sub(r"[^a-z0-9]+", "_", t.lower()).strip("_"))
     mod("homeassistant.util.aiohttp", MockRequest=object)
     mod("homeassistant.auth.mfa_modules", __path__=[], totp=mod("homeassistant.auth.mfa_modules.totp", _generate_qr_code=lambda _t: "<svg/>"))
     api = mod(SL + ".api", __path__=[])
@@ -104,6 +108,8 @@ class House(Hub):
         self.config = N(path=lambda *a: "/nonexistent/" + "/".join(a), components=set())
         self.loop = N(call_soon=lambda f: None)
         self.data["ad"] = N(addrs=["192.168.1.2"], fp="sha256/x", node_id="n")
+        self.entries = []                       # the hub's phone registrations
+        self.config_entries = N(async_entries=lambda _d: list(self.entries))
         self.link = Api(g, self)
         gs = self.gs = g.gw.GatewayState(self, self.link, g.policy.Allowlist.load())
         gs.members = members if members is not None else {"home": {"role": "owner"}, "home2": {"role": "owner"}, "installer": {"role": "adult"},
@@ -161,6 +167,25 @@ class House(Hub):
         coro.close()
         return N(cancel=lambda: None)
 
+    def entry(self, how, uid=None, name=None, did=None, e=None):
+        """The hub adds, changes or removes a registration and tells it at once."""
+        if how == "added":
+            e = N(domain="mobile_app", unique_id=f"app-{did}", data={"user_id": uid, "device_name": name, "device_id": did, "app_id": "app"})
+            self.entries.append(e)
+        elif how == "updated":
+            e.data = {**e.data, "device_name": name}
+        else:
+            self.entries.remove(e)
+        for fn in self.listeners.get("config_entry_changed", []):
+            fn(how, e)
+        return e
+
+    def free_name(self, uid, name, e=None):
+        return self.g.views._free_name(self, self.gs, uid, name, lambda d: e is not None and d is e.data)
+
+    def foreign_id(self, uid, did):
+        return self.g.views._foreign_id(self, self.gs, uid, "app", did, self.g.views._own_entry(uid, "app", did))
+
     # -- doors
     def start(self):
         sys.modules[GW + ".migrate"].start_targets = lambda *_a: (lambda: None)
@@ -178,8 +203,9 @@ class House(Hub):
         return N(app={"hass": self}, headers={"Authorization": "Bearer " + str(who)}, remote=remote, content_length=len(raw), json=js,
                  content=N(iter_chunked=chunks))
 
-    async def alert(self, uid):
-        return (await self.g.views.PushHookView().post(self.req(body={"message": "Door", "push_token": "t"}), "hook-" + uid)).status
+    async def alert(self, uid, message="Door", **data):
+        body = {"message": message, "push_token": "t", **({"data": data} if data else {})}
+        return (await self.g.views.PushHookView().post(self.req(body=body), "hook-" + uid)).status
 
     async def role(self, who, target, body):
         v = self.g.views.MemberView()
@@ -399,4 +425,87 @@ def test_two_events_for_one_removed_person(m, g):  # noqa: F811
         del h.people["viewer"]
         assert sorted(await asyncio.gather(h.gs.drop_phones_of("viewer"), h.gs.drop_phones_of("viewer"))) == [0, 2]
         assert set(h.gs.devices) == {"wh-manager"}
+    asyncio.run(run())
+
+
+# ------------------------------------------------------------------ names and ids that a phone gave up (TEZ-1102)
+@pytest.mark.parametrize("how", ["renamed", "removed", "registered again"])
+@pytest.mark.parametrize("known", ["at start", "added later"])
+def test_a_name_that_was_given_up_is_not_for_somebody_else(m, g, how, known):  # noqa: F811
+    async def run():
+        h = House(m, g)
+        if known == "added later":
+            h.start()
+        e = h.entry("added", "home", "Moms Phone", "did-1")
+        if known == "at start":
+            h.start()
+        if how == "renamed":
+            h.entry("updated", name="New name", e=e)
+        else:
+            h.entry("removed", e=e)
+            if how == "registered again":
+                h.entry("added", "home", "New name", "did-2")
+        assert h.free_name("viewer", "moms-phone") == "moms-phone (2)"
+        assert h.free_name("home", "Moms Phone") == "Moms Phone"           # the same person gets it back
+        assert h.free_name("viewer", "Another") == "Another"
+        assert h.foreign_id("viewer", "did-1") and not h.foreign_id("home", "did-1") and not h.foreign_id("viewer", "did-9")
+        # after a restart of the hub too
+        again = House(m, g)
+        again.gs.store.saved = h.gs.store.saved
+        await again.gs.async_load()
+        again.start()
+        assert again.free_name("viewer", "Moms Phone") == "Moms Phone (2)" and again.free_name("home", "Moms Phone") == "Moms Phone"
+        assert again.foreign_id("viewer", "did-1") and not again.foreign_id("home", "did-1")
+        await h.gs.async_stop()
+        assert not any(h.listeners.values())
+    asyncio.run(run())
+
+
+def test_the_name_of_a_removed_person_stays_out_of_reach(m, g):  # noqa: F811
+    h = House(m, g).start()
+    h.entry("removed", e=h.entry("added", "operator", "Pixel", "did-1"))
+    del h.people["operator"]
+    assert h.free_name("viewer", "Pixel") == "Pixel (2)" and h.foreign_id("viewer", "did-1")
+
+
+def test_a_phone_with_a_number_does_not_move_up_into_somebody_elses_name(m, g):  # noqa: F811
+    h = House(m, g).start()
+    h.entry("added", "home", "Pixel", "a")
+    b = h.entry("added", "manager", h.free_name("manager", "Pixel"), "b")
+    c = h.entry("added", "viewer", h.free_name("viewer", "Pixel"), "c")
+    assert (b.data["device_name"], c.data["device_name"]) == ("Pixel (2)", "Pixel (3)")
+    h.entry("removed", e=b)
+    assert h.free_name("viewer", "Pixel", c) == "Pixel (3)"
+
+
+def test_other_registrations_on_the_hub_are_left_alone(m, g):  # noqa: F811
+    h = House(m, g).start()
+    for fn in h.listeners["config_entry_changed"]:
+        fn("added", N(domain="hue", data={}))
+    assert h.gs.phone_names == {} and h.gs.phone_ids == {}
+
+
+# ------------------------------------------------------------------ a withdrawn alert whose withdrawal can't reach the phone (TEZ-1102)
+@pytest.mark.parametrize("why, status", [("no relay address", 400), ("no relay credential", 503), ("queue full", 429), ("too large", 413), ("person disabled", 201)])
+def test_a_withdrawn_alerts_button_ends_even_when_the_phone_is_not_told(m, g, why, status):  # noqa: F811
+    async def run():
+        h = House(m, g, phones=("manager",))
+        dev = h.gs.devices["wh-manager"]
+        buttons = {"tag": "gate", "actions": [{"action": "OPEN", "title": "Open"}]}
+        assert await h.alert("manager", **buttons) == 201 and len(dev["alerts"]) == 1
+        extra = {}
+        if why == "no relay address":
+            dev["relay_url"] = None
+        elif why == "no relay credential":
+            h.gs.relay_credential = None
+        elif why == "queue full":
+            while not h.gs.push_queue.full():
+                h.gs.push_queue.put_nowait(None)
+        elif why == "too large":
+            extra = {"x": "x" * 5000}
+        else:
+            h.people["manager"].is_active = False
+        assert await h.alert("manager", "Another alert", tag="gate", **extra) == status and len(dev["alerts"]) == 1      # not delivered: the first alert is still there
+        assert await h.alert("manager", "clear_notification", tag="other", **extra) == status and len(dev["alerts"]) == 1
+        assert await h.alert("manager", "clear_notification", tag="gate", **extra) == status and dev["alerts"] == []
     asyncio.run(run())

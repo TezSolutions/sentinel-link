@@ -15,9 +15,11 @@ import os
 import time
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.storage import Store
 
 from . import audit as audit_mod
@@ -59,6 +61,8 @@ class GatewayState:
         self.settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.devices: dict[str, dict[str, Any]] = {}      # webhook_id -> binding (user, session, hook, key, relay)
         self.hooks: dict[str, str] = {}                    # push hook id -> webhook_id
+        self.phone_names: dict[str, str] = {}              # alert service -> the person whose phone has or had it (TEZ-1102)
+        self.phone_ids: dict[str, str] = {}                # the same for device ids (phone_rules.id_key)
         self.audit = audit_mod.AuditLog(hass.config.path(AUDIT_FILE))
         self._pending_audit: list[dict[str, Any]] = []
         self._audit_scheduled = False
@@ -89,6 +93,7 @@ class GatewayState:
         self.hooks = {d["hook"]: wid for wid, d in self.devices.items() if d.get("hook")}
         self.app_sessions = [x for x in data.get("app_sessions") or [] if isinstance(x, str)]
         self.ended = [x for x in data.get("ended") or [] if isinstance(x, str)]
+        self.phone_names, self.phone_ids = ({k: v for k, v in (data.get(n) or {}).items() if isinstance(v, str)} for n in ("phone_names", "phone_ids"))
         self._drop_hub_sessions(self.ended)       # the core saves its own list a moment later than we do
         self.relay_credential = await self.hass.async_add_executor_job(self._read_credential)
         self._apply_gates()
@@ -103,6 +108,9 @@ class GatewayState:
         from .migrate import start_targets
         self._stop_targets = start_targets(self.hass, self)   # notify.sentinel_<person> (TEZ-671, plan 12.2)
         self._unsub_people = [self.hass.bus.async_listen(ev, self._person_changed) for ev in PERSON_EVENTS]
+        for e in self.hass.config_entries.async_entries("mobile_app"):
+            self._phone_entry_changed(None, e)
+        self._unsub_people.append(async_dispatcher_connect(self.hass, SIGNAL_CONFIG_ENTRY_CHANGED, self._phone_entry_changed))
 
     async def async_stop(self) -> None:
         if self._stop_targets is not None:
@@ -121,7 +129,7 @@ class GatewayState:
 
     def _data(self) -> dict[str, Any]:
         return {"members": self.members, "settings": self.settings, "devices": self.devices,
-                "app_sessions": self.app_sessions, "ended": self.ended}
+                "app_sessions": self.app_sessions, "ended": self.ended, "phone_names": self.phone_names, "phone_ids": self.phone_ids}
 
     @callback
     def save(self) -> None:
@@ -200,6 +208,20 @@ class GatewayState:
                 self.hass.auth.async_remove_refresh_token(rt)
                 n += 1
         return n
+
+    @callback
+    def _phone_entry_changed(self, _change: Any, entry: Any) -> None:
+        """A registration on the hub is new, changed or removed: remember who has its name and its id. The hub tells this at once,
+        so a name is known here before any phone can give it up, however that happens (renamed, removed here, in the portal or by
+        the hub, registered again)."""
+        if entry.domain != "mobile_app":
+            return
+        from .migrate import phone_service
+        user_id = str(entry.data.get("user_id") or "")
+        new = [phone_rules.hold(self.phone_names, phone_service(str(entry.data.get("device_name") or "")), user_id),
+               phone_rules.hold(self.phone_ids, phone_rules.id_key(entry.data.get("device_id")), user_id)]
+        if any(new):
+            self.save()
 
     async def bind_portal_session(self, token_id: str, mark: str | None) -> bool:
         """A portal session was opened inside the app: tie it to the phone. False when the hub does not know that phone.

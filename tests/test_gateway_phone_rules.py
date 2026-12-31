@@ -207,6 +207,36 @@ def test_free_name():
     assert R.free_name("\U0001f451", {"mobile_app"}, slug) == "\U0001f451 Phone"
 
 
+def test_a_long_name_is_cut():
+    def slug(n):
+        return ("mobile_app_" + re.sub(r"[^a-z0-9]+", "_", n.lower()).strip("_")).strip("_")
+    assert R.free_name("a" * 240_000, set(), slug) == "a" * R.MAX_NAME
+    assert R.free_name("a" * 240_000, {"mobile_app_" + "a" * R.MAX_NAME}, slug) == "a" * R.MAX_NAME + " (2)"
+    assert R.free_name("a" * R.MAX_NAME, set(), slug) == "a" * R.MAX_NAME
+
+
+def test_a_name_stays_with_the_person_who_had_it():
+    held = {}
+    assert R.hold(held, "mobile_app_pixel", "asha") and not R.hold(held, "mobile_app_pixel", "asha")
+    assert not R.hold(held, "mobile_app_pixel", "ravi") and held == {"mobile_app_pixel": "asha"}
+    assert R.held_by_other(held, "ravi") == {"mobile_app_pixel"} and R.held_by_other(held, "asha") == set()
+
+
+def test_nobody_can_push_out_the_names_of_somebody_else():
+    held = {}
+    R.hold(held, "hers", "asha")
+    for i in range(3 * R.MAX_HELD):
+        R.hold(held, f"n{i}", "ravi")
+        R.hold(held, "his phone now", "ravi")           # seen again and again, so it is not the oldest
+    assert held["hers"] == "asha" and held["his phone now"] == "ravi"
+    assert len(held) == 1 + R.MAX_HELD and "n0" not in held and f"n{3 * R.MAX_HELD - 1}" in held
+
+
+def test_ids_are_kept_as_digests():
+    assert len(R.id_key("x" * 200_000)) == 32 and R.id_key("a") != R.id_key("b")
+    assert R.id_key("a\ud800") and R.id_key(None)          # a broken one must not raise: the hub refuses it a moment later
+
+
 def test_a_broken_character_does_not_lose_audit_rows(tmp_path):
     log = audit.AuditLog(str(tmp_path / "a.jsonl"))
     row = lambda reason: audit.row(actor_id="u", actor="Ravi é", role="child", kind="deny", command="c", result="r", detail={"reason": reason})  # noqa: E731

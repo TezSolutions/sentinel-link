@@ -15,6 +15,13 @@ Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This f
   device id of somebody else's phone gets a new id. Before, it took over the alerts of the first, with their buttons.
   **Before this update, look for two phones with the same name:** the first one to report in gets the "(2)", and automations
   then alert the other one.
+- **The name of a renamed or removed phone stays with its person** (TEZ-1102). Before, a new phone could take the old name, and an automation that
+  still alerted it then reached the new phone, with its buttons. Now somebody else's phone gets "(2)" after it, also when the first person is no longer on the hub.
+  The same person gets the old name back. The device id of a removed phone is kept in the same way, for automations that alert the phone as a device.
+  The hub remembers the last 50 names and ids of each person, from this update on: names given up before it are not known. **Before this
+  update, look for automations that alert a phone that no longer exists.**
+- **A withdrawn alert's button ends at once,** also when the withdrawal can't reach the phone (TEZ-1102).
+- **A phone's name is cut to 100 characters** (TEZ-1102).
 - **A phone reports only the app's five sensors** (battery level, battery state, charging, network type, app version), without extra data.
 - **A guest's phone no longer gets the home's coordinates,** and no phone gets its internal alert address.
 - **The audit log** keeps a refusal with a broken character in it; before, that line and others written with it were lost.

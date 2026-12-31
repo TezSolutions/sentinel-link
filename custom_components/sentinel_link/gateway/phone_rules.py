@@ -33,6 +33,8 @@ MAX_REPLY = 500
 BUTTON_SECS = 24 * 3600     # a button works this long after its alert was sent
 MAX_DEPTH = 50              # nested objects and lists in one message
 CLEAR = "clear_notification"     # the hub's message that withdraws the alerts with a tag
+MAX_NAME = 100              # a phone's name; every other phone's name is compared with it
+MAX_HELD = 50               # names, and ids, remembered per person
 
 #: The app's sensors (its SensorCatalog): (type, unique id) -> what the hub registers, and which values are right.
 _NETWORKS = ("wifi", "cellular", "ethernet", "none")
@@ -182,10 +184,33 @@ def as_text(v: Any) -> Any:
 def free_name(name: str, taken: set[str], service: Callable[[str], str]) -> str:
     """`name`, or `name (2)` and so on when another phone has it. The hub names a phone's alert service after the phone
     (`service`), and of two phones with one service only the last gets the alerts of both: also the buttons on them. A name
-    that leaves nothing for the service (empty, or only emoji) gets a word."""
+    that leaves nothing for the service (empty, or only emoji) gets a word. A longer one than MAX_NAME is cut."""
+    name = name[:MAX_NAME]
     if service(name) == service(""):
         name = f"{name.strip()} Phone".strip()
     out, n = name, 2
     while service(out) in taken:
         out, n = f"{name} ({n})", n + 1
     return out
+
+
+def id_key(device_id: Any) -> str:
+    """A phone's device id as it is remembered: a digest, because the phone chooses the id and its length."""
+    return hashlib.sha256(str(device_id).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def hold(held: dict[str, str], key: str, user_id: str) -> bool:
+    """Remember that a phone of this person has `key`, an alert service or an id (TEZ-1102). It stays theirs when the phone
+    gives it up, because an automation may still alert it: held_by_other() then keeps it from everybody else's phones. The
+    first person keeps it. Only a person's own names push out their oldest. Returns whether there is something new."""
+    if held.get(key, user_id) != user_id:
+        return False
+    new = held.pop(key, None) is None
+    held[key] = user_id                 # newest last
+    for k in [k for k, u in held.items() if u == user_id][:-MAX_HELD]:
+        del held[k]
+    return new
+
+
+def held_by_other(held: dict[str, str], user_id: str) -> set[str]:
+    return {k for k, u in held.items() if u != user_id}

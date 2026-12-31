@@ -197,14 +197,15 @@ def _rewrite_app_data(gs: GatewayState, app_data: Any, dev: dict[str, Any]) -> t
     return out, None
 
 
-def _free_name(hass: HomeAssistant, name: Any, own: Callable[[Any], bool]) -> Any:
-    """The phone's name, changed when another phone on the hub has its alert service. `own` tells this phone's registration
-    from the others. The caller holds gs.phone_lock until the hub has taken the name."""
+def _free_name(hass: HomeAssistant, gs: GatewayState, user_id: str, name: Any, own: Callable[[Any], bool]) -> Any:
+    """The phone's name, changed when another phone on the hub has its alert service, or when a phone of another person had it:
+    an automation may still alert that name. `own` tells this phone's registration from the others. The caller holds
+    gs.phone_lock until the hub has taken the name."""
     name = phone_rules.as_text(name)
     if not isinstance(name, str):
         return name                     # HA refuses it
     taken = {phone_service(str(e.data.get("device_name") or "")) for e in hass.config_entries.async_entries("mobile_app") if not own(e.data)}
-    return phone_rules.free_name(name, taken, phone_service)
+    return phone_rules.free_name(name, taken | phone_rules.held_by_other(gs.phone_names, user_id), phone_service)
 
 
 def _own_entry(user_id: str, app_id: Any, device_id: Any) -> Callable[[Any], bool]:
@@ -212,10 +213,11 @@ def _own_entry(user_id: str, app_id: Any, device_id: Any) -> Callable[[Any], boo
     return lambda d: device_id is not None and (d.get("user_id"), d.get("app_id"), d.get("device_id")) == (user_id, app_id, device_id)
 
 
-def _foreign_id(hass: HomeAssistant, app_id: Any, device_id: Any, own: Callable[[Any], bool]) -> bool:
+def _foreign_id(hass: HomeAssistant, gs: GatewayState, user_id: str, app_id: Any, device_id: Any, own: Callable[[Any], bool]) -> bool:
     """Does another registration use this device id? The hub would replace it (same app), or share its device and its
-    home/away tracker (another app)."""
-    return any(not own(e.data) and (e.unique_id == f"{app_id}-{device_id}" or str(e.data.get("device_id")) == device_id)
+    home/away tracker (another app). Or did a phone of another person use it? The hub would give this phone that one's device,
+    which an automation may still alert."""
+    return gs.phone_ids.get(phone_rules.id_key(device_id), user_id) != user_id or any(not own(e.data) and (e.unique_id == f"{app_id}-{device_id}" or str(e.data.get("device_id")) == device_id)
                for e in hass.config_entries.async_entries("mobile_app"))
 
 
@@ -258,10 +260,10 @@ class RegistrationsView(_GwBase):
         own = _own_entry(user.id, app_id, device_id)
         from homeassistant.components.mobile_app.http_api import RegistrationsView as HaRegistrationsView
         async with gs.phone_lock:
-            if isinstance(device_id, str) and (not device_id.strip() or _foreign_id(hass, app_id, device_id, own)):
+            if isinstance(device_id, str) and (not device_id.strip() or _foreign_id(hass, gs, user.id, app_id, device_id, own)):
                 del body["device_id"]       # the hub makes a new one, and the other phone stays
             if "device_name" in body:
-                body["device_name"] = _free_name(hass, body["device_name"], own)
+                body["device_name"] = _free_name(hass, gs, user.id, body["device_name"], own)
             out_body = _write(body)
             if out_body is None:
                 return _err(400, "invalid_body", "A text in the body is not valid")
@@ -354,7 +356,7 @@ class WebhookProxyView(_GwBase):
         """Under gs.phone_lock: nobody else can take the name between the check and the hub's answer."""
         data = body.get("data")
         if isinstance(data, dict) and "device_name" in data:
-            body = {**body, "data": {**data, "device_name": _free_name(hass, data["device_name"], lambda d: d.get("webhook_id") == webhook_id)}}
+            body = {**body, "data": {**data, "device_name": _free_name(hass, gs, dev["user_id"], data["device_name"], lambda d: d.get("webhook_id") == webhook_id)}}
         pending: dict[str, Any] | None = None
         if isinstance(body.get("data"), dict) and "app_data" in body["data"]:
             pending = dict(dev)
@@ -406,6 +408,8 @@ class PushHookView(HomeAssistantView):
             ha_body = None
         if not isinstance(ha_body, dict):
             return web.json_response({"message": "Invalid notification"}, status=400)
+        if ha_body.get("message") == phone_rules.CLEAR:       # withdrawn, also when that can't reach the phone: its buttons end now
+            gs.alert_sent(wid, ha_body)
         if not await gs.push_allowed(wid, dev):
             # Taken and dropped, not refused: an error here would stop the hub's automation before it alerts the others.
             return web.json_response({}, status=201)
