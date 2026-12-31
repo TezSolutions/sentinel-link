@@ -29,12 +29,16 @@ Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This f
   Apple links that support did not make. **After the update, support signs in again with its password, and makes new access keys and adds its
   phones again where it needs them. Before the update, check whether a service at the site uses an access key of support.** Tokens of the hub core
   itself stay: nobody could get one this way. It happens once for each support account, also for one that is named in the configuration later.
-  **After the update, read the hub log or the Link API log** (it keeps 200 entries):
+  **After the update, read the Link API log soon** (it keeps 200 entries). The Logs page and the support bundle hide the id in `made_by`. If the
+  entry is gone from the Link API log, the id is still in the log file on the hub:
   - `support_reset_found` is there only when a link or an access key was ended. It says who made each one, when, and when it was used.
     **If `links` is not empty, or a key has another maker than `support`, tell Tejas and the Cyber Security Analyst:** somebody may have used the
     gap. A key that says `support` can still be somebody else's, if it was made with a wrong key: support checks that it knows each of them.
   - `support_reset` says how much else was ended. `hub_tokens_left` is the number of tokens of the hub core that stay: support checks that it
     knows them.
+  - **No `support_reset_found` does not prove that nobody used the gap:** somebody could have removed their link again before the update. Also look in
+    the sign-in history for Google or Apple sign-ins as support that support does not know, and for access keys of support that somebody else
+    added or removed. The history keeps 365 days, unless the site has another setting; the clean-up does not change it.
 - **Links and access keys that somebody else puts on the support account do not count**, whichever way they get there (TEZ-1085).
 - **Removing a Google or Apple link through the Link API** now also ends the portal sessions started with it, for everybody, as in the portal (TEZ-1085).
 - The list of a person's sign-in links no longer has `linked_by`, the id of who made the link (TEZ-1085).
