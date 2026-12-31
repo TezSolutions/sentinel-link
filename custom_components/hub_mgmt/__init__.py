@@ -26,7 +26,7 @@ except ImportError:  # older HA
         return voluptuous_serialize.convert(schema, custom_serializer=custom_serializer)
 
 from homeassistant import data_entry_flow
-from homeassistant.auth.const import GROUP_ID_USER
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.auth.providers import homeassistant as auth_ha
 from homeassistant.components import frontend, mqtt, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
@@ -113,7 +113,9 @@ MANAGEABLE = {
 
 
 def _role(hass, user) -> str:
-    if user.is_owner or user.is_admin:
+    """Who this account is, also while it is disabled. The hub's own `is_admin` is False for a disabled administrator, who then passed for an
+    ordinary account that a home owner may manage (TEZ-1083). What somebody may do is _caps_of: nothing while disabled."""
+    if user.is_owner or any(g.id == GROUP_ID_ADMIN for g in user.groups):
         # the vendor account is an HA administrator that is ALSO listed under hub_mgmt: superadmins (root-edited config only)
         return "superadmin" if user.id in hass.data[DOMAIN].get("superadmins", ()) else "admin"
     return hass.data[DOMAIN]["user_roles"].get(user.id, "user")
@@ -124,7 +126,10 @@ _PEOPLE_CAPS = frozenset({"users", "phones"})
 
 
 def _caps_of(hass, user) -> frozenset[str]:
-    """What this person may do: the role's capabilities, without the rights over other people for anyone the owner has limited."""
+    """What this person may do: the role's capabilities, without the rights over other people for anyone the owner has limited. A disabled
+    account may do nothing."""
+    if not user.is_active:
+        return frozenset()
     caps = frozenset(CAPS.get(_role(hass, user), ()))
     return caps if not caps & _PEOPLE_CAPS or vision.manages_people(hass, user) else caps - _PEOPLE_CAPS
 

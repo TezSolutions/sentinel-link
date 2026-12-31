@@ -96,8 +96,6 @@ class House(Hub):
     def __init__(self, m, g, members=None, phones=()):  # noqa: F811
         super().__init__(m, gateway=False)
         self.g, self.people["home2"] = g, person("home2")
-        for p in self.people.values():
-            p.groups = [N(id="system-admin" if p.is_admin else "system-users")]
         hm = self.data["hub_mgmt"]
         hm["user_roles"]["home2"], hm["user_api"] = "homeowner", self.api
         self.listeners, self.tasks, self.relay, self.sent = {}, [], self, []
@@ -327,7 +325,7 @@ def test_nor_while_that_administrator_is_disabled(m, g, target):  # noqa: F811
     """The hub's `is_admin` is False for a disabled administrator; the role would wait for the day the account comes back."""
     async def run():
         h = House(m, g)
-        h.people[target].is_active = h.people[target].is_admin = False
+        h.people[target].is_active = False
         assert await h.role("home", target, {"role": "child"}) == 403 and target not in h.gs.members
     asyncio.run(run())
 

@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""What a home owner can do with a disabled administrator and a disabled Tez support account (TEZ-1083), on a real hub core.
+
+Run by lab_disabled_admin.sh, in two parts, because the support account is named in the hub's configuration, which is read at start:
+  seed    owner, administrator `boss`, support account `tezsup`, home owner `home`, viewer `kid`; Sentinel Link on; $GW_STATE/vendor_id
+  check   both accounts are disabled the way the hub core does it, then every door is tried as the home owner
+Throwaway container only. Prints no password or token. Exit status: number of failed checks (capped at 100)."""
+import asyncio
+import json
+import os
+import secrets
+import sys
+
+import aiohttp
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e2e_gateway as G  # noqa: E402  (helpers: state files, sign-in, native WS, gateway REST)
+
+SECRET_NAME = "Ravi Lab Support"
+V1 = f"{G.BASE}/api/sentinel_link/v1"
+ck = G.check
+
+
+async def broker() -> None:
+    """Just enough MQTT for Sentinel Link's set-up, which connects before it saves (as in e2e_second_step_idp.py, which cannot be imported)."""
+    async def client(r, w):
+        v5 = False
+        try:
+            while True:
+                kind, n, shift = (await r.readexactly(1))[0] >> 4, 0, 0
+                while True:
+                    b = (await r.readexactly(1))[0]
+                    n |= (b & 127) << shift
+                    shift += 7
+                    if not b & 128:
+                        break
+                body = await r.readexactly(n)
+                if kind == 1:
+                    v5 = body[6] == 5
+                    w.write(b"\x20\x03\x00\x00\x00" if v5 else b"\x20\x02\x00\x00")
+                elif kind == 8:
+                    w.write(b"\x90\x04" + body[:2] + b"\x00\x00" if v5 else b"\x90\x03" + body[:2] + b"\x00")
+                elif kind == 12:
+                    w.write(b"\xd0\x00")
+                elif kind == 14:
+                    break
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        w.close()
+    await asyncio.start_server(client, "127.0.0.1", 1883)
+
+
+async def seed() -> None:
+    await broker()
+    async with aiohttp.ClientSession() as s:
+        await G.wait_api(s, 120)
+        pw = {k: "Tmp-" + secrets.token_urlsafe(18) for k in ("owner", "boss", "tezsup", "home", "kid")}
+        async with s.post(f"{G.BASE}/api/onboarding/users", json={"client_id": G.CLIENT_ID, "name": "Owner", "username": "owner", "password": pw["owner"], "language": "en"}) as r:
+            if r.status != 200:
+                sys.exit(f"onboarding failed: HTTP {r.status}")
+        G._save("owner.json", {"refresh_token": await G.ha_login(s, "owner", pw["owner"])})
+        tok = await G.owner_ha(s)
+        for step, body in (("core_config", {}), ("analytics", {}), ("integration", {"client_id": G.CLIENT_ID, "redirect_uri": f"{G.BASE}/?auth_callback=1"})):
+            await (await s.post(f"{G.BASE}/api/onboarding/{step}", json=body, headers={"Authorization": f"Bearer {tok}"})).read()
+        ids = {}
+        for name, shown in (("boss", "Boss"), ("tezsup", SECRET_NAME)):
+            (u,) = await G.native_cmds(s, tok, [{"type": "config/auth/create", "name": shown, "group_ids": ["system-admin"], "local_only": False}])
+            ids[name] = u["result"]["user"]["id"]
+            (c,) = await G.native_cmds(s, tok, [{"type": "config/auth_provider/homeassistant/create", "user_id": ids[name], "username": name, "password": pw[name]}])
+            ck(f"{name} is made, in the administrator group", c.get("success"), c)
+        for name, role in (("home", "homeowner"), ("kid", "viewer")):
+            (r,) = await G.native_cmds(s, tok, [{"type": "hub_mgmt/user_create", "name": name.title(), "username": name, "password": pw[name], "role": role}])
+            ids[name] = (r.get("result") or {}).get("id")
+            ck(f"{name} is made, {role}", ids[name], r)
+        b = lambda p: {f"{p}_host": "127.0.0.1", f"{p}_port": 1883, f"{p}_username": "", f"{p}_password": "", f"{p}_tls": False}  # noqa: E731
+        res = await G.flow(s, tok, "sentinel_link", {"local_broker": b("local"), "cloud_broker": {**b("cloud"), "node_id": "lab"}, "features": {}})
+        ck("Sentinel Link is set up", res.get("type") == "create_entry", res.get("type"))
+        await asyncio.sleep(4)
+        r = await G.native_cmds(s, tok, [{"type": "sentinel_link/set_enabled", "enabled": True},
+                                         {"type": "sentinel_link/client_save", "client_id": G.ADMIN_APP[0], "name": "Lab app", "redirect_uris": [G.ADMIN_APP[1]]}])
+        ck("its API is on", all(x.get("success") for x in r), r)
+        G._save("people.json", {"ids": ids, "pw": pw})
+        with open(os.path.join(G.STATE, "vendor_id"), "w") as f:
+            f.write(ids["tezsup"])
+        await asyncio.sleep(12)          # the core writes its accounts with a delay
+
+
+async def check() -> None:
+    await broker()
+    async with aiohttp.ClientSession() as s:
+        await G.wait_api(s, 120)
+        await asyncio.sleep(4)
+        d = G._load("people.json")
+        ids, pw = d["ids"], d["pw"]
+        tok = await G.owner_ha(s)
+
+        async def cmd(token, **m):
+            return (await G.native_cmds(s, token, [m]))[0]
+
+        async def signs_in(user, password) -> bool:
+            async with s.post(f"{G.BASE}/auth/login_flow", json={"client_id": G.CLIENT_ID, "handler": ["homeassistant", None], "redirect_uri": f"{G.BASE}/"}) as r:
+                fid = (await r.json())["flow_id"]
+            async with s.post(f"{G.BASE}/auth/login_flow/{fid}", json={"client_id": G.CLIENT_ID, "username": user, "password": password}) as r:
+                return r.status == 200 and (await r.json()).get("type") == "create_entry"
+
+        async def core(uid) -> dict:
+            return next((u for u in (await cmd(tok, type="config/auth/list"))["result"] if u["id"] == uid), {})
+
+        sup = await G.ha_refresh(s, await G.ha_login(s, "tezsup", pw["tezsup"]))
+        ck("the support account is known as such", (await cmd(sup, type="hub_mgmt/profile"))["result"]["role"] == "superadmin")
+        home = await G.ha_refresh(s, await G.ha_login(s, "home", pw["home"]))
+        lt_owner = await G.app_session(s, "owner", pw["owner"], G.ADMIN_APP)
+        st, _ = await G.rest(s, "PUT", f"/members/{ids['home']}", lt_owner, {"role": "owner"})
+        ck("the home owner has the home role owner", st == 200, st)
+        lt_home = await G.app_session(s, "home", pw["home"], G.ADMIN_APP)
+
+        for name in ("boss", "tezsup"):
+            r = await cmd(tok, type="config/auth/update", user_id=ids[name], is_active=False)
+            ck(f"{name} is disabled in the hub core", r.get("success") and not (await core(ids[name])).get("is_active"), r)
+
+        for name, told in (("boss", "forbidden"), ("tezsup", "not_found")):
+            uid, new = ids[name], "Tmp-" + secrets.token_urlsafe(18)
+            before = await core(uid)
+            for what, m in (("password", {"type": "hub_mgmt/user_password", "password": new}), ("enable", {"type": "hub_mgmt/user_set_active", "active": True}),
+                            ("role", {"type": "hub_mgmt/user_set_role", "role": "viewer"}), ("rename", {"type": "hub_mgmt/user_rename", "name": "Taken"}),
+                            ("remove", {"type": "hub_mgmt/user_remove"})):
+                r = await cmd(home, user_id=uid, **m)
+                ck(f"{name}: home owner, {what}: {told}", G.code(r) == told, G.code(r))
+                if what == "enable":
+                    ck(f"{name}: nobody signs in with the home owner's password", not await signs_in(name, new))
+            for what in ("user_mfa_reset", "user_signout"):
+                r = await cmd(home, type=f"hub_mgmt/{what}", user_id=uid)
+                ck(f"{name}: home owner, {what}: refused", G.code(r) in ("forbidden", "not_found"), G.code(r))
+            ck(f"{name}: unchanged in the hub core", before and await core(uid) == before)
+
+        print("-- what they see")
+        rows = {u["id"]: u for u in (await cmd(home, type="hub_mgmt/users_list"))["result"]["users"]}
+        b = rows.get(ids["boss"], {})
+        ck("the administrator is shown as one, nothing to change", (b.get("role"), b.get("active"), b.get("removable"), b.get("resettable")) == ("admin", False, False, False), b)
+        ck("the support account is not in the list", ids["tezsup"] not in rows)
+        ck("...nor behind its id", G.code(await cmd(home, type="hub_mgmt/user_detail", user_id=ids["tezsup"])) == "not_found")
+        seen = {"the list": rows, "places": await cmd(home, type="hub_mgmt/places")}
+        await signs_in("tezsup", pw["tezsup"])
+        await signs_in("tezsup", "wrong")
+        seen["sign-in history"] = await cmd(home, type="hub_mgmt/login_list", limit=50)
+        ck("the history has the refused sign-ins, as Tez support", "Tez Solutions support" in json.dumps(seen["sign-in history"]), G.code(seen["sign-in history"]))
+        for label, tk in (("home owner", lt_home), ("administrator", lt_owner)):
+            st, body = await G.rest(s, "GET", "/members", tk)
+            ck(f"gateway member list for the {label}", st == 200 and ids["home"] in json.dumps(body), st)
+            seen[f"member list, {label}"] = body
+        st, body = await G.rest(s, "GET", f"{V1}/users", lt_owner)
+        ck("Link API users for the administrator", st == 200, st)
+        seen["Link API users"] = body
+        st, _ = await G.rest(s, "GET", f"{V1}/users/{ids['tezsup']}", lt_owner)
+        ck("Link API, by its id: not found", st == 404, st)
+        for where, data in seen.items():
+            ck(f"no trace of the support account in {where}", SECRET_NAME not in json.dumps(data) and ids["tezsup"] not in json.dumps(data))
+
+        print("-- what must still work")
+        for active in (False, True):
+            r = await cmd(home, type="hub_mgmt/user_set_active", user_id=ids["kid"], active=active)
+            ck(f"home owner {'enables' if active else 'disables'} an ordinary account", r.get("success") and (await core(ids["kid"]))["is_active"] == active, G.code(r))
+        new = "Tmp-" + secrets.token_urlsafe(18)
+        r = await cmd(home, type="hub_mgmt/user_password", user_id=ids["kid"], password=new)
+        ck("...and sets its password", r.get("success") and await signs_in("kid", new), G.code(r))
+        for name in ("boss", "tezsup"):
+            await cmd(tok, type="config/auth/update", user_id=ids[name], is_active=True)
+            ck(f"{name}: enabled again in the hub core, signs in with the old password", await signs_in(name, pw[name]))
+        ck("the support account sees itself", ids["tezsup"] in {u["id"] for u in (await cmd(
+            await G.ha_refresh(s, await G.ha_login(s, "tezsup", pw["tezsup"])), type="hub_mgmt/users_list"))["result"]["users"]})
+
+
+asyncio.run({"seed": seed, "check": check}[sys.argv[1]]())
+print(f"{sys.argv[1]}: {len(G.FAILS)} failed")
+sys.exit(min(len(G.FAILS), 100))
