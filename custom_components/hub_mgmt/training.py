@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
+import threading
 import time
 from urllib.parse import quote
 
@@ -260,17 +261,33 @@ async def ws_train_start(hass, connection, msg):
 MAX_UP_BYTES = 10 * 1024 * 1024
 MAX_UP_FILES = 20
 MAX_SIDE = 1024
+MAX_PIXELS = 50_000_000     # a small file can unpack to gigabytes (TEZ-1205); phone photos stay below this
+# The page turns every picture into a JPEG before it sends it. Other formats get round the limit (an .ico can say 16x16 and
+# hold 9000x9000) or take several times the memory (WebP).
+FORMATS = ("JPEG", "PNG")
+# Taken and released in the worker thread: a trainer who disconnects ends the command, but not the thread.
+_UPLOAD_LOCK = threading.Lock()
 CLIPS = "/frigate_clips"
 
 
 def _save_images(model: str, category: str, blobs: list[bytes]) -> int:
-    """Validate, strip and store images in the model's dataset category (runs in executor)."""
+    """One upload at a time for the whole hub, because unpacking takes much memory (runs in executor)."""
+    if not _UPLOAD_LOCK.acquire(blocking=False):
+        raise _Bad("Another upload is in progress. Try again in a moment")
+    try:
+        return _store_images(model, category, blobs)
+    finally:
+        _UPLOAD_LOCK.release()
+
+
+def _store_images(model: str, category: str, blobs: list[bytes]) -> int:
+    """Validate, strip and store images in the model's dataset category."""
     import io
     import os
     import random
     import string
 
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageOps, UnidentifiedImageError
 
     root = os.path.realpath(os.path.join(CLIPS, model, "dataset"))
     dest = os.path.realpath(os.path.join(root, category))
@@ -280,13 +297,24 @@ def _save_images(model: str, category: str, blobs: list[bytes]) -> int:
         raise _Bad("Category does not exist for this model")
     prepared = []
     for i, raw in enumerate(blobs, 1):
+        too_large = _Bad(f"File {i} has too many pixels (at most {MAX_PIXELS // 1_000_000} million)")
         try:
-            im = Image.open(io.BytesIO(raw))
+            im = Image.open(io.BytesIO(raw), formats=FORMATS)
+            if im.size[0] * im.size[1] > MAX_PIXELS:    # before load(), which unpacks the whole picture
+                raise too_large
             im.load()
-            im = ImageOps.exif_transpose(im).convert("RGB")
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            im.thumbnail((MAX_SIDE, MAX_SIDE))          # before turning it, which makes another copy
+            im = ImageOps.exif_transpose(im)
+        except _Bad:
+            raise
+        except Image.DecompressionBombError:            # Pillow's own limit, inside open()
+            raise too_large
+        except UnidentifiedImageError:
+            raise _Bad(f"File {i} is not a JPEG or PNG image")
         except Exception:  # noqa: BLE001
             raise _Bad(f"File {i} is not a valid image")
-        im.thumbnail((MAX_SIDE, MAX_SIDE))
         buf = io.BytesIO()
         im.save(buf, "PNG")
         prepared.append(buf.getvalue())

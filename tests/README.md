@@ -5,7 +5,7 @@ Run it after ANY change to the stack, the Sentinel OS, hub core, the portal, ngi
 
     HA_UI_PASS=... tests/run_all.sh <node-host> admin           # everything (about 15 min, paced for the login rate limit)
     tests/run_all.sh <node-host> admin --quick                  # unit tests only
-    REGRESSION_PY=/path/to/venv/bin/python ...                  # needs pytest aiohttp pyotp pyyaml
+    REGRESSION_PY=/path/to/venv/bin/python ...                  # needs pytest aiohttp pyotp pyyaml pillow
 
 The hub core listens on 127.0.0.1:8123 only (TEZ-640 P1-1). `run_all.sh` reaches it through an SSH tunnel (key login as
 `tez-admin@<node-host>`, override with `HUB_SSH`) and exports `HUB_URL`; set `HUB_URL` yourself to skip the tunnel.

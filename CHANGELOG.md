@@ -2,6 +2,12 @@
 
 Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This file starts at 1.10.4; for earlier versions see the git log.
 
+## Next release
+
+- **Training page: limits on uploaded pictures** (TEZ-1205, `hub_mgmt`). A small file could take more than 2 GB of the hub's memory. A picture with
+  more than 50 million pixels is now refused before it is unpacked, only JPEG and PNG are accepted (the page sends JPEG), and the hub
+  handles one upload at a time: a second one gets "Try again in a moment".
+
 ## 1.10.5 (29 Dec 2026)
 
 - **A phone may send only what the Home Sentinel app sends** (TEZ-1071). Before, the phone's own address on the gateway passed on
