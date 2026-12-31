@@ -21,7 +21,38 @@ V1 = f"{G.BASE}/api/sentinel_link/v1"
 ck = G.check
 
 
+async def broker() -> None:
+    """Just enough MQTT for Sentinel Link's set-up, which connects before it saves (as in e2e_second_step_idp.py, which cannot be imported)."""
+    async def client(r, w):
+        v5 = False
+        try:
+            while True:
+                kind, n, shift = (await r.readexactly(1))[0] >> 4, 0, 0
+                while True:
+                    b = (await r.readexactly(1))[0]
+                    n |= (b & 127) << shift
+                    shift += 7
+                    if not b & 128:
+                        break
+                body = await r.readexactly(n)
+                if kind == 1:
+                    v5 = body[6] == 5
+                    w.write(b"\x20\x03\x00\x00\x00" if v5 else b"\x20\x02\x00\x00")
+                elif kind == 8:
+                    w.write(b"\x90\x04" + body[:2] + b"\x00\x00" if v5 else b"\x90\x03" + body[:2] + b"\x00")
+                elif kind == 12:
+                    w.write(b"\xd0\x00")
+                elif kind == 14:
+                    break
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        w.close()
+    await asyncio.start_server(client, "127.0.0.1", 1883)
+
+
 async def seed() -> None:
+    await broker()
     async with aiohttp.ClientSession() as s:
         await G.wait_api(s, 120)
         pw = {k: "Tmp-" + secrets.token_urlsafe(18) for k in ("owner", "boss", "tezsup", "home", "kid")}
@@ -56,6 +87,7 @@ async def seed() -> None:
 
 
 async def check() -> None:
+    await broker()
     async with aiohttp.ClientSession() as s:
         await G.wait_api(s, 120)
         await asyncio.sleep(4)
