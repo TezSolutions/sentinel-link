@@ -11,6 +11,7 @@ import json
 import sys
 import time
 import types
+from datetime import datetime
 
 import pytest
 from test_limited_users import CC, GW, HM, m  # noqa: F401 - m is a fixture
@@ -393,8 +394,56 @@ def test_what_was_opened_through_the_gap_ends_with_the_update(used):
         assert set(h.hub_sessions) == {"vendor-core", "adm-portal", "adm-core"}        # nobody gets a token of the hub core this way
         assert all([await h.works(k) for k in others]) and h.gs.devices["wh-adm"] and h.gs.hooks["hook-adm"]
         assert h.saved[-1] == "api"                                                    # "done" is written last
-        (e,) = h.link.audit_rows(h.people["adm"], list(h.people.values()), 9)
-        assert e["action"] == "support_reset" and e["data"] == {"links": 1, "keys": 1, "app_sessions": 1, "portal_sessions": 1, "phones": 1} and hidden(e)
+        e, found = h.link.audit_rows(h.people["adm"], list(h.people.values()), 9)
+        assert e["action"] == "support_reset" and e["data"] == {"app_sessions": 1, "portal_sessions": 1, "phones": 1, "hub_tokens_left": 1}
+        assert found["action"] == "support_reset_found" and hidden([e, found])
+    asyncio.run(run())
+
+
+def test_who_made_what_is_written_down_before_it_goes(used, caplog):
+    """Afterwards nobody could tell whether the gap was used (TEZ-1187). In both logs, without an e-mail address, a key or support's id."""
+    async def run():
+        h, now = used, time.time()
+        h.ids.store.link_pending("vendor", "google", "me@example.com", "adm", now=now - 9 * 86400 + 10 ** 6)
+        h.ids.store.links["vendor"]["google"].update(created=now - 9 * 86400, linked_at=now - 8 * 86400, status="active")
+        h.ids.store.links["vendor"]["apple"] = {"provider": "apple", "sub": "s", "status": "active"}           # no known maker
+        secrets = [h.key("vendor", by=by) for by in ("vendor", "adm")]
+        h.link.persist = h.gs.save = lambda: None
+        await h.reset()
+        (found,) = [e["data"] for e in h.link.audit if e["action"] == "support_reset_found"]
+        assert [(x["provider"], x["made_by"]) for x in found["links"]] == [("google", "adm"), ("apple", "unknown")]
+        assert [(x["name"], x["made_by"]) for x in found["keys"]] == [("Panel", "support"), ("Panel", "adm")]
+        day = [datetime.fromisoformat(found["links"][0][k]).timestamp() for k in ("made", "first_used")]
+        assert [round((now - d) / 86400) for d in day] == [9, 8] and found["links"][1]["made"] is None
+        assert all(x["made"] and x["last_used"] is None for x in found["keys"])
+        assert str(found) in caplog.text and "vendor" not in caplog.text
+        for text in (caplog.text, json.dumps(found)):
+            assert "example" not in text and not [k for k in secrets if k in text]
+    asyncio.run(run())
+
+
+def test_nothing_found_is_not_written_down(used):
+    asyncio.run(used.reset())
+    assert [e["action"] for e in used.link.audit] == ["support_reset"]
+
+
+def test_a_phone_that_cannot_be_removed_holds_up_nothing_else(used):
+    async def run():
+        h = used
+        key, stuck = h.key("vendor", by="adm"), h.drop_entry
+
+        async def broken(eid):
+            if eid == "e1":
+                raise RuntimeError
+            await stuck(eid)
+        h.config_entries.async_remove = broken
+        await h.reset()
+        assert not await h.works(key) and "vendor-portal" not in h.hub_sessions and "wh-vendor" not in h.gs.devices
+        assert [e.entry_id for e in h.entries] == ["e1", "e3"] and not h.link.support_reset and set(h.saved) == {"gateway", "links", "api"}
+        h.config_entries.async_remove = stuck
+        await h.reset()
+        assert [e.entry_id for e in h.entries] == ["e3"] and h.link.support_reset == {"vendor"}
+        assert [e["action"] for e in h.link.audit] == ["support_reset", "support_reset_found"]         # what was found is said once
     asyncio.run(run())
 
 
@@ -468,15 +517,18 @@ def test_removing_a_link_ends_the_portal_sessions_started_with_it(h):
     asyncio.run(run())
 
 
-def test_the_hubs_list_of_people_through_the_gateway(h, monkeypatch):
-    """`config/auth/list` is the hub core's own command: it knows no support account."""
+def test_the_hubs_lists_of_people_through_the_gateway(h, monkeypatch):
+    """`config/auth/list` and `person/list` are the hub core's own commands: they know no support account."""
     async def run():
         class Core:                                  # the hub core's connection: answers with everybody
             def __init__(self, _logger, _hass, send, *_a):
                 self.send = send
 
             def async_handle(self, msg):
-                self.send({"id": msg["id"], "type": "result", "success": True, "result": [{"id": u.id, "name": u.name} for u in h.people.values()]})
+                users = [{"id": u.id, "name": u.name} for u in h.people.values()]
+                persons = [{"id": "p-" + str(i), "name": u["name"], "user_id": u["id"]} for i, u in enumerate(users)] + [{"id": "p-guest", "name": "Guest"}]
+                r = users if msg["type"] == "config/auth/list" else {"storage": persons, "config": persons[:]}
+                self.send({"id": msg["id"], "type": "result", "success": True, "result": r})
 
             def async_handle_close(self):
                 pass
@@ -490,12 +542,17 @@ def test_the_hubs_list_of_people_through_the_gateway(h, monkeypatch):
         spec = importlib.util.spec_from_file_location(GW + ".session_real", CC / "sentinel_link/gateway/session.py")
         real = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(real)
-        for who, sees in (("adm", False), ("owner", False), ("vendor", True)):
-            got = []
-            sess = N(gs=h.gs, hass=N(loop=N(call_later=lambda *_a: None)), user_id=who, conn=N(user=h.people[who]), logger=None, remote=None, send=got.append)
-            msg = {"id": 7, "type": "config/auth/list"}
-            if real.GatewaySession._cls_admin_read(sess, msg, 7, msg["type"]) == real.PASS:
-                Core(None, None, got.append).async_handle(msg)
-            assert got[0]["id"] == 7 and hidden(got) is not sees and {"adm", "home"} <= {p["id"] for p in got[0]["result"]}, who
-        assert real.GatewaySession._cls_admin_read(sess, {}, 8, "person/list") == real.PASS
+        for who, sees in (("adm", False), ("owner", False), ("viewer", False), ("vendor", True)):
+            for cmd in ("config/auth/list", "person/list"):
+                got = []
+                sess = N(gs=h.gs, hass=N(loop=N(call_later=lambda *_a: None)), user_id=who, conn=N(user=h.people[who]), logger=None, remote=None, send=got.append)
+                msg = {"id": 7, "type": cmd}
+                if real.GatewaySession._cls_admin_read(sess, msg, 7, cmd) == real.PASS:
+                    Core(None, None, got.append).async_handle(msg)
+                r = got[0]["result"]
+                for people, key in ((r, "id"),) if cmd == "config/auth/list" else ((r["storage"], "user_id"), (r["config"], "user_id")):
+                    assert {"adm", "home"} <= {p.get(key) for p in people} and ("vendor" in {p.get(key) for p in people}) is sees, (who, cmd)
+                    assert cmd == "config/auth/list" or people[-1]["name"] == "Guest"           # a person without an account
+                assert got[0]["id"] == 7 and hidden(got) is not sees, (who, cmd)
+        assert real.GatewaySession._cls_admin_read(sess, {}, 8, "zone/list") == real.PASS
     asyncio.run(run())

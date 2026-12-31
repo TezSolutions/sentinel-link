@@ -28,13 +28,18 @@ Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This f
   through the gap above cannot be told from support's own, so all of it goes: portal sessions, app sessions, access keys, phones, and Google or
   Apple links that support did not make. **After the update, support signs in again with its password, and makes new access keys and adds its
   phones again where it needs them. Before the update, check whether a service at the site uses an access key of support.** Tokens of the hub core
-  itself stay: nobody could get one this way. The Link API log says how much was ended (`support_reset`). It happens once for each support
-  account, also for one that is named in the configuration later.
+  itself stay: nobody could get one this way. It happens once for each support account, also for one that is named in the configuration later.
+  **After the update, read the hub log or the Link API log** (it keeps 200 entries):
+  - `support_reset_found` is there only when a link or an access key was ended. It says who made each one, when, and when it was used.
+    **If `links` is not empty, or a key has another maker than `support`, tell Tejas and the Cyber Security Analyst:** somebody may have used the
+    gap. A key that says `support` can still be somebody else's, if it was made with a wrong key: support checks that it knows each of them.
+  - `support_reset` says how much else was ended. `hub_tokens_left` is the number of tokens of the hub core that stay: support checks that it
+    knows them.
 - **Links and access keys that somebody else puts on the support account do not count**, whichever way they get there (TEZ-1085).
 - **Removing a Google or Apple link through the Link API** now also ends the portal sessions started with it, for everybody, as in the portal (TEZ-1085).
 - The list of a person's sign-in links no longer has `linked_by`, the id of who made the link (TEZ-1085).
 - **The support account's name and id are no longer shown** in the lists of access keys, the Link API log, the gateway log, the gateway's
-  `/devices`, the hub's list of people through the gateway (`config/auth/list`) and the cloud page, old entries
+  `/devices`, the hub's lists of people through the gateway (`config/auth/list`, `person/list`) and the cloud page, old entries
   included. The sign-in history names it "Tez Solutions support" when it adds or removes somebody else's key; entries from before keep the
   name. An administrator or home owner can still remove an access key of support (TEZ-1085).
 

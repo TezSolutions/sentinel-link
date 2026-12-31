@@ -490,10 +490,15 @@ class GatewaySession:
 
     def _cls_admin_read(self, m: dict[str, Any], mid: int, t: str) -> str:
         gs = self.gs
-        if t != "config/auth/list" or gs.is_support(self.user_id or ""):
+        key = {"config/auth/list": "id", "person/list": "user_id"}.get(t)
+        if key is None or gs.is_support(self.user_id or ""):
             return PASS
-        # the hub's own list of people: without the support account, as in /members (TEZ-1085)
-        ch = _Child(self, mid, dict(m), "once", _result_filter(lambda people: [p for p in people or [] if not gs.is_support(p.get("id"))]))
+
+        # the hub's own lists of people: without the support account, as in /members (TEZ-1085)
+        def others(people: Any) -> list[Any]:
+            return [p for p in people or [] if not gs.is_support(p.get(key))]
+        ch = _Child(self, mid, dict(m), "once", _result_filter(
+            others if t == "config/auth/list" else lambda r: {k: others(v) for k, v in (r or {}).items()}))      # storage and config
         ch.start()
         self.hass.loop.call_later(30, ch.close)
         return HANDLED

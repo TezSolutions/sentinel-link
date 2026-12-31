@@ -125,6 +125,8 @@ async def seed() -> None:
                 hook = (await resp.json()).get("webhook_id") if resp.status == 201 else None
             old[name] = {"portal": rt, "key": (key.get("result") or {}).get("token"), "core": core.get("result"), "app": app.get("refresh_token"), "hook": hook}
             ck(f"{name} has a session, a key, a hub token, an app session and a phone registration", all(old[name].values()), {k: bool(v) for k, v in old[name].items()})
+        r = await G.native_cmds(s, tok, [{"type": "person/create", "name": SECRET_NAME if n == "tezsup" else n, "user_id": ids[n], "device_trackers": []} for n in ("tezsup", "boss")])
+        ck("both have a person entry", all(x.get("success") for x in r), [G.code(x) for x in r])
         G._save("people.json", {"ids": ids, "pw": pw, "old": old})
         with open(os.path.join(G.STATE, "vendor_id"), "w") as f:
             f.write(ids["tezsup"])
@@ -147,6 +149,11 @@ async def check() -> None:
 
         async def cmd(token, **m):
             return (await G.native_cmds(s, token, [m]))[0]
+
+        log = {e["action"]: e["data"] for e in (await cmd(tok, type="sentinel_link/audit", limit=200))["result"]["entries"] if e["action"].startswith("support_reset")}
+        found, n = log.get("support_reset_found") or {}, log.get("support_reset") or {}
+        ck("the log says who made the key that ended", found.get("links") == [] and [(k["name"], k["made_by"]) for k in found.get("keys") or []] == [("Before", "support")], found)
+        ck("...and that one token of the hub core stays", n.get("hub_tokens_left") == 1, n)
 
         async def signs_in(user, password) -> bool:
             async with s.post(f"{G.BASE}/auth/login_flow", json={"client_id": G.CLIENT_ID, "handler": ["homeassistant", None], "redirect_uri": f"{G.BASE}/"}) as r:
@@ -205,9 +212,10 @@ async def check() -> None:
         for who, tk, sees in (("administrator", lt_owner, False), ("support", lt_sup, True)):
             gw = await G.GwWs.open(s, tk)
             r = await gw.call({"type": "config/auth/list"})
-            people = {u["id"] for u in r.get("result") or []}
-            ck(f"the hub's list of people through the gateway, {who}: support is {'there' if sees else 'not there'}",
-               ids["boss"] in people and (ids["tezsup"] in people) is sees, G.code(r))
+            q = await gw.call({"type": "person/list"})
+            for what, people in (("accounts", {u["id"] for u in r.get("result") or []}), ("persons", {x.get("user_id") for x in (q.get("result") or {}).get("storage") or []})):
+                ck(f"the hub's list of {what} through the gateway, {who}: support is {'there' if sees else 'not there'}",
+                   ids["boss"] in people and (ids["tezsup"] in people) is sees, (G.code(r), G.code(q)))
             await gw.close()
         ck("support itself still sees its own name", SECRET_NAME in json.dumps(await cmd(sup, type="sentinel_link/tokens")))
 
