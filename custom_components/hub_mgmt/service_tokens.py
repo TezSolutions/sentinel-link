@@ -61,7 +61,8 @@ async def ws_service_token_remove(hass, connection, msg):
     if svc is not None:
         owner = await hass.auth.async_get_user(rec["user_id"])
         same = owner is not None and owner.id == connection.user.id
-        await svc.record(user=owner, door="portal", outcome="token_removed", kind="access", item=rec.get("name"), by=None if same else connection.user.name)
+        who = None if same else ll.SUPPORT_NAME if _role(hass, connection.user) == "superadmin" else connection.user.name
+        await svc.record(user=owner, door="portal", outcome="token_removed", kind="access", item=rec.get("name"), by=who)
     connection.send_result(msg["id"], {"ok": True})
 
 

@@ -107,6 +107,9 @@ class IdentityStore:
                 return uid
         return None
 
+    def linked_by(self, user_id: str, provider: str) -> str | None:
+        return ((self.links.get(user_id) or {}).get(provider) or {}).get("linked_by")
+
     def for_user(self, user_id: str, now: float | None = None) -> list[dict[str, Any]]:
         self._expire(time.time() if now is None else now)
         out = []

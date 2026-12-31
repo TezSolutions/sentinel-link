@@ -20,6 +20,16 @@ Sentinel Link versions (`custom_components/sentinel_link/manifest.json`). This f
   owner could already have changed these while the account was disabled, and this version does not undo that.
 - **A disabled account has no rights**, whatever its role, also on a connection that is still open (TEZ-1083).
 - **The support account is not listed** by the gateway's `/members` either, and the sign-in methods page does not find it (TEZ-1083).
+- **Somebody else's sign-in, through the Link API** (TEZ-1085): the API now asks whose sign-in is changed, as the portal does. Before, an
+  administrator could link their own Google address to the Tez Solutions support account, or make an access key for it, and sign in as support.
+  For an administrator that account is now not found. An administrator can no longer change the sign-in links of another administrator or make
+  an access key for them either; everybody does that for their own account.
+- **Links and access keys that somebody else put on the support account stop working** with this version. App and portal sessions that were
+  already started with such a link go on: **after the update, support opens My account, removes any Google or Apple link that is not its own,
+  and ends sessions it does not know.**
+- **The support account's name and id are no longer shown** in the lists of access keys, the Link API log, the gateway log, the gateway's
+  `/devices` and the cloud page, old entries included. The sign-in history names it "Tez Solutions support" when it adds or removes
+  somebody else's key; entries from before keep the name. An administrator or home owner can still remove an access key of support (TEZ-1085).
 
 ## 1.10.4 (29 Dec 2026)
 

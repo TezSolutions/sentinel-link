@@ -159,6 +159,9 @@ async def main():
         d = await ws(adm, "sentinel_link/token_create", user_id=ids["view"], name="e2elu key", max_role="viewer", expires_in_days=1)
         key = (d.get("result") or {}).get("id"); ok("a service token to protect", key, d); tokens.append(key)
         d = await ws(adm, "sentinel_link/token_create", user_id=ids["adm"], name="e2elu adm", max_role="admin", scopes=SCOPES, expires_in_days=1)
+        ok("no key for another administrator (TEZ-1085)", err(d) == "forbidden", d)
+        a2, _ = await login("e2eluadm", PW)
+        d = await ws(a2, "sentinel_link/token_create", user_id=ids["adm"], name="e2elu adm", max_role="admin", scopes=SCOPES, expires_in_days=1); await a2.close()
         at2 = (d.get("result") or {}).get("token"); ok("a users token for the second administrator", at2, d); tokens.append((d.get("result") or {}).get("id"))
 
         async def limit(who, body):

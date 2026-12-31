@@ -75,6 +75,9 @@ class St:
     def persist(self):
         pass
 
+    def shown_name(self, user_id, name):
+        return name
+
     def rbac(self):
         return Rbac()
 

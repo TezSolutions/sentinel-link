@@ -428,7 +428,8 @@ class AdminAuditView(AdminConfigView):
             limit = max(1, min(int(request.query.get("limit", 100)), 200))
         except ValueError:
             return _err(400, "invalid_query", "limit must be an integer")
-        return web.json_response({"entries": list(c[1].audit)[:limit]}, headers=_JSON_HEADERS)
+        hass, st, user, _role = c
+        return web.json_response({"entries": st.audit_rows(user, await hass.auth.async_get_users(), limit)}, headers=_JSON_HEADERS)
 
     async def put(self, request: web.Request) -> web.Response:  # pragma: no cover
         return _err(405, "method_not_allowed", "GET only")

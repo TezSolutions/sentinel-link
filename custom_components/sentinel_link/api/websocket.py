@@ -89,10 +89,10 @@ def ws_config_set(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> 
 
 @websocket_api.websocket_command({vol.Required("type"): "sentinel_link/audit", vol.Optional("limit", default=100): vol.All(int, vol.Range(min=1, max=200))})
 @websocket_api.require_admin
-@callback
-def ws_audit(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
+@websocket_api.async_response
+async def ws_audit(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
     st = _state(hass)
-    connection.send_result(msg["id"], {"entries": list(st.audit)[: msg["limit"]] if st else []})
+    connection.send_result(msg["id"], {"entries": st.audit_rows(connection.user, await hass.auth.async_get_users(), msg["limit"]) if st else []})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "sentinel_link/tokens"})
@@ -104,10 +104,7 @@ async def ws_tokens(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -
     if st is None:
         connection.send_result(msg["id"], {"tokens": [], "clients": []})
         return
-    names = {u.id: u.name for u in await hass.auth.async_get_users()}
-    rows = st.book.list()
-    for r in rows:
-        r["user"] = names.get(r["user_id"])
+    rows = st.token_rows(connection.user, await hass.auth.async_get_users())
     connection.send_result(msg["id"], {"tokens": rows, "clients": list(st.book.clients.values())})
 
 
@@ -127,6 +124,11 @@ async def ws_token_create(hass: HomeAssistant, connection: Any, msg: dict[str, A
         return
     if user.id != connection.user.id and not st.manages_people(connection.user):
         connection.send_error(msg["id"], "forbidden", "Your account cannot manage users")
+        return
+    no = st.account_refusal(connection.user, user)
+    if no is not None:
+        st.log(connection.user, rbac.ROLE_ADMIN, "auth:create_token", user.id, "denied", {"reason": no[1]})
+        connection.send_error(msg["id"], no[1], "User not found or disabled" if no[0] == 404 else no[2])
         return
     role = st.role_for(user)
     if role is None:

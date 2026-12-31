@@ -169,6 +169,11 @@ def household_role(hass: HomeAssistant, user: Any) -> str | None:
     return "owner" if getattr(user, "is_owner", False) else ("adult" if getattr(user, "is_admin", False) else None)
 
 
+def may_sign_in(hass: HomeAssistant, st: Any, ids: IdentityState, user: Any, provider: str) -> bool:
+    """Google or Apple named this person: may they come in that way? A link that somebody else put on the support account does not count."""
+    return ids.store.allowed(user.id, household_role(hass, user)) and st.made_by_support(user.id, ids.store.linked_by(user.id, provider))
+
+
 TICKET_TTL, TICKET_TRIES = 300, 5
 CODE_TEXT = "Enter the code from your authenticator app, or sign in with your password and code."
 
@@ -194,7 +199,7 @@ async def _finish_ticket(hass: HomeAssistant, st, ids: IdentityState, tk: str, c
         return None, "", restart
     uid, provider = t["user_id"], t["provider"]
     user = await hass.auth.async_get_user(uid)
-    if user is None or not user.is_active or ids.store.find(provider, t["sub"]) != uid or not ids.store.allowed(uid, household_role(hass, user)):
+    if user is None or not user.is_active or ids.store.find(provider, t["sub"]) != uid or not may_sign_in(hass, st, ids, user, provider):
         st.pending.pop(tk, None)
         await record("blocked", user, provider)
         return None, "", _json_err(403, "not_allowed", "This account can't sign in this way. Ask the home owner.")
@@ -323,7 +328,7 @@ class IdTokenView(HomeAssistantView):
         if _locked(st, _password_keys(request, (_username(user) or uid).casefold())[0]):
             await _record(hass, request, "link_app", "blocked", user=user, method=provider)
             return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
-        if not ids.store.allowed(uid, household_role(hass, user)):
+        if not may_sign_in(hass, st, ids, user, provider):
             await _record(hass, request, "link_app", "blocked", user=user, method=provider)
             return _json_err(403, "not_allowed", "Google and Apple sign-in are turned off for this person. Ask the home owner.")
         if site_only(user, _outside(request)):
@@ -437,7 +442,7 @@ class IdentitiesView(_Base):
         if target != user.id and not (st.rbac().is_admin_role(role) and st.manages_people(user)):
             return _err(403, "forbidden", "Admin role required")
         tu = await hass.auth.async_get_user(target)
-        if tu is None:
+        if tu is None or st.hides(user, target):
             return _err(404, "not_found", "No such person")
         return web.json_response({"user_id": target, "links": ids.store.for_user(target),
                                   "allowed": ids.store.allowed(target, household_role(hass, tu)),
@@ -483,6 +488,10 @@ class IdentitiesView(_Base):
         tu = await hass.auth.async_get_user(target)
         if tu is None or tu.system_generated:
             return _err(404, "not_found", "No such person")
+        no = st.account_refusal(user, tu)
+        if no is not None:
+            st.log(user, role, f"identity:{str(action)[:20]}", target, "denied", {"reason": no[1]})
+            return _err(*no)
         provider = str(b.get("provider") or "")
         if action in ("link_self", "link_email", "unlink") and provider not in idn.PROVIDERS:
             return _err(400, "bad_provider", _ERR_TEXT["bad_provider"])
@@ -653,7 +662,7 @@ class PortalIdTokenView(HomeAssistantView):
         if _locked(st, tok.password_keys(ip, (_username(user) or uid).casefold(), outside)[0]):
             await _record(hass, hist, "portal", "blocked", user=user, method=provider)
             return _json_err(429, "slow_down", "Too many failed attempts. Try again later.")
-        if not ids.store.allowed(uid, household_role(hass, user)):
+        if not may_sign_in(hass, st, ids, user, provider):
             await _record(hass, hist, "portal", "blocked", user=user, method=provider)
             return _json_err(403, "not_allowed", "Google sign-in is turned off for this person. Ask the home owner.")
         if site_only(user, outside):        # the session is made here, not in the hub's sign-in flow, so the hub's own check does not see it

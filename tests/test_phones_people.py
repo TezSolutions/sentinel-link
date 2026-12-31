@@ -53,7 +53,7 @@ def g(m):  # noqa: F811
     mod("homeassistant.auth.mfa_modules", __path__=[], totp=mod("homeassistant.auth.mfa_modules.totp", _generate_qr_code=lambda _t: "<svg/>"))
     api = mod(SL + ".api", __path__=[])
     tokens = load(SL + ".api.tokens", CC / "sentinel_link/api/tokens.py")
-    mod(SL + ".api.core", API_DATA="sentinel_link_api", ApiState=object)
+    mod(SL + ".api.core", API_DATA="sentinel_link_api", ApiState=object, SUPPORT_NAME="Tez Solutions support")
     mod(SL + ".api.views", PHONE_TOKEN_TEXT="no")
     api.discovery = mod(SL + ".api.discovery", _DATA_KEY="ad", PORT=443, short_pin=lambda _fp: "pin")
     gw = load(GW, CC / "sentinel_link/gateway/__init__.py", pkg=True)

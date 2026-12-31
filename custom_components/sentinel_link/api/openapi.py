@@ -149,6 +149,7 @@ def build_spec(version: str, server_url: str = "") -> dict[str, Any]:
                 "responses": {"200": {"description": "OK"}}}},
             f"{BASE}/auth/tokens": {
                 "get": {"tags": ["Authentication"], "summary": "List your tokens and sessions (admin role: `?all=1` for everyone)",
+                        "description": "Those of the Tez Solutions support account have `user` = `Tez Solutions support` and no `user_id`.",
                         "responses": {"200": {"description": "OK"}, "401": _err("Unauthorized")}},
                 "post": {"tags": ["Authentication"], "summary": "Create a long-lived token",
                          "description": "No expiry unless `expires_in_days` is given. The secret is returned once.",
@@ -254,6 +255,7 @@ def build_spec(version: str, server_url: str = "") -> dict[str, Any]:
                         "responses": {"200": ok("AdminConfig"), "400": _err("Validation failed"), "403": _err("Admin only")}}},
             f"{BASE}/admin/audit": {"get": {
                 "tags": ["Admin"], "summary": "Recent API commands and config changes (admin role)",
+                "description": "The Tez Solutions support account appears as `Tez Solutions support`, without its id.",
                 "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "default": 100, "maximum": 200}}],
                 "responses": {"200": {"description": "OK"}, "403": _err("Admin only")}}},
         },

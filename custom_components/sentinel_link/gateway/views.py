@@ -28,7 +28,7 @@ from homeassistant.components.http import KEY_HASS, HomeAssistantView
 from homeassistant.core import HomeAssistant
 from homeassistant.util.aiohttp import MockRequest
 
-from ..api.core import API_DATA, ApiState
+from ..api.core import API_DATA, SUPPORT_NAME, ApiState
 from ..api.tokens import is_phone
 from ..api.views import PHONE_TOKEN_TEXT
 from . import GW_DATA, GatewayState
@@ -500,7 +500,7 @@ class AuditView(_GwBase):
         c = await self._ctx(request, _ADMIN)
         if isinstance(c, web.Response):
             return c
-        hass, gs, *_ = c
+        hass, gs, user, *_ = c
         try:
             limit = max(1, min(1000, int(request.query.get("limit", "200"))))
         except ValueError:
@@ -508,6 +508,8 @@ class AuditView(_GwBase):
         gs.flush_audit()
         rows = await hass.async_add_executor_job(gs.audit.read, limit, request.query.get("kind") or None,
                                                  request.query.get("actor_id") or None)
+        if not gs.is_support(user.id):          # hidden when read, so in old rows too (TEZ-1085)
+            rows = [{**r, "actor_id": None, "actor": SUPPORT_NAME} if gs.is_support(r.get("actor_id")) else r for r in rows]
         return web.json_response({"rows": rows}, headers=_H)
 
 
@@ -520,7 +522,8 @@ class DevicesView(_GwBase):
         if isinstance(c, web.Response):
             return c
         _hass, gs, user, member, _ = c
-        rows = [{"webhook_id": wid, "user_id": d["user_id"], "name": d.get("name"), "created": d.get("created"),
+        sees = gs.is_support(user.id)
+        rows = [{"webhook_id": wid, "user_id": None if gs.is_support(d["user_id"]) and not sees else d["user_id"], "name": d.get("name"), "created": d.get("created"),
                  "relay": bool(d.get("relay_url")), "sealed": bool(d.get("key"))}
                 for wid, d in gs.devices.items() if member.role == P.OWNER or d["user_id"] == user.id]
         return web.json_response({"devices": rows}, headers=_H)

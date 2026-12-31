@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""What a home owner can do with a disabled administrator and a disabled Tez support account (TEZ-1083), on a real hub core.
+"""What a home owner can do with a disabled administrator and a disabled Tez support account (TEZ-1083), and what an administrator can do
+with the support account's sign-in through the Link API (TEZ-1085), on a real hub core.
 
 Run by lab_disabled_admin.sh, in two parts, because the support account is named in the hub's configuration, which is read at start:
   seed    owner, administrator `boss`, support account `tezsup`, home owner `home`, viewer `kid`; Sentinel Link on; $GW_STATE/vendor_id
@@ -114,6 +115,45 @@ async def check() -> None:
         st, _ = await G.rest(s, "PUT", f"/members/{ids['home']}", lt_owner, {"role": "owner"})
         ck("the home owner has the home role owner", st == 200, st)
         lt_home = await G.app_session(s, "home", pw["home"], G.ADMIN_APP)
+
+        print("-- Link API: an administrator and the sign-in of others (TEZ-1085)")
+        key = await cmd(tok, type="sentinel_link/token_create", user_id=(await cmd(tok, type="auth/current_user"))["result"]["id"], name="Lab admin",
+                        max_role="admin", scopes=["users:write"], expires_in_days=1)
+        adm = (key.get("result") or {}).get("token")
+        ck("the administrator makes a key for their own account", adm, G.code(key))
+        for name, status, told in (("tezsup", 404, "not_found"), ("boss", 403, "forbidden")):
+            for action, more in (("link_email", {"provider": "google", "email": "me@lab.test"}), ("allow", {"allowed": True}), ("unlink", {"provider": "google"})):
+                st, body = await G.rest(s, "POST", f"{V1}/auth/identities", adm, {"action": action, "user_id": ids[name], "password": pw["owner"], **more})
+                ck(f"{name}: administrator, {action}: {told}", st == status, (st, body))
+            r = await cmd(tok, type="sentinel_link/token_create", user_id=ids[name], name="Stolen", max_role="manager")
+            ck(f"{name}: administrator, access key: {told}", G.code(r) == told, G.code(r))
+        st, _ = await G.rest(s, "GET", f"{V1}/auth/identities?user_id={ids['tezsup']}", adm)
+        ck("the support account's links: not found", st == 404, st)
+        st, body = await G.rest(s, "GET", f"{V1}/auth/identities", await G.app_session(s, "tezsup", pw["tezsup"], G.ADMIN_APP))
+        ck("...and nothing was linked", st == 200 and body["links"] == [], (st, body))
+        for action, more in (("link_email", {"provider": "google", "email": "kid@lab.test"}), ("unlink", {"provider": "google"})):
+            st, body = await G.rest(s, "POST", f"{V1}/auth/identities", adm, {"action": action, "user_id": ids["kid"], "password": pw["owner"], **more})
+            ck(f"kid: administrator, {action}: works", st == 200, (st, body))
+        # support leaves traces everywhere: an own key, one for somebody else that is taken away again, and a gateway setting
+        own = await cmd(sup, type="sentinel_link/token_create", user_id=ids["tezsup"], name="Support laptop", max_role="manager")
+        kids = [await cmd(sup, type="sentinel_link/token_create", user_id=ids["kid"], name=f"Panel {i}", max_role="viewer") for i in (1, 2)]
+        ck("support makes keys, for itself and for kid", all(x.get("success") for x in (own, *kids)), [G.code(x) for x in (own, *kids)])
+        gone = [await cmd(sup, type=t, token_id=k["result"]["id"]) for t, k in zip(("sentinel_link/token_revoke", "hub_mgmt/service_token_remove"), kids)]
+        ck("...and removes kid's", all(x.get("success") for x in gone), [G.code(x) for x in gone])
+        lt_sup = await G.app_session(s, "tezsup", pw["tezsup"], G.ADMIN_APP)
+        st, _ = await G.rest(s, "PATCH", "/settings", lt_sup, {"push_seal": True})
+        ck("support changes a gateway setting", st == 200, st)
+        await asyncio.sleep(1)
+        shown = {"key list, portal": await cmd(tok, type="sentinel_link/tokens"), "log, portal": await cmd(tok, type="sentinel_link/audit", limit=200),
+                 "sign-in history": await cmd(home, type="hub_mgmt/login_list", limit=200)}
+        for label, url, tk in (("key list, Link API", f"{V1}/auth/tokens?all=1", adm), ("log, Link API", f"{V1}/admin/audit?limit=200", adm),
+                               ("gateway log, administrator", "/audit", lt_owner), ("gateway log, home owner", "/audit", lt_home)):
+            st, shown[label] = await G.rest(s, "GET", url, tk)
+            ck(f"{label}: can be read", st == 200, st)
+        for where, data in shown.items():
+            text = json.dumps(data)
+            ck(f"{where}: support is there as Tez Solutions support only", "Tez Solutions support" in text and SECRET_NAME not in text and ids["tezsup"] not in text)
+        ck("support itself still sees its own name", SECRET_NAME in json.dumps(await cmd(sup, type="sentinel_link/tokens")))
 
         for name in ("boss", "tezsup"):
             r = await cmd(tok, type="config/auth/update", user_id=ids[name], is_active=False)

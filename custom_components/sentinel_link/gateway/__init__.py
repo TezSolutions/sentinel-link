@@ -20,6 +20,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 
+from ..api.core import SUPPORT_NAME
 from . import audit as audit_mod
 from . import policy, push
 
@@ -321,7 +322,7 @@ class GatewayState:
         try:
             who = None
             if by is not None and by.id != user_id:
-                who = "Tez Solutions support" if self.is_support(by.id) else by.name
+                who = SUPPORT_NAME if self.is_support(by.id) else by.name
             user = await self.hass.auth.async_get_user(user_id) if user_id else None
             await svc.record(user=user, door="link_app", outcome=outcome, ip=ip, kind="access", item=(phone or "").strip()[:60] or "Phone", by=who)
         except Exception:  # noqa: BLE001

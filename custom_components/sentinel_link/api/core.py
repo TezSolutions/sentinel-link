@@ -31,6 +31,7 @@ MAX_STREAMS_PER_USER = 5
 # Attributes that carry per-session secrets/tokens and must never leave HA.
 _STRIP_ATTRS = ("access_token", "entity_picture", "entity_picture_local")
 _REDACT_DATA = ("code",)
+SUPPORT_NAME = "Tez Solutions support"        # how everybody else sees the support account
 
 
 def _jsonable(value: Any) -> Any:
@@ -176,6 +177,80 @@ class ApiState:
         m = gs.member_for(user)
         return m is not None and m.manages_people
 
+    # ------------------------------------------------------------------ whose account it is (TEZ-1085)
+    def _support_ids(self) -> set[str]:
+        """The Tez Solutions support accounts: named in the node's own configuration only."""
+        return set((self.hass.data.get(HUB_DOMAIN) or {}).get("superadmins", ()))
+
+    def is_support(self, user_id: str | None) -> bool:
+        return user_id in self._support_ids()
+
+    def hides(self, viewer: Any, user_id: str | None) -> bool:
+        """The support account is not shown, or found, for anyone but support."""
+        return self.is_support(user_id) and not self.is_support(viewer.id)
+
+    def shown_name(self, user_id: str | None, name: str | None) -> str | None:
+        """The name to write where the customer reads it."""
+        return SUPPORT_NAME if self.is_support(user_id) else name
+
+    def account_refusal(self, caller: Any, target: Any) -> tuple[int, str, str] | None:
+        """Why `caller` may not change how `target` signs in (links, access keys), as (HTTP status, code, text), or None. manages_people is
+        about the caller only; this is the hub's rule about the target, as in the portal: an administrator's sign-in belongs to that person."""
+        if target.id == caller.id:
+            return None
+        if self.hides(caller, target.id):
+            return 404, "not_found", "No such person"
+        api = (self.hass.data.get(HUB_DOMAIN) or {}).get("user_api")
+        if hasattr(api, "manages_account"):
+            ok = api.manages_account(caller, target)
+        else:                                                 # a hub without (or with an older) hub_mgmt
+            ok = self.manages_people(caller) and not (target.is_admin or target.is_owner)
+        return None if ok else (403, "forbidden", "You cannot manage this account")
+
+    def made_by_support(self, user_id: str, maker: str | None) -> bool:
+        """A link or access key of the support account counts only when support made it; one that an administrator added before TEZ-1085 is
+        worth nothing. For everybody else always true."""
+        return not self.is_support(user_id) or self.is_support(maker)
+
+    def token_rows(self, viewer: Any, users: list[Any], user_id: str | None = None) -> list[dict[str, Any]]:
+        names = {u.id: u.name for u in users}
+        rows = self.book.list(user_id)
+        for r in rows:
+            hide = self.hides(viewer, r["user_id"])
+            r["user"] = SUPPORT_NAME if hide else names.get(r["user_id"])
+            if hide:
+                r["user_id"] = None
+        return rows
+
+    def audit_rows(self, viewer: Any, users: list[Any], limit: int) -> list[dict[str, Any]]:
+        """The newest log entries as `viewer` may see them: without the support account's name and id. Hidden when read, so old entries too."""
+        rows, ids = list(self.audit)[:limit], self._support_ids()
+        if not ids or self.is_support(viewer.id):
+            return rows
+        names = {u.name for u in users if u.id in ids}
+
+        def mask(v: Any) -> Any:
+            if isinstance(v, dict):
+                return {k: mask(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [mask(x) for x in v]
+            if isinstance(v, str):
+                for i in ids:
+                    v = v.replace(i, SUPPORT_NAME)
+            return v
+        out = []
+        for r in rows:
+            about = any(i in str(r.get("target")) for i in ids)
+            new = {**r, "target": mask(r.get("target")), "data": mask(r.get("data"))}
+            if r.get("user_id") in ids:
+                new.update(user_id=None, user=SUPPORT_NAME)
+            if isinstance(new["data"], dict):
+                for k in ("for", "name") if about else ("for",):       # a name is hidden only where it is a person's: "admin" is also a role
+                    if new["data"].get(k) in names:
+                        new["data"][k] = SUPPORT_NAME
+            out.append(new)
+        return out
+
     def history_role(self, svc: Any, user: Any) -> str:
         """The hub role to read the sign-in history and its settings with: household limits included (LoginService.reader_role, TEZ-1040)."""
         if hasattr(svc, "reader_role"):
@@ -199,6 +274,8 @@ class ApiState:
             return None
         from .auth import _outside
         if self.site_rule_refuses(user, rec, _outside(request)):
+            return None
+        if rec["kind"] == tok.KIND_LONG and not self.made_by_support(user.id, rec.get("created_by")):
             return None
         return user, rec, self.role_for(user, rec.get("max_role"))
 
@@ -488,7 +565,7 @@ class ApiState:
 
     def users_overview(self, users: list[Any]) -> list[dict[str, Any]]:
         out = []
-        vendor = set((self.hass.data.get("hub_mgmt") or {}).get("superadmins", ()))  # the vendor account is not listed for the customer
+        vendor = self._support_ids()  # the vendor account is not listed for the customer
         for u in users:
             if not u.is_active or u.system_generated or u.id in vendor:
                 continue

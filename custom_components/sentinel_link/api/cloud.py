@@ -141,6 +141,7 @@ class CloudChannel:
     def status(self) -> dict[str, Any]:
         now = time.time()
         pub = rules.public_config(self.cfg, now)
+        pub["enrolled_by"] = self.st.shown_name(self.cfg.get("enrolled_by"), pub["enrolled_by"])
         pub.update(connected=bool(self.rt["connected"]), connected_since=self.rt["since"], last_error=self.rt["last_error"],
                    frames_in=self.rt["frames_in"], frames_out=self.rt["frames_out"], debug=self.approval.public(now),
                    silent_warning=bool(pub["enrolled"] and not pub["paused"] and pub["silent_days"] is not None and pub["silent_days"] >= rules.SILENT_WARN_DAYS),
@@ -279,7 +280,7 @@ class CloudChannel:
                 _LOGGER.debug("cloud unenroll notice failed", exc_info=True)
 
     def approve_debug(self, minutes: Any, user: Any) -> str | None:
-        ok, err = self.approval.approve(minutes, getattr(user, "name", None), time.time())
+        ok, err = self.approval.approve(minutes, self.st.shown_name(user.id, user.name), time.time())
         return None if ok else err
 
     # ------------------------------------------------------------------ the channel

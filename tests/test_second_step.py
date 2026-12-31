@@ -688,8 +688,9 @@ class GoogleHub:
         monkeypatch.setattr(idt, "mfa_modules", mfa)
         monkeypatch.setattr(idt, "household_role", lambda h, u: "owner")
         self.idt, self.idn, self.records, self.linked, self.local = idt, sys.modules["custom_components.sentinel_link.api.identity"], [], {"tina", "nora"}, set()
-        self.st = types.SimpleNamespace(book=Book(), throttle=mods.tok.Throttle(), pending={}, log=lambda *a, **k: None, persist=lambda: None, role_for=lambda u: "manager")
-        store = types.SimpleNamespace(find=lambda p, sub: sub if sub in self.linked else None, bind_pending=lambda *a: None, allowed=lambda uid, role: True,
+        self.st = types.SimpleNamespace(book=Book(), throttle=mods.tok.Throttle(), pending={}, log=lambda *a, **k: None, persist=lambda: None, role_for=lambda u: "manager",
+                                        made_by_support=lambda *_a: True)
+        store = types.SimpleNamespace(find=lambda p, sub: sub if sub in self.linked else None, bind_pending=lambda *a: None, allowed=lambda uid, role: True, linked_by=lambda *_a: None,
                                       note_portal_session=lambda *a: None)
         self.ids = types.SimpleNamespace(store=store, nonces=self.idn.NonceBook(), enabled=lambda p: True, keys_ok=yes, check=check, persist=lambda: None)
         self.hass = types.SimpleNamespace(data={"st": self.st, idt.DATA: self.ids, "hub_mgmt": {"logins": types.SimpleNamespace(record=record)}},

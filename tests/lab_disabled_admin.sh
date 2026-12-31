@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# A home owner against a disabled administrator and a disabled Tez support account (TEZ-1083), on a real hub core in ONE throwaway container without network.
+# A home owner against a disabled administrator and a disabled Tez support account (TEZ-1083), and an administrator against the support
+# account's sign-in through the Link API (TEZ-1085), on a real hub core in ONE throwaway container without network.
 #   tests/lab_disabled_admin.sh [home-assistant image] [sentinel-link checkout whose custom_components run, default this one]
 set -euo pipefail
 HAI="${1:-ghcr.io/home-assistant/home-assistant:2026.12.1}"; REPO="$(cd "$(dirname "$0")/.." && pwd)"; HUB="$(cd "${2:-$REPO}" && pwd)"

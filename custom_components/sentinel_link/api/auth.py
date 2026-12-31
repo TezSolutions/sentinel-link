@@ -252,8 +252,10 @@ async def record_access(hass: HomeAssistant, outcome: str, *, user: Any, item: s
     svc = _hist(hass)
     if svc is None:
         return
+    st = hass.data.get(API_DATA)
+    who = None if by is None else st.shown_name(by.id, by.name) if st is not None else by.name
     try:
-        await svc.record(user=user, door=door, outcome=outcome, kind="access", item=item, by=getattr(by, "name", None) if by is not None else None,
+        await svc.record(user=user, door=door, outcome=outcome, kind="access", item=item, by=who,
                          ip=_ip(request) if request is not None else None,
                          ua=request.headers.get("User-Agent") if request is not None else None)
     except TypeError:       # an older hub_mgmt without this kind of entry
@@ -554,10 +556,8 @@ class TokensView(_Base):
             return c
         _hass, st, user, role = c
         everyone = st.rbac().is_admin_role(role) and request.query.get("all") == "1" and st.manages_people(user)
-        rows = st.book.list(None if everyone else user.id)
-        names = {u.id: u.name for u in await _hass.auth.async_get_users()}
+        rows = st.token_rows(user, await _hass.auth.async_get_users(), None if everyone else user.id)
         for r in rows:
-            r["user"] = names.get(r["user_id"])
             r["current"] = r["id"] == (request.get("sl_token") or {}).get("id")
         return web.json_response({"tokens": rows, "clients": list(st.book.clients.values()) if everyone else None},
                                  headers=_JSON_HEADERS)
